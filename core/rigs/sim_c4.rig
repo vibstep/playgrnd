@@ -1,0 +1,41 @@
+# sim_c4.rig : a four-camera rig of the simulation (`srif sim`, report/general_rig.md section 6): camera 0 global
+# at the frame's stamp; camera 1 global, its images 20 ms older than their stamps; camera 2 rolling (7 ms), its images
+# stamped 50 ms before the frames, offset 3 ms; camera 3 (looking backwards) rolling with the last row read first
+# (readout -10 ms), offset -4 ms. The filter starts from offset 0 and readouts 5 / -8 ms and estimates them.
+# SIMCAM<k>_* is the truth of the simulation (DT: image stamp - frame stamp, data the filter knows; TD, RO, ROLL).
+RIG_NAME=sim_c4
+SIMNCAM=4
+RIG_NCAM=4
+# camera 1: global shutter, unsynchronized
+SIMCAM1_DT=0
+SIMCAM1_TD=20
+CAM1_SHUTTER=global
+CAM1_TIME=full
+CAM1_OFFSET=0
+CAM1_WIN=-45,15
+CAM1_STATES=o
+CAM1_OFFSIG=30
+# camera 2: rolling shutter, out of phase
+SIMCAM2_DT=-50
+SIMCAM2_TD=3
+SIMCAM2_RO=7
+SIMCAM2_ROLL=1
+CAM2_SHUTTER=rolling
+CAM2_TIME=full
+CAM2_OFFSET=0
+CAM2_READOUT=5
+CAM2_STATES=ou
+CAM2_OFFSIG=5
+CAM2_ROSIG=2
+# camera 3: rolling shutter, bottom row first
+SIMCAM3_DT=0
+SIMCAM3_TD=-4
+SIMCAM3_RO=-10
+SIMCAM3_ROLL=1
+CAM3_SHUTTER=rolling
+CAM3_TIME=full
+CAM3_OFFSET=0
+CAM3_READOUT=-8
+CAM3_STATES=ou
+CAM3_OFFSIG=8
+CAM3_ROSIG=4

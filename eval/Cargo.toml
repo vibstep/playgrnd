@@ -1,0 +1,13 @@
+# srif-eval: trajectory evaluation, the port of eval_traj.py (`srif-eval ate`) and of tools/rpetime.py (`srif-eval rpe`)
+# with the same printed lines.
+[package]
+name = "srif-eval"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "srif-eval"
+path = "src/main.rs"
+
+[dependencies]
+nalgebra = { workspace = true }

@@ -1,0 +1,612 @@
+//! srif: the "bracket" square-root information estimator (port of brk.cpp; see BRACKET.md).
+//!
+//!   srif real <tracks.txt> <observations | -> <out.txt>     observations: lines "frame id cam px py kind" (OBSLOG of
+//!                                                           fast.cpp); "-": the corner tracks of the tracks file
+//!   srif dump <tracks.txt> <observations> <out tracks.txt>  the same observations as a tracks file for fast.cpp
+//!   srif sim <seed> <T> <N> <L> [near|mid|far]              simulated data (sliding.cpp), errors and NEES
+//!   srif selftest                                           the elimination against dense algebra
+use srif::Real;
+use srif::brk::Brk;
+use srif::cal::{self, CalSet};
+use srif::config::{env, env_set, env_str, Config};
+use srif::fmt::{atoi, g, g6, row};
+use srif::mat::*;
+use srif::nav::*;
+use srif::points::*;
+use srif::qr::Ldlt;
+use srif::{io, photo, prof, selftest, sim};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn main() {
+    // (rig.rs) RIG=<name | file>: the rig file's keys into the environment, before anything reads it
+    match srif::rig::apply_file() {
+        Ok(Some(s)) => eprintln!("RIG: {}", s),
+        Ok(None) => {}
+        Err(c) => std::process::exit(c),
+    }
+    // the parallel loops use as many threads as the OpenMP ones of brk.cpp would
+    if let Some(v) = env_str("OMP_NUM_THREADS") {
+        let n = atoi(&v);
+        if n > 0 {
+            rayon::ThreadPoolBuilder::new().num_threads(n as usize).build_global().ok();
+        }
+    }
+    let code = run();
+    prof::report();
+    std::process::exit(code);
+}
+
+/// what `run_from` returns, plus the frame to start again from, when the alignment asks for a later
+/// first frame (VIAT)
+const RESTART_CODE: i32 = 1 << 24;
+
+fn run() -> i32 {
+    let mut attempt = 0;
+    // (VIAT) the first frame of the first attempt: the grace time counts from it
+    let mut origin = usize::MAX;
+    loop {
+        let code = run_from(attempt, &mut origin);
+        if code < RESTART_CODE {
+            return code;
+        }
+        attempt += 1;
+        std::env::set_var("START", (code - RESTART_CODE).to_string());
+    }
+}
+
+fn run_from(attempt: i32, origin: &mut usize) -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let argc = args.len();
+    let mode = if argc > 1 { args[1].as_str() } else { "" };
+    // (histsim.rs) `spin <seed> <T> <N>`: the simulation of turns made in place; then as `sim`
+    let spin = mode == "spin";
+    let mode = if spin { "sim" } else { mode };
+    if mode == "selftest" {
+        return selftest::selftest();
+    }
+    // (rig.rs) the cameras of the rig: from the CAM<k>_* keys, else from today's switches; the states a rig file
+    // asks for (CAM<k>_STATES) go into CAL as tokens
+    let rig = match srif::rig::Rig::load(mode == "sim" || mode == "spin", std::env::var("RIG").ok().filter(|s| !s.is_empty() && s != "none")) {
+        Ok(r) => r,
+        Err(c) => return c,
+    };
+    if attempt == 0 && (rig.from_file.is_some() || srif::rig::any_cam_key()) {
+        eprintln!("{}", rig.describe());
+        let mut cal = env_str("CAL").unwrap_or_default();
+        let n0 = cal.len();
+        for (k, c) in rig.cams.iter().enumerate() {
+            if srif::rig::cam_str(k, "STATES").is_none() {
+                continue;
+            }
+            for (on, tok) in c.st.iter().zip(["r", "t", "i", "oc", "ro"]) {
+                let t = format!("{}{}", tok, k);
+                if *on && !cal.contains(&t) {
+                    cal += &format!(",{}", t);
+                }
+            }
+        }
+        if cal.len() != n0 {
+            std::env::set_var("CAL", &cal);
+            eprintln!("RIG: CAL={}", cal);
+        }
+    }
+    let mut g_in = Inertial::new(env("GRAVITY", 9.81));
+    let d: Data;
+    let stamp: Vec<f64>;
+    let all_obs: Vec<Vec<Ob>>;
+    let last_fr: Vec<i32>;
+    let (stamp_s, stamp_f): (Vec<i64>, Vec<f64>);
+    let mut sim_raw = Vec::new();
+    let mut sim_truth: Option<srif::calx::CalVals> = None;
+    let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
+    let mut spin_truth: Option<srif::histsim::SpinTruth> = None;
+    if mode == "sim" && (argc >= 6 || (spin && argc >= 5)) {
+        let r = if spin {
+            // (merge 2026-11-25) the simulated further IMU fields of the RC model (SIMGS .. SIMAN, sim.rs)
+            // are made by `sim::make` only; the spin simulation would silently ignore them
+            if ["SIMGS", "SIMG2", "SIMAO", "SIMGN", "SIMAN"].iter().any(|n| std::env::var_os(n).is_some()) {
+                eprintln!("spin: SIMGS SIMG2 SIMAO SIMGN SIMAN (simulated further IMU fields) are made by the mode sim only, not by spin");
+                return 1;
+            }
+            let (r, st) = srif::histsim::make(&mut g_in, atoi(&args[2]), atoi(&args[3]).max(0) as usize, atoi(&args[4]).max(0) as usize);
+            spin_truth = Some(st);
+            r
+        } else {
+            let (seed, t, np, l) = (atoi(&args[2]), atoi(&args[3]), atoi(&args[4]), atoi(&args[5]));
+            sim::make(&mut g_in, seed, t.max(0) as usize, np.max(0) as usize, l.max(0) as usize, if argc > 6 { &args[6] } else { "mid" })
+        };
+        d = r.d;
+        stamp = r.stamp;
+        all_obs = r.all_obs;
+        last_fr = r.last_fr;
+        stamp_s = vec![0; stamp.len()];
+        stamp_f = stamp.clone();
+        sim_raw = r.raw;
+        sim_truth = Some(r.truth_cal);
+    } else if (mode == "real" || mode == "dump") && argc >= 5 {
+        let r = match io::load_rig(&mut g_in, &args[2], &args[3], Some(&rig)) {
+            Ok(r) => r,
+            Err(c) => return c,
+        };
+        if mode == "dump" {
+            if let Err(e) = io::dump(&r, &args[2], &args[4]) {
+                eprintln!("cannot write {}: {}", args[4], e);
+                return 1;
+            }
+            return 0;
+        }
+        // (timing.rs) the extrinsics of the cameras 2 .. of the rig (their calibration files)
+        let mut rd = r.d;
+        if let Err(c) = srif::timing::pre_setup(&mut rd, &rig) {
+            return c;
+        }
+        d = rd;
+        stamp = r.stamp;
+        all_obs = r.all_obs;
+        last_fr = r.last_fr;
+        stamp_s = r.stamp_s;
+        stamp_f = r.stamp_f;
+        out = std::fs::File::create(&args[4]).ok().map(std::io::BufWriter::new);
+    } else {
+        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest");
+        return 2;
+    }
+    let d = Arc::new(d);
+    let cfg = Config::from_env();
+    // (GPU=1: the device is initialized here, not in the first frame)
+    let _ = srif::gpu::on();
+    let mut e = Brk::new(&d, cfg, g_in);
+    e.last_fr = last_fr;
+    if cfg.log_rho && cfg.lift {
+        eprintln!("LOGRHO is for non-lifted points");
+        return 1;
+    }
+    if mode == "sim" && cfg.scale_diag {
+        e.w.truth = Some(d.clone());
+    }
+    let cal_set = match CalSet::from_env() {
+        Ok(c) => c,
+        Err(c) => return c,
+    };
+    // the raw inertial samples (IMURAW; SIMFINE in the simulation), before the calibration blocks that need them
+    if mode == "sim" {
+        if !sim_raw.is_empty() {
+            e.w.x.raw = Arc::new(std::mem::take(&mut sim_raw));
+            e.w.x.raw_on = true;
+            e.w.x.fr_t = stamp.clone();
+        }
+    } else if let Err(c) = srif::calx::load_raw(&mut e.w.x, &env_str("CAL").unwrap_or_default(), &stamp_s, &stamp_f) {
+        return c;
+    }
+    // (timing.rs) the time models of the cameras (before the calibration blocks: their states)
+    if let Err(c) = if mode == "sim" { srif::timing::setup_sim(&mut e, &d, stamp.len(), &rig) } else { srif::timing::setup(&mut e, &d, &stamp, &rig, io::read_kb(env_str("PHCAL"))) } {
+        return c;
+    }
+    if let Err(c) = cal::setup(&mut e, &d, &cal_set, mode == "sim") {
+        return c;
+    }
+    // (HIST) historical keyrigs
+    if let Err(c) = e.hist_setup() {
+        return c;
+    }
+    // (MR=1) matcher rigs, the reduced oracle's match file
+    if let Err(c) = e.mr_setup() {
+        return c;
+    }
+    let mut spin_log = srif::histsim::SpinLog::new(spin_truth.as_ref());
+    // the states of calx.rs: their standard deviations are computed every CALCOVN-th frame (default 100) and at the
+    // last one
+    let calx_on = e.w.x.nk > 0 || e.w.x.imu_on() || e.w.x.rs_on();
+    let cal_cov_n = (env("CALCOVN", 100.0) as i32).max(1) as usize;
+    let mut cal_sd = vec![0.0 as Real; e.w.n_cal];
+    let cal_impose = !cal_set.is_empty() && e.w.n_cal == 0;
+    // per frame: t, theta0 tau0 theta1 tau1 (deviations from the factory extrinsics), ba, bg
+    let mut state_log = env_str("STATELOG").and_then(|v| std::fs::File::create(v).ok()).map(std::io::BufWriter::new);
+    if let (Some(sl), true) = (state_log.as_mut(), calx_on) {
+        // with states of calx.rs: their values follow (in the order of their columns), then the standard deviations
+        // of all the calibration columns (as of the last frame they were computed at)
+        let nm = &e.w.x.names;
+        let vals: Vec<&str> = (0..e.w.n_cal).filter(|a| e.w.x.value(*a).is_some()).map(|a| nm[a].as_str()).collect();
+        let _ = writeln!(sl, "# t th0(3) ta0(3) th1(3) ta1(3) ba(3) bg(3) | {} | sd: {}", vals.join(" "), nm.join(" "));
+    }
+    // ---- hook of the photometric front end
+    if mode == "real" && !photo::photo_setup(&mut e, &stamp) {
+        return 1;
+    }
+    // (PLS, pls.rs) the parasitic-light row time: exposures, gyroscope rates at the frames
+    if mode == "real" {
+        if let Err(c) = srif::pls::setup(&mut e, &d, &stamp) {
+            return c;
+        }
+    }
+    // (timing.rs) the residual statistics are those of the front end's points
+    e.w.tm.id0 = if mode == "real" { e.ph.id0 } else { 0 };
+    e.want_cov = mode == "sim";
+    // (GPURES: the rows of the points on the device)
+    #[cfg(feature = "cuda")]
+    e.ds_setup();
+    let t_frames = stamp.len();
+    let mut total = 0.0;
+    // (the accumulations of the simulation statistics are in double whatever the precision of the computation)
+    let (mut se, mut nees) = ([0.0f64; 4], [0.0f64; 2]);
+    let (mut se_s, mut nees_s) = (0.0f64, 0.0f64);
+    let (mut se_y, mut nees_y) = (0.0f64, 0.0f64);
+    let mut nn = 0;
+    let sim_dbg = env_set("SIMDBG");
+    let sim_dbg_n = env("SIMDBGN", 20.0) as i32;
+    // per-frame wall times (FRAMETIMES=<file>: one line per frame "frame solve slide all K points" and then
+    // "stage=ms" for every stage that ran in the frame; times in ms)
+    let mut ftimes = prof::FrameTimes::default();
+    let mut ftimes_log = env_str("FRAMETIMES").and_then(|v| std::fs::File::create(v).ok()).map(std::io::BufWriter::new);
+    let mut stage_before: std::collections::BTreeMap<&'static str, f64> = std::collections::BTreeMap::new();
+    // (START) the first frame of this run; the trajectory lines are held back until the frames before the
+    // first one can be filled in, and while the alignment is pending (VIA)
+    let start = if mode == "real" { ((env("START", 0.0) as i32).max(0) as usize).min(t_frames.saturating_sub(1)) } else { 0 };
+    let mut held: Vec<String> = Vec::new();
+    // (VIAT: nothing is filled in backwards)
+    let mut fill_done = start == 0 || cfg.via_t > 0.0;
+    if *origin == usize::MAX {
+        *origin = start;
+    }
+    if cfg.via > 0 && cfg.via_t > 0.0 && t_frames > 0 {
+        // is this the last start the grace time allows? (the last attempt of the next one would end beyond it)
+        let lim = cfg.via_max.min(cfg.ninit.max(1));
+        let mut la = cfg.via;
+        while la + 1 + cfg.via_step <= lim {
+            la += cfg.via_step;
+        }
+        let end_next = (start + cfg.via_base + la).min(t_frames - 1);
+        e.via_final = start + cfg.via_base + la >= t_frames || stamp[end_next] - stamp[*origin] > f64::from(cfg.via_t) + 1e-3;
+    }
+    if attempt > 0 || start > 0 {
+        eprintln!("START: attempt {} from frame {} (t {})", attempt, start, g(stamp[start], 12));
+    }
+    // (VIASN) the safety net (off by default): seconds after the filter's start, speed, restarts allowed,
+    // restarts made (passed on through the environment), time of the filter's start
+    let sn_t = f64::from(env("VIASN", 0.0));
+    let sn_v = env("VIASNV", 4.0);
+    let sn_k = env("VIASNK", 2.0) as i32;
+    let sn_n = env("VIASNN", 0.0) as i32;
+    let mut sn_on: Option<f64> = None;
+    for i in start..t_frames {
+        let t0 = Instant::now();
+        if cal_impose {
+            CalSet::apply(&mut e, &d, &cal_set.at(stamp[i]), false);
+        }
+        e.want_cal_cov = calx_on && (i % cal_cov_n == 0 || i + 1 == t_frames);
+        e.add_frame(i as i32, stamp[i], &d.imu[i], &all_obs[i]);
+        if e.via_rebase {
+            // (VIAT) no alignment from this first frame: start again VIABASE frames later
+            let next = (start + cfg.via_base).min(t_frames - 1);
+            // (VIARULE) the refused candidate's velocity at that frame goes with it
+            if srif::config::env("VIARULE", 0.0) > 0.0 {
+                match e.via_carry {
+                    Some(v) => std::env::set_var("VIACARRY", format!("{:e},{:e},{:e}", v[0], v[1], v[2])),
+                    None => std::env::remove_var("VIACARRY"),
+                }
+            }
+            eprintln!("VIA: no alignment from frame {} ({} s after the first start); starting again from frame {}", start, g6(stamp[start] - stamp[*origin]), next);
+            return RESTART_CODE + next as i32;
+        }
+        if sn_t > 0.0 && e.via_state != 0 && i > start {
+            // (VIASN=s) the safety net: within s seconds of the filter's start a speed above VIASNV
+            // (4 m/s; no start of the start test exceeds 2.5 m/s in its first 10 s) means a wrong start: the run
+            // starts again from this frame (a new grace time from here; everything written so far is dropped:
+            // the trajectory then begins later), at most VIASNK (2) times
+            let t_on = *sn_on.get_or_insert(stamp[i]);
+            let v = e.w.fr.back().unwrap().x.v.norm();
+            if stamp[i] - t_on <= sn_t && !(v <= sn_v) && sn_n < sn_k && i + 1 < t_frames {
+                std::env::remove_var("VIACARRY");
+                std::env::set_var("VIASNN", (sn_n + 1).to_string());
+                *origin = usize::MAX;
+                eprintln!("VIASN: |v| {} m/s at frame {} ({} s after the filter started): implausible, starting again from frame {} (restart {} of at most {})", g6(v), i, g6(stamp[i] - t_on), i, sn_n + 1, sn_k);
+                return RESTART_CODE + i as i32;
+            }
+        }
+        if e.want_cal_cov && e.cal_cov.nrows() == e.w.n_cal {
+            for (a, s) in cal_sd.iter_mut().enumerate() {
+                *s = e.cal_cov[(a, a)].max(0.0).sqrt();
+            }
+        }
+        // ---- hook of the photometric front end
+        {
+            let _t = srif::prof::Tic::new("m:after");
+            photo::photo_after(&mut e);
+        }
+        // (PLSLOG, diagnostic)
+        e.pls_log_frame();
+        // (timing.rs) statistics
+        e.rs_count();
+        let x = e.w.fr.back().unwrap().x;
+        let (nobs, npts) = (e.w.fr.back().unwrap().obs.len(), e.pt.len());
+        let cov = e.cov_new.clone();
+        let t_solve = t0.elapsed().as_secs_f64() * 1e3;
+        e.slide();
+        let t_slide = t0.elapsed().as_secs_f64() * 1e3 - t_solve;
+        if let Some(st) = spin_truth.as_ref() {
+            spin_log.frame(&e, st, i, &x, &d.truth[i], &cal_sd);
+        }
+        if cfg.gauge > 0 {
+            e.gauge_sys();
+        }
+        if let Some(sl) = state_log.as_mut() {
+            let mut s = g(stamp[i], 10);
+            for k in 0..2 {
+                s.push(' ');
+                s.push_str(&row(e.w.cal_delta(k).as_slice(), 10));
+                s.push(' ');
+                s.push_str(&row((e.w.tc[k] - e.w.tc0[k]).as_slice(), 10));
+            }
+            if calx_on {
+                let vals: Vec<Real> = (0..e.w.n_cal).filter_map(|a| e.w.x.value(a)).collect();
+                let _ = writeln!(sl, "{} {} {} {} {}", s, row(x.ba.as_slice(), 10), row(x.bg.as_slice(), 10), row(&vals, 10), row(&cal_sd, 6));
+            } else {
+                let _ = writeln!(sl, "{} {} {}", s, row(x.ba.as_slice(), 10), row(x.bg.as_slice(), 10));
+            }
+        }
+        let t_all = t0.elapsed().as_secs_f64() * 1e3;
+        total += t_all;
+        ftimes.push(t_solve, t_slide, t_all);
+        if let Some(fl) = ftimes_log.as_mut() {
+            let mut stages = String::new();
+            for (name, tot) in prof::totals() {
+                let before = stage_before.insert(name, tot).unwrap_or(0.0);
+                if tot > before {
+                    stages.push_str(&format!(" {}={:.3}", name, 1e3 * (tot - before)));
+                }
+            }
+            let _ = writeln!(fl, "{} {:.4} {:.4} {:.4} {} {}{}", i, t_solve, t_slide, t_all, e.w.k, npts, stages);
+        }
+        if let Some(o) = out.as_mut() {
+            let line = io::traj_line(stamp[i], &x, nobs, npts, e.st.n_gate, total);
+            if !fill_done && (i + 1 >= start + cfg.ninit || i + 1 == t_frames) {
+                // (START) the frames before the first one, backwards from its estimate now (the start-up window)
+                fill_done = true;
+                if e.w.fr[0].id == start as i32 {
+                    let xs = srif::start::back_fill(&e.w.g, &d.imu, start, &e.w.fr[0].x);
+                    for (k, xk) in xs.iter().enumerate() {
+                        let _ = o.write_all(io::traj_line(stamp[k], xk, 0, 0, 0, 0.0).as_bytes());
+                    }
+                }
+            }
+            if e.via_state == 1 && cfg.via_t > 0.0 {
+                // (VIAT) the trajectory starts at the first solved frame
+                held.clear();
+                eprintln!("VIA: the filter starts at frame {} ({} s after the first start)", i, g6(stamp[i] - stamp[*origin]));
+            } else if e.via_state == 1 {
+                // (VIA) the frames before the alignment: their lines again, from the states it left in the window
+                for (hl, f) in held.iter_mut().rev().zip(e.w.fr.iter().rev().skip(1)) {
+                    *hl = io::traj_line(f.t, &f.x, 0, 0, 0, 0.0);
+                }
+            }
+            if !fill_done || e.via_state == 0 {
+                held.push(line);
+            } else {
+                for l in held.drain(..) {
+                    let _ = o.write_all(l.as_bytes());
+                }
+                let _ = o.write_all(line.as_bytes());
+            }
+        }
+        if mode == "sim" && sim_dbg && i < 20 && i as i32 % sim_dbg_n == 0 {
+            // (SIMDBG: the first frames too, outside the statistics)
+            let er = boxminus(&d.truth[i], &x);
+            let cp = M3::from_fn(|a, b| cov[(a, b)]);
+            let ca = M3::from_fn(|a, b| cov[(3 + a, 3 + b)]);
+            eprintln!(
+                "sim frame {} |dp| {} sigma {} |dth| {} sigma {} pts {} K {}",
+                i,
+                g6(V3::new(er[0], er[1], er[2]).norm()),
+                g6((cp[(0, 0)] + cp[(1, 1)] + cp[(2, 2)]).sqrt()),
+                g6(V3::new(er[3], er[4], er[5]).norm()),
+                g6((ca[(0, 0)] + ca[(1, 1)] + ca[(2, 2)]).sqrt()),
+                npts,
+                e.w.k
+            );
+        }
+        if mode == "sim" && i >= 20 {
+            let er = boxminus(&d.truth[i], &x);
+            let (ep, ea, ev) = (V3::new(er[0], er[1], er[2]), V3::new(er[3], er[4], er[5]), V3::new(er[6], er[7], er[8]));
+            se[0] += f64::from(ep.norm_squared());
+            se[1] += f64::from(ea.norm_squared());
+            se[2] += f64::from(ev.norm_squared());
+            let cp = M3::from_fn(|a, b| cov[(a, b)]);
+            let ca = M3::from_fn(|a, b| cov[(3 + a, 3 + b)]);
+            nees[0] += f64::from(ep.dot(&Ldlt::new3(&cp).solve3(&ep)));
+            nees[1] += f64::from(ea.dot(&Ldlt::new3(&ca).solve3(&ea)));
+            {
+                // the rotation about gravity (the unobservable one): error and what the filter claims of it
+                let u = x.r.transpose() * V3::new(0.0, 0.0, 1.0);
+                let ey = u.dot(&ea);
+                se_y += f64::from(ey * ey);
+                nees_y += f64::from(ey * ey / u.dot(&(ca * u)).max(srif::prec!(1e-300, 1e-30)));
+            }
+            {
+                // the scale, read from the speed: relative error of the speed along the true velocity, and what the
+                // filter claims of it
+                let vt = d.truth[i].v;
+                let cv = M3::from_fn(|a, b| cov[(6 + a, 6 + b)]);
+                let es = -ev.dot(&vt) / vt.norm_squared();
+                let vs = vt.dot(&(cv * vt)) / (vt.norm_squared() * vt.norm_squared());
+                se_s += f64::from(es * es);
+                nees_s += f64::from(es * es / vs.max(srif::prec!(1e-300, 1e-30)));
+            }
+            nn += 1;
+            if sim_dbg && i as i32 % sim_dbg_n == 0 {
+                eprintln!(
+                    "sim frame {} |dp| {} sigma {} |dth| {} sigma {} pts {} K {}",
+                    i,
+                    g6(ep.norm()),
+                    g6((cp[(0, 0)] + cp[(1, 1)] + cp[(2, 2)]).sqrt()),
+                    g6(ea.norm()),
+                    g6((ca[(0, 0)] + ca[(1, 1)] + ca[(2, 2)]).sqrt()),
+                    npts,
+                    e.w.k
+                );
+            }
+        }
+        if i % 200 == 0 {
+            eprintln!(
+                "brk frame {}/{} |p| {} |v| {} points {} K {} ms/frame {} iters/frame {}",
+                i,
+                t_frames,
+                g6(x.p.norm()),
+                g6(x.v.norm()),
+                npts,
+                e.w.k,
+                g6(total / (i + 1) as f64),
+                g6(e.st.n_iter as f64 / (i + 1) as f64)
+            );
+        }
+        if !x.p.norm().is_finite() || x.p.norm() > 1e5 {
+            eprintln!("brk diverged at frame {}", i);
+            break;
+        }
+    }
+    if let Some(o) = out.as_mut() {
+        for l in held.drain(..) {
+            let _ = o.write_all(l.as_bytes());
+        }
+        let _ = o.flush();
+    }
+    if let Some(sl) = state_log.as_mut() {
+        let _ = sl.flush();
+    }
+    let st = &e.st;
+    let c = &e.w.cfg;
+    let tf = t_frames.max(1) as f64;
+    eprintln!(
+        "brk done: NR {} NKF {} POL {}, {} ms/frame, {} iterations/frame (rejected steps {}), keyframes {}, non-keyframes {}, observations ingested {} (rows to the dense block {}), points linearized {}, observations of immature points dropped with their non-keyframe {}, gated {}, behind the camera {}",
+        c.nr,
+        c.nkf,
+        c.pol,
+        g6(total / tf),
+        g6(st.n_iter as f64 / tf),
+        st.n_rej,
+        st.n_kf,
+        st.n_non_kf,
+        st.n_ing,
+        st.n_ing_rows,
+        st.n_proc,
+        st.n_drop_imm,
+        st.n_gate,
+        st.n_behind
+    );
+    eprintln!("{}", ftimes.line());
+    if let Some(fl) = ftimes_log.as_mut() {
+        let _ = fl.flush();
+    }
+    for k in 0..2 {
+        eprintln!(
+            "  eliminations of {} scalars: {}, coupled points per scalar {}, mean coupling s {}, mean retained fraction w/(w+s) {}, weighted by the coupling {}, share of the points in the information on the scalar {}",
+            if k == 1 { "keyframe" } else { "non-keyframe" },
+            st.pass_n[k],
+            g6(st.ret_n[k] as f64 / st.pass_n[k].max(1) as f64),
+            g6(st.coup_sum[k] / st.ret_n[k].max(1) as f64),
+            g6(st.ret_sum[k] / st.ret_n[k].max(1) as f64),
+            g6(st.ret_w[k] / st.coup_sum[k].max(1e-300)),
+            g6(st.share_sum[k] / st.pass_n[k].max(1) as f64)
+        );
+    }
+    let na = st.n_obs_all.max(1) as f64;
+    eprintln!(
+        "  observations given {}: linearized into the block {} ({} %), gated {} ({} %), of tracks dropped after {} gates {} ({} %), lost with a non-keyframe (point immature) {} ({} %)",
+        st.n_obs_all,
+        st.n_ing,
+        g6(100.0 * st.n_ing as f64 / na),
+        st.n_gate,
+        g6(100.0 * st.n_gate as f64 / na),
+        c.max_strikes,
+        st.n_obs_dead,
+        g6(100.0 * st.n_obs_dead as f64 / na),
+        st.n_drop_imm,
+        g6(100.0 * st.n_drop_imm as f64 / na)
+    );
+    if c.lift {
+        eprintln!(
+            "  lifted points: transports {}, points finished {}, taken back to the non-lifted form {}, lifted in place {} (CHK: transport map against geometry {}, its derivative on the point against finite differences {}, observation rows against the model (FEJ=0) {}, residual kept on the way back {}, time spanned by the inertial samples between hosts off by {} s, residual of a row through the inertial link against the geometric one {})",
+            st.n_transport,
+            st.n_finish,
+            st.n_unlift,
+            st.n_to_lifted,
+            g6(st.lift_chk[0]),
+            g6(st.lift_chk[1]),
+            g6(st.lift_chk_row),
+            g6(st.lift_chk_back),
+            g6(st.lift_chk_t),
+            g6(st.lift_chk_q)
+        );
+    }
+    if c.fej_oc {
+        eprintln!(
+            "  FEJ=3: projections made (rows of points, inertial factors, transports) {} {} {}, left out (change above FEJOCMAX {}) {} {} {}",
+            st.n_oc[0], st.n_oc[1], st.n_oc[2], g6(c.oc_max), st.n_oc_skip[0], st.n_oc_skip[1], st.n_oc_skip[2]
+        );
+    }
+    if c.gauge > 0 {
+        e.gauge_report();
+    }
+    e.hist_report();
+    e.mr_report();
+    let c = &e.w.cfg;
+    let st = &e.st;
+    if c.rmax > 0 {
+        eprintln!("  latents {} (selection {}), share of the coupling kept {}", e.w.n_lat, c.sel, g6(if st.lat_all > 0.0 { st.lat_kept / st.lat_all } else { 1.0 }));
+    }
+    let w = &e.w;
+    if w.cal_col[0] >= 0 || w.cal_col[1] >= 0 {
+        eprintln!("  camera rotations (mrad): cam0 {} cam1 {}", row((1e3 * w.cal_delta(0)).as_slice(), 6), row((1e3 * w.cal_delta(1)).as_slice(), 6));
+    }
+    if c.chk && (w.cal_t[0] >= 0 || w.cal_t[1] >= 0) {
+        eprintln!("  CHK: columns on the camera positions against finite differences (FEJ=0) {}", g6(st.cal_chk_t));
+    }
+    if w.cal_t[0] >= 0 || w.cal_t[1] >= 0 {
+        eprintln!("  camera positions (mm): cam0 {} cam1 {}", row((1e3 * (w.tc[0] - w.tc0[0])).as_slice(), 6), row((1e3 * (w.tc[1] - w.tc0[1])).as_slice(), 6));
+    }
+    if e.rc.on {
+        eprintln!("{}", e.rc.line());
+    }
+    if calx_on || e.w.x.raw_on {
+        srif::calx::report(&e, &cal_sd, if mode == "sim" { sim_truth.as_ref() } else { None });
+    }
+    if mode == "real" {
+        // ---- hook of the photometric front end
+        photo::photo_done(&mut e);
+        srif::photo::lplog::done();
+        e.pls_done();
+    }
+    // (timing.rs) the cameras at the moved pose
+    e.rs_done();
+    if let Some(st) = spin_truth.as_ref() {
+        spin_log.done(&e, st, &cal_sd);
+    }
+    if mode == "sim" {
+        let st = &e.st;
+        let c = &e.w.cfg;
+        let nnf = nn as f64;
+        let (ga, g2) = (st.sc_ga, st.sc_g2);
+        println!(
+            "sim POL {} NR {} NKF {}: rmse position {} m, attitude {} mrad, velocity {} m/s; NEES position {} attitude {} (3 if consistent); {} ms/frame; scale (speed) rms {} % chi2 {} (1 if consistent); false scale information per observation {} true {} mismatch mean {} % spread {} %; yaw rms {} mrad chi2 {}",
+            c.pol,
+            c.nr,
+            c.nkf,
+            g6((se[0] / nnf).sqrt()),
+            g6(1e3 * (se[1] / nnf).sqrt()),
+            g6((se[2] / nnf).sqrt()),
+            g6(nees[0] / nnf),
+            g6(nees[1] / nnf),
+            g6(total / t_frames as f64),
+            g6(100.0 * (se_s / nnf).sqrt()),
+            g6(nees_s / nnf),
+            g6(if st.sc_n != 0 { st.sc_false / st.sc_n as f64 } else { 0.0 }),
+            g6(if st.sc_n != 0 { st.sc_true / st.sc_n as f64 } else { 0.0 }),
+            g6(if g2 > 0.0 { 100.0 * ga / g2 } else { 0.0 }),
+            g6(if g2 > 0.0 { 100.0 * (st.sc_ga2 / g2 - (ga / g2) * (ga / g2)).max(0.0).sqrt() } else { 0.0 }),
+            g6(1e3 * (se_y / nnf).sqrt()),
+            g6(nees_y / nnf)
+        );
+    }
+    0
+}

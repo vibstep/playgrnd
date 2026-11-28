@@ -1,0 +1,57 @@
+# aria_rgb.rig : Project Aria glasses with the RGB camera as a third camera (the configuration "g" of report/rgb_camera.md: RGB=1
+# RGBTD=-2.5 CAL+=r2t2i2, report/rgb_camera.md). The two SLAM cameras as in aria.rig; camera 2: the RGB camera
+# (IMX577, 1408 x 1408 colour JPEG at 10 Hz, rolling shutter, its own stamps). Its calibration file (lines K E S T)
+# and the records of its stream: RGBCAL, RGBCSV when set (e.g. out/jobs/rg_cal/<seq>_rgb_cal.txt,
+# out/jobs/rg_data/<seq>_rgb.csv), else made from the .vrs recording (vrs:rgb, timing.rs side_text); the images from
+# the .vrs recording (PHVRS, feature vrs).
+RIG_NAME=aria_rgb
+RIG_NCAM=3
+CAM0_NAME=slam-left
+CAM0_CAL=phcal:0
+CAM0_STREAM=slam
+CAM0_SHUTTER=global
+CAM0_OFFSET=0
+CAM0_TIME=shift
+CAM0_PLS=1
+CAM0_WIN=-6,20
+CAM0_STATES=rti
+CAM0_FE=slam
+CAM1_NAME=slam-right
+CAM1_CAL=phcal:1
+CAM1_STREAM=slam
+CAM1_SHUTTER=global
+CAM1_OFFSET=0
+CAM1_TIME=shift
+CAM1_PLS=1
+CAM1_WIN=-6,20
+CAM1_STATES=rti
+CAM1_FE=slam
+# -- camera 2: the RGB camera
+CAM2_NAME=RGB
+CAM2_CAL=${RGBCAL:-vrs:rgb}
+CAM2_STREAM=vrs:rgb
+CAM2_RECORDS=${RGBCSV:-vrs:rgb}
+CAM2_LEAD=5
+CAM2_SHUTTER=rolling
+# readout first row to last (ms; documented 5.0, not settled: 4.1-5.4 measured) and time offset (ms: the centre row is
+# 2.5 ms after the stamp, measured on both pairs of glasses)
+CAM2_READOUT=5
+CAM2_OFFSET=-2.5
+# full: residual at the moved pose with the velocity columns (tau reaches 50 ms when the filter's frames are the other
+# SLAM frames); window: auto (the stamp offsets of the stream +- (readout / 2 + |offset| + 5 ms))
+CAM2_TIME=full
+CAM2_WIN=auto
+# extrinsics and focal length as states (required: report/rgb_camera.md 6.1); offset and readout constants (add o u
+# for them as states: priors CAM2_OFFSIG 2 ms, CAM2_ROSIG 0.5 ms)
+CAM2_STATES=rti
+CAM2_ROTSIG=5
+CAM2_TRSIG=1
+# front end: an auxiliary camera: primary points followed into it and points made on it (USE 3), hosted in the left
+# SLAM camera (ANCHOR 0, HOST 0), the right one searched for the distance (PARTNER 1); image at 1/2 (LEV 1)
+CAM2_FE=aux
+CAM2_USE=3
+CAM2_LEV=1
+CAM2_W=1
+CAM2_HOST=0
+CAM2_ANCHOR=0
+CAM2_PARTNER=1

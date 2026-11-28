@@ -1,0 +1,27 @@
+[package]
+name = "srif-track"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "srif_track"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srif-track"
+path = "src/main.rs"
+
+# cuda: the GPU path (run-time option --gpu; kernels in ../gpu, needs the CUDA toolkit, CUDA_HOME). Without the
+# feature the crate is the CPU tracker and needs no toolkit.
+# vrs: the images read from the Aria .vrs recording (run-time option --vrs; Meta's VRS library, ../vrs/README.md).
+# Without the feature the crate does not need the library.
+[features]
+cuda = ["dep:srif-gpu"]
+vrs = ["dep:srif-vrs"]
+
+[dependencies]
+png = "0.17"
+rayon = { workspace = true }
+srif-gpu = { path = "../gpu", optional = true }
+srif-vrs = { path = "../vrs", optional = true }

@@ -1,0 +1,1 @@
+sim POL 0 NR 5 NKF 1: rmse position 0.0370227 m, attitude 2.60234 mrad, velocity 0.0134044 m/s; NEES position 4.31666 attitude 6.48953 (3 if consistent); X ms/frame; scale (speed) rms 0.678672 % chi2 0.472096 (1 if consistent); false scale information per observation 0.0407214 true 0.795613 mismatch mean -0.0100623 % spread 0.114909 %; yaw rms 0.851084 mrad chi2 5.04292

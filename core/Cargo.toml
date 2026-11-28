@@ -1,0 +1,46 @@
+# srif (srif/core): the estimator (square-root information filter with SCHUR points) with its photometric front end,
+# the general camera rig (rigs/*.rig, timing.rs), the RGB camera of the Aria glasses, the calibration states, the
+# parasitic-light row time, the Earth's rotation, the RC pre-integrator (src/pre), historical keyrigs, matcher
+# rigs, the cross-blurred alignment and the start fix at rest; every feature beyond the default is off unless switched
+# on (README.md). Binary `srif`. Since 2026-11-27 the consolidated crate (report/one_crate.md of the estimator
+# directory); the earlier copies are in git under the tag srif-copies-2026-11-27.
+# Feature `cuda`: the GPU paths (kernels in ../gpu, needs the CUDA toolkit, CUDA_HOME), selected at run time with
+# GPU=1; without it the crate is the CPU estimator and needs no toolkit.
+[package]
+name = "srif"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "srif"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srif"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = ["dep:srif-gpu"]
+# f32: the computation in single precision (the type `Real` of lib.rs; the GPU kernels follow); what stays in double
+# is listed in README.md
+f32 = ["srif-gpu?/f32"]
+# vrs: the front end's images read from the Aria .vrs recording (run-time switch PHVRS=<file.vrs>; Meta's VRS
+# library, ../vrs/README.md). Without the feature the crate does not need the library.
+vrs = ["dep:srif-vrs"]
+# rc_tests: the tests of the vendored RC files (src/pre, PREINT); they need the crates rand and rand_distr,
+# which are not dependencies here: not compiled
+rc_tests = []
+
+[dependencies]
+nalgebra = { workspace = true }
+rayon = { workspace = true }
+# matrix products of the dense kernels (kern.rs); the same crate nalgebra multiplies with
+matrixmultiply = "0.3"
+# (photometric front end: PNG decoding, as the track crate)
+png = "0.17"
+srif-gpu = { path = "../gpu", optional = true }
+srif-vrs = { path = "../vrs", optional = true }
+# camera models with intrinsics Jacobians, slicing of raw inertial samples, VI-BA's priors (calx.rs)
+srif-models = { path = "../models" }

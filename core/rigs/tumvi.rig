@@ -1,0 +1,21 @@
+# tumvi.rig : TUM-VI (the 512 x 512 stereo pair, Kannala-Brandt, global shutter, hardware-synchronized with the
+# IMU). With srif/run.sh (no profile) this is today's configuration: models from PHCAL (data/tumvi/<seq>_kb.txt),
+# extrinsics from the tracks file, no time model, extrinsics as states (run.sh's CAL=r0t0r1t1).
+RIG_NAME=tumvi
+RIG_NCAM=2
+CAM0_NAME=cam0
+CAM0_CAL=phcal:0
+CAM0_STREAM=slam
+CAM0_SHUTTER=global
+CAM0_OFFSET=0
+CAM0_TIME=stamp
+CAM0_STATES=rt
+CAM0_FE=slam
+CAM1_NAME=cam1
+CAM1_CAL=phcal:1
+CAM1_STREAM=slam
+CAM1_SHUTTER=global
+CAM1_OFFSET=0
+CAM1_TIME=stamp
+CAM1_STATES=rt
+CAM1_FE=slam

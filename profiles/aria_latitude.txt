@@ -1,0 +1,20 @@
+# aria_latitude.txt : latitude (deg, north positive) per LaMAria recording, for the Earth's rotation (EARTHLAT,
+# vertical component only; srif/core README, "The Earth's rotation"). Read by run_profile.sh (profile aria.env,
+# key RP_LATTAB). Lines "<recording> <latitude>"; the line "* <latitude>" is used for a LaMAria recording not listed.
+# The eleven recordings with control points: from the survey (report/earth_rotation.md section 2; the table
+# report/earth/study/er_north.txt, whose third column, north, is not used here). The default line is the mean of the
+# eleven (47.370 .. 47.379): every LaMAria recording is from the same site in Zurich. [Not verified one by one for
+# the recordings without control points; an error of 0.01 deg changes the term by 2e-4 of itself, one of 5 deg by
+# 8 %.]
+R_11_5cp 47.3788
+R_12_10cp 47.3779
+R_13_15cp 47.3754
+sequence_1_19 47.3704
+sequence_1_20 47.3710
+sequence_2_11 47.3718
+sequence_2_12 47.3763
+sequence_3_17 47.3739
+sequence_3_18 47.3740
+sequence_4_10 47.3760
+sequence_4_11 47.3740
+* 47.3745

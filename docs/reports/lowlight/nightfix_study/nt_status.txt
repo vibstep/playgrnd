@@ -1,0 +1,60 @@
+nt_status.txt : low-light fixes (sequence_4_2 divergence; blur / noise weights of the SLAM cameras; REACQ=2 at night). Newest block first.
+Marks: [meas] measured, [read] my reading, [nd] not determined. Code: srif/core_night (package srif-night, binary
+srif_night, its own cargo workspace: srif/Cargo.toml NOT modified); frozen binaries out/jobs/nt_bin/v0 (= copy of core,
+bit-identical to build/srif_u6), v1 (+RESTPH), v2 (+NTBLUR, NTZB). Runs: out/srif/<seq>_NT*; markers out/jobs/nt/mark/;
+lists / plans out/jobs/nt/*.list, *.plan; scripts out/jobs/nt_*.
+
+STATUS 2026-11-26 19:00 UTC (user's question via coordinator: are the night losses noise / speckles?)
+ 1. Image noise at gain 15, 14 ms (sequence_4_2 still frames 0.5-2.5 s, nt_noise.py) [meas]: temporal sigma 1.0-7.3 DN
+    growing as shot noise (sigma^2 ~ 0.3-0.5 x I); in the front end's sqrt units (16 sqrt I) about 5 (3.4-6.0).
+    Fixed pattern: pixels > 5 DN off their 3x3 median in the temporal mean: 1e-5 .. 1e-4 of flat pixels (negligible).
+    Speckles: |I - median3x3| > 6 sigma on 4e-4 of flat pixels (Gaussian 2e-9): real but ~1 % of 5x5 patches.
+ 2. Correlation test logged per alignment (v4, NTZLOG, 4_11 first 3000 frames, 350 k alignments) [meas]: 24.9 % lost
+    (zncc < 0.75); lost patches have template contrast c_t median 9.8 against 24.9 for those that pass. By c_t / noise:
+    < 1.5: 97 % lost, 1.5-2: 88 %, 2-3: 35 %, 3-4: 13 %, > 4: 5-9 %. A correct match on a patch with c_t < 2 s cannot
+    reach 0.75 by noise alone (model 1 - s^2/c^2); these are 52 % of the losses. Dropping the 1 / 2 worst pixels rescues
+    15 / 25 % of the lost (speckles do not dominate); noise-aware threshold rho - 0.2 (floor 0.5) rescues 46 %. Blur:
+    lost 19.5 % (b < 0.5 px) -> 30 % (b > 4 px). By day (2_11): 4.3 % lost.
+ 3. Directional blur (NTD, fitted c) on 4_11: 75.2 / 74.0 (K 79.8 / 83.0); isotropic fitted (NTB): 88.3 / 86.5; directional
+    physical c = 1 (NTDp): 84.4; REACQ=2 instead of keyrigs (NTR): 70.3 / 70.9 [meas, official score].
+ 4. Running: matching setups on 4_11 3000 frames (NTZN 0.2, NTZDROP 2, NTMED, PHR=3), then the rest of the lanes.
+
+STATUS 2026-11-26 17:40 UTC (user's direction via coordinator: directional blur noise)
+ 1. v3 = v2 + NTBLURMODE=2: per observation 2x2 whitening W = w (I - k d d'), d = predicted image-motion direction
+    (gyro rate at the stamp + velocity for points with a known distance), sigma_along^2 = s0^2 + c b^2/12, sigma_across^2 =
+    s0^2 + cx b^2/12 (NTBLURM=1). Off: v3 = u6 bit for bit (390 poses of 4_2); isotropic v3 = v2 bit for bit (90 poses).
+    Four-lane SIMD observation model bypassed while directional weights are on (scalar path).
+ 2. Residuals of surviving observations along / across the predicted motion [meas, PLSLOG of the D run, nt_dirres.py]:
+    night 4_11 photometric along 0.21 -> 0.50 px, across 0.21 -> 0.31 px (b 0.3 -> 7.3 px): c_along 0.059, c_across 0.015
+    (physical 1: 17x lower: the survivors of the correlation test); corner tracks isotropic (along = across, c 0.02);
+    day 2_11 no blur (b < 1.3 px), nothing to fit. Under the directional weights the along residuals grow (c 0.26-0.29 in
+    the first 300 frames of 4_11): the measured c depends on the weighting.
+ 3. Correlation losses vs blur per 200-frame window: Spearman 0.32 / 0.21 / 0.28 (4_11 / 4_10 / 4_3): weak; 100-140
+    losses per frame even in low-blur windows [meas, window level only]. NTZB (isotropic threshold relaxation, 0.15):
+    zncc losses -10 %, 4_11 86.8 (1 sample). No directional correlation test built.
+ 4. Isotropic fitted weights (NTB, 1 sample): 4_11 88.3 (K 79.8/83.0), 4_10 82.1 (K 81.1/89.0), path 4_3 0.52 m (K 0.46/
+    0.38), 4_5 0.70 m (K 1.01/1.12). Second samples, directional (fitted c, physical c=1), REACQ=2 x2, RESTPH set runs:
+    running in two lanes of 2 threads (pA/pB plans).
+
+STATUS 2026-11-26 16:20 UTC
+ 1. RESTPH=1 (srif_night v1/v2): sequence_4_2 full length runs in both samples: path error vs SLAM Dunk batch 1.30 / 1.28 m
+    (was: diverged x 4; SD VIO 7.4 m), largest speed 1.86 m/s, heading drift +0.04 deg/min [meas].
+ 2. Switches off: v2 = build/srif_u6 bit for bit (390 poses of 4_2) [meas].
+ 3. Start test 191 starts (Aria profile + rule 2, v2, RESTPH 0 vs 1): 171 identical, 20 differ, all of them starts at rest
+    with a hold (0.2-4.3 s); ran away / slow 0/0 -> 0/0; on the 20: median change of errors ~0 (ep20 better 9 worse 11,
+    largest worse M049 0.49 -> 0.77 m, largest better M045 0.25 -> 0.16 m) [meas]. nt_res_Ao/Ar.txt, nt_stsame.py.
+ 4. At-rest starts of the set runs (60 frames, v2): released at the first frame (identical) on 1_10 1_11 1_12 1_14 1_18
+    3_17 3_4 3_9 4_11 4_7; held 0.3-0.8 s (changed) on 1_13 1_1 1_2 1_5 1_6 3_1 3_2 3_3 3_5 -> full-length runs queued.
+    (4_1, 4_8 start at rest too: .vrs deleted, not checked.)
+ 5. Running: blur / REACQ screening (lA), then RESTPH set runs (lR).
+
+STATUS 2026-11-26 14:45 UTC
+ 1. sequence_4_2 cause found [meas]: photometric points made while the wearer still stands at rest after the start at rest
+    (2.5 s, looking down at a phone; night: 3.5 % of new points get a stereo depth) are what the divergence needs. With
+    the photometric front end held until the inertial samples show motion (PHSTART=2.45 / 3 / 10, or the new rule
+    RESTPH=1) the first 40 s run (|v| at 20 s 0.52 m/s, SLAM Dunk batch 0.34) in both rounding samples; with the corner
+    tracks also removed during the rest it runs too; with the corner tracks removed but photometric points made at rest
+    it diverges. SLAM Dunk's VIO ALSO diverges on 4_2 at its own cadence (also starting 1 s or 5 s later) and only its
+    20 Hz recovery attempt runs (recovery.json): the report's "SLAM Dunk's VIO runs through it" holds only for that.
+ 2. Running: full length 4_2 with RESTPH=1 (two samples), then the at-rest starts of sets 1/3/4 (60 frames) and the
+    bit checks; NTBLUR / NTZB built (v2), not yet measured.

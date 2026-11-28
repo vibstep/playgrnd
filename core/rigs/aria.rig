@@ -1,0 +1,32 @@
+# aria.rig : Project Aria glasses (LaMAria recordings): the two global-shutter SLAM cameras (OV7251, 640 x 480,
+# Fisheye624, triggered with the frames). With srif/run.sh + profiles/aria.env this is today's default configuration
+# (the same numbers as without RIG): the cameras' models come from PHCAL, their extrinsics from the tracks file, the
+# parasitic-light row time (pls.rs, switches PLS* of the profile) is their time model as a shift of the measurement.
+# Every key can be overridden from the environment (CAM0_TIME=full ...). See srif/core/src/rig.rs.
+RIG_NAME=aria
+RIG_NCAM=2
+# -- camera 0: left SLAM camera
+CAM0_NAME=slam-left
+CAM0_CAL=phcal:0
+CAM0_STREAM=slam
+CAM0_SHUTTER=global
+# t_true = stamp - offset (ms); the factory value of the SLAM cameras is 0 (report/exposure.md 15.1)
+CAM0_OFFSET=0
+# shift: the 'rigid' form for a window of a few ms (the parasitic-light model); [-PLSHALFB, PLSHALF] ms
+CAM0_TIME=shift
+CAM0_PLS=1
+CAM0_WIN=-6,20
+# states (letters r t i o u): extrinsics and intrinsics as in the profile's CAL=r0t0r1t1i0i1gm; time offset fixed
+CAM0_STATES=rti
+CAM0_FE=slam
+# -- camera 1: right SLAM camera
+CAM1_NAME=slam-right
+CAM1_CAL=phcal:1
+CAM1_STREAM=slam
+CAM1_SHUTTER=global
+CAM1_OFFSET=0
+CAM1_TIME=shift
+CAM1_PLS=1
+CAM1_WIN=-6,20
+CAM1_STATES=rti
+CAM1_FE=slam

@@ -1,0 +1,25 @@
+# srif: the bracket estimator (square-root information filter with SCHUR points) as a Rust workspace.
+#   core/    the estimator, its front end, the simulation and the self-tests (package and binary `srif`; README.md); the
+#            consolidated crate since 2026-11-27 (the experiment copies core_rgb, core_gen, core_night, core_mr are in
+#            git under the tag srif-copies-2026-11-27)
+#   models/  camera models and the inertial model with all calibration parameters (library)
+#   eval/    trajectory evaluation (binary `srif-eval`)
+#   track/   corner tracker (binary `srif-track`), writes the tracks file the estimator reads
+#   gpu/     CUDA kernels of the tracker, the front end and the estimator (features `cuda` of core and track)
+#   vrs/     Aria .vrs recordings read with Meta's VRS library (binary `srif-vrs`; features `vrs` of core and track)
+#   docs/    DESIGN.md: the design overview of the estimator
+# run.sh: one recording through the whole pipeline; batch.sh: a list of runs; score.sh: the LaMAria benchmark's
+# score; regress.sh [quick|full]: the regression suite (run it after every change); profiles/: device profiles.
+[workspace]
+resolver = "2"
+members = ["core", "models", "eval", "track", "gpu", "vrs"]
+
+[workspace.dependencies]
+nalgebra = "0.35"
+rayon = "1.12"
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 16
+panic = "abort"

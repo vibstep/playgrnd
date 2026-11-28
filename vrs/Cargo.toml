@@ -1,0 +1,24 @@
+# srif-vrs: reading Meta Aria .vrs recordings with Meta's VRS library (C++, built by build_vrs.sh into
+# ~/vio_ref/vrs_src, or VRS_PREFIX) through the C shim cpp/shim.{h,cpp}. Library `srif_vrs`, binary `srif-vrs`
+# (info, dump-image, dump-imu, check-png). README.md.
+[package]
+name = "srif-vrs"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "srif_vrs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srif-vrs"
+path = "src/main.rs"
+
+[dependencies]
+# PNG reading and writing of the CLI (check-png, dump-image); the same crate as the tracker and the front end
+png = "0.17"
+rayon = { workspace = true }
+
+[build-dependencies]
+cc = "1"

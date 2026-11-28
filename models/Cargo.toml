@@ -1,0 +1,12 @@
+[package]
+name = "srif-models"
+version = "0.1.0"
+edition = "2021"
+description = "Sensor models of a visual-inertial system: camera projections with intrinsics Jacobians, inertial propagation with every calibration parameter, second IMU, priors and random walks"
+
+[lib]
+name = "srif_models"
+path = "src/lib.rs"
+
+[dependencies]
+nalgebra = { workspace = true }

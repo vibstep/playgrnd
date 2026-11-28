@@ -1,0 +1,15 @@
+# seq  t_from_first_image_s  t_abs_s  direction  ramp_s  B_before_ms  B_after_ms  right_cam_crossing_dt_s  ramp_start_s  ramp_end_s  kind  (ex_trans.py; B = exposure x gain of the left camera; kind by eye, see ex_trans.py)
+sequence_1_19   293.40 357.842 out->in   3.80    0.190    2.489  -3.65   290.30   294.10 view
+sequence_1_19   369.80 434.242 in->out   4.95   19.152    0.190  -0.30   365.85   370.80 passage
+sequence_1_20   241.40 1246.749 in->out   2.45    4.313    0.342   +nan   239.45   241.90 passage
+sequence_1_20   254.95 1260.299 out->in   2.40    0.342    2.831   +nan   254.15   256.55 view
+sequence_1_20   306.35 1311.699 out->in   4.50    0.380    2.394  -2.90   303.90   308.40 view
+sequence_1_20   334.10 1339.449 in->out   2.15    2.280    0.304  +1.10   332.50   334.65 view
+sequence_1_20   343.90 1349.249 out->in   3.70    0.304    5.396  -1.05   343.40   347.10 passage
+sequence_2_12   588.85 3927.272 out->in   3.60    0.019    3.952  +0.20   586.30   589.90 door
+sequence_2_12   657.45 3995.872 in->out   4.95    2.964    0.019  +2.25   655.15   660.10 door
+sequence_2_12   815.85 4154.272 out->in   7.10    0.038   19.608  +0.00   811.15   818.25 door
+sequence_2_12   877.95 4216.372 in->out   4.45    8.056    0.019  +0.45   874.75   879.20 door
+sequence_3_17   204.50 356.849 in->out   6.55    5.852    0.038  -0.45   202.15   208.70 door
+sequence_3_17   477.05 629.399 in->out   2.65    2.964    0.152  -0.90   475.40   478.05 door
+sequence_3_17  1584.95 1737.299 in->out   2.65    2.679    0.019  -0.40  1583.30  1585.95 door

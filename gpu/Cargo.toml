@@ -1,0 +1,28 @@
+# srif-gpu: CUDA kernels of the tracker, the front end and the estimator (cuda/*.cu, compiled by nvcc in build.rs
+# into a static library), the FFI declarations and safe wrappers that own device buffers. No Rust CUDA framework:
+# the CUDA runtime is linked statically, cuBLAS / cuSOLVER dynamically (rpath set by the binaries' build scripts
+# from DEP_SRIFCUDA_LIBDIR). CUDA_HOME (default /usr/local/cuda) selects the toolkit; GPU_ARCH (default sm_75).
+[package]
+name = "srif-gpu"
+version = "0.1.0"
+edition = "2021"
+links = "srifcuda"
+build = "build.rs"
+
+[lib]
+name = "srif_gpu"
+path = "src/lib.rs"
+
+[features]
+# f32: the estimator and front-end kernels in single precision (cuda/real.h, -DSRIF_F32; `Real` = f32)
+f32 = ["srif/f32"]
+
+[dependencies]
+
+[dev-dependencies]
+png = "0.17"
+# (tests/photo.rs: the CPU functions of the front end of the estimator crate, without its GPU paths)
+srif = { path = "../core", default-features = false }
+# tests/track.rs compares the tracker kernels with the CPU functions they replace (srif-track without its `cuda`
+# feature, so no cycle)
+srif-track = { path = "../track" }

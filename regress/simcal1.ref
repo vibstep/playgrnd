@@ -1,0 +1,5 @@
+simcal i0.f truth 0.6 estimate 0.63426988 sigma 0.0799648 prior 1
+sim i0: max |error| / sigma 0.428562, chi2 / n 0.183666 (1 if consistent)
+simcal i1.f truth -0.4 estimate -0.36849441 sigma 0.0802026 prior 1
+sim i1: max |error| / sigma 0.392825, chi2 / n 0.154311 (1 if consistent)
+sim POL 0 NR 5 NKF 1: rmse position 0.0242532 m, attitude 2.55297 mrad, velocity 0.0130033 m/s; NEES position 2.57439 attitude 7.81702 (3 if consistent); X ms/frame; scale (speed) rms 0.360938 % chi2 1.84131 (1 if consistent); false scale information per observation 4.78022 true 310.161 mismatch mean 0.171924 % spread 0.962966 %; yaw rms 0.932675 mrad chi2 1.20812
