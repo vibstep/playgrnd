@@ -167,6 +167,14 @@ Built and switchable, off in `profiles/aria.env`; each needs more evidence befor
 - Three turn-test clips run away under several variants (R_12 clip 2, 2_11 clip 0, 1_20 clip 2).
 - Tracker: residual 0.27 m difference to OpenCV tracks on TUM-VI outdoors1 not established.
 - Points with unobservable depth are linearized; the "coupled" test in the point elimination is decided by rounding.
+- Bridge: a short first segment is left out (`BRGDROPLEAD`). It could be kept by its own shape, placed against the
+  next segment with soft (covariance-weighted) conditions at its end instead of exact ones.
+- Bridge: no fall-back yet when the end conditions stay inconsistent (large chi-square, or the `baro` flag): the
+  junction is flagged, the bridge is still applied.
+- The points rule for lost tracking can keep the last seconds of a segment whose states are already wrong when the
+  segment ends within the start phase (the accelerometer-bias rule is not evaluated there).
+- Bridge: the stated vertical uncertainty of a placement is smaller than the differences to the barometer (before
+  the barometric condition); the horizontal one has no such independent check.
 
 ## D. Retired
 

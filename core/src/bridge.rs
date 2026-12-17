@@ -35,6 +35,24 @@
 //! pose and c, and with BRGBBACK the previous segment's lines after b, carry the bridge's states and keep their
 //! observation counts (replaced).
 //!
+//! **The barometer** (BRGBARO=<file> of lines `t pressure_Pa ...`): the height change from b to c of the standard
+//! atmosphere, of the median pressures within BRGBAROWIN seconds of each end. The bridge is first solved without it
+//! (its vertical displacement p_N.z - p_0.z, the world's z being up, and that displacement's posterior standard
+//! deviation give the test: the innovation in standard deviations); then, unless BRGBAROUSE=0, once more with the
+//! terminal measurement extended by one noisy row, p_N.z - p_0.z = dz_baro with standard deviation BRGBAROSD
+//! (S = H P_N H' + R, R zero for the 11 exact rows); that solve gives the placement and the states.
+//!
+//! **Retries** (BRGCHI2, BRGRETRY): a solve whose nis exceeds BRGCHI2, or whose barometer's test is at least
+//! BRGBAROFLAG standard deviations, is inconsistent (an end state is wrong, typically the previous segment's last
+//! seconds); the gap is then solved again with b earlier and c later by the tries of BRGRETRY in order (`choose`), and
+//! the first consistent one is used for everything; none: the base, flagged `fail`.
+//!
+//! **Segments left out** (BRGDROP=auto): the leading ones, a first segment shorter than BRGDROPLEAD (it ended within
+//! the filter's start phase, the calibration's hold and opening, and has not settled) with the following ones that are
+//! shorter than BRGDROPLEAD too, up to the first segment of at least BRGDROPLEAD; the joined trajectory then begins with
+//! that segment as the input places it. Then the inner ones: after the first kept segment and before the last, shorter
+//! than BRGDROPLEN.
+//!
 //! Output `<out>`: the joined trajectory, one line per frame from the first pose to the last, the format of
 //! `io::traj_line` (lines not changed are copied as they are); `<out>.brg`: one line per bridge (`BRG_HEAD`).
 use crate::Real;
@@ -223,19 +241,57 @@ pub fn forward(w: &Win, xb: &Nav, iv: &[Interval]) -> Vec<Nav> {
     x
 }
 
+/// The barometric condition of a bridge (BRGBARO): the vertical displacement from b to c, p_N.z - p_0.z (the world's z
+/// is up: gravity is (0, 0, -g)), measured as `dz` with variance `var`; one more, noisy, row of the terminal
+/// measurement
+#[derive(Clone, Copy, Debug)]
+pub struct Baro {
+    pub dz: f64,
+    pub var: f64,
+}
+
 /// one pass of the smoother at the trajectory `xh`
 pub struct Pass {
     /// the correction of every state (error coordinates)
     pub delta: Vec<V15d>,
-    /// r' S^-1 r, and r = z - h(xh_N) - H m_N
+    /// r' S^-1 r (with the barometric row: of all 12 rows), and r = z - h(xh_N) - H m_N of the 11 end conditions
     pub chi2: f64,
     pub r: V11,
+    /// the barometric row's r (NaN without it)
+    pub rb: f64,
     /// the posterior covariance at c (error coordinates at xh_N) and of the placement: position (3) and heading
     /// (rotation about the world's vertical)
     pub pplus: M15d,
     pub cov4: M4d,
 }
+
+/// The terminal measurement of the smoother: rows H (D x 15) with z - h(xh_N) = `r0`, at the forward pass's m_N, P_N;
+/// all rows exact except the last with variance `var_last` (S = H P_N H' + R, R zero but that one). Returns lambda_N,
+/// r' S^-1 r, r and the posterior P_N - P_N H' S^-1 H P_N.
+fn terminal<const D: usize>(h: &SMatrix<f64, D, 15>, r0: &SVector<f64, D>, var_last: Option<f64>, mn: &V15d, pn: &M15d) -> Result<(V15d, f64, SVector<f64, D>, M15d), String> {
+    let r = r0 - h * mn;
+    let s = h * pn * h.transpose();
+    let mut s = 0.5 * (s + s.transpose());
+    if let Some(v) = var_last {
+        s[(D - 1, D - 1)] += v;
+    }
+    let ch = match s.cholesky() {
+        Some(c) => c,
+        None => return Err("the covariance of the end conditions at c is not positive definite (no noise or no bias walk?)".into()),
+    };
+    let sir = ch.solve(&r);
+    let chi2 = r.dot(&sir);
+    let lam: V15d = h.transpose() * sir;
+    let hp = h * pn;
+    let pplus = pn - hp.transpose() * ch.solve(&hp);
+    Ok((lam, chi2, r, pplus))
+}
+
 pub fn pass(w: &Win, xh: &[Nav], iv: &[Interval], z: &Ends) -> Result<Pass, String> {
+    pass_b(w, xh, iv, z, None)
+}
+/// `pass` with the barometric row (`baro`) appended to the 11 end conditions
+pub fn pass_b(w: &Win, xh: &[Nav], iv: &[Interval], z: &Ends, baro: Option<Baro>) -> Result<Pass, String> {
     let n = iv.len();
     assert_eq!(xh.len(), n + 1);
     let mut phi: Vec<M15d> = Vec::with_capacity(n);
@@ -256,24 +312,30 @@ pub fn pass(w: &Win, xh: &[Nav], iv: &[Interval], z: &Ends) -> Result<Pass, Stri
         phi.push(ph);
     }
     let (r0, h) = resid(&xh[n], z);
-    let r = r0 - h * m[n];
-    let s = h * p[n] * h.transpose();
-    let s = 0.5 * (s + s.transpose());
-    let ch = match s.cholesky() {
-        Some(c) => c,
-        None => return Err("the covariance of the end conditions at c is not positive definite (no noise or no bias walk?)".into()),
+    let (mut lam, chi2, r, rb, pplus) = match baro {
+        None => {
+            let (lam, chi2, r, pplus) = terminal::<11>(&h, &r0, None, &m[n], &p[n])?;
+            (lam, chi2, r, f64::NAN, pplus)
+        }
+        Some(b) => {
+            // the 12th row: dz - (p_N.z - p_0.z); x_0 is exact (P_0 = 0, delta_0 = 0), so the row's H is the z
+            // position at N alone
+            let mut h12 = SMatrix::<f64, 12, 15>::zeros();
+            h12.fixed_rows_mut::<11>(0).copy_from(&h);
+            h12[(11, 2)] = 1.0;
+            let mut r12 = SVector::<f64, 12>::zeros();
+            r12.fixed_rows_mut::<11>(0).copy_from(&r0);
+            r12[11] = b.dz - (f64::from(xh[n].p.z) - f64::from(xh[0].p.z));
+            let (lam, chi2, r, pplus) = terminal::<12>(&h12, &r12, Some(b.var), &m[n], &p[n])?;
+            (lam, chi2, r.fixed_rows::<11>(0).into_owned(), r[11], pplus)
+        }
     };
-    let sir = ch.solve(&r);
-    let chi2 = r.dot(&sir);
-    let mut lam: V15d = h.transpose() * sir;
     let mut delta = vec![V15d::zeros(); n + 1];
     delta[n] = m[n] + p[n] * lam;
     for k in (0..n).rev() {
         lam = phi[k].transpose() * lam;
         delta[k] = m[k] + p[k] * lam;
     }
-    let hp = h * p[n];
-    let pplus = p[n] - hp.transpose() * ch.solve(&hp);
     let rn = m3d(&xh[n].r);
     let mut j = SMatrix::<f64, 4, 15>::zeros();
     for a in 0..3 {
@@ -281,7 +343,7 @@ pub fn pass(w: &Win, xh: &[Nav], iv: &[Interval], z: &Ends) -> Result<Pass, Stri
         j[(3, 3 + a)] = rn[(2, a)];
     }
     let cov4 = j * pplus * j.transpose();
-    Ok(Pass { delta, chi2, r, pplus, cov4 })
+    Ok(Pass { delta, chi2, r, rb, pplus, cov4 })
 }
 
 /// the result of a bridge
@@ -306,6 +368,11 @@ pub struct Sol {
 /// position change is below `tol` (at most `max_iter`); the iterate `out_iter` is the one written (1: the single
 /// linearized pass; more than the iterations made: the last).
 pub fn solve(w: &Win, xb: &Nav, xc: &Nav, iv: &[Interval], out_iter: usize, max_iter: usize, tol: f64) -> Result<Sol, String> {
+    solve_b(w, xb, xc, iv, out_iter, max_iter, tol, None)
+}
+/// `solve` with the barometric condition `baro`: the terminal measurement of every pass extended by its row
+#[allow(clippy::too_many_arguments)]
+pub fn solve_b(w: &Win, xb: &Nav, xc: &Nav, iv: &[Interval], out_iter: usize, max_iter: usize, tol: f64, baro: Option<Baro>) -> Result<Sol, String> {
     let z = ends_of(xc);
     let mut xh = forward(w, xb, iv);
     let (mut x1, mut xo): (Option<Vec<Nav>>, Option<(Vec<Nav>, M4d)>) = (None, None);
@@ -315,7 +382,7 @@ pub fn solve(w: &Win, xb: &Nav, xc: &Nav, iv: &[Interval], out_iter: usize, max_
     let mut last4 = M4d::zeros();
     let out_iter = out_iter.max(1);
     for it in 1..=max_iter.max(1) {
-        let ps = pass(w, &xh, iv, &z)?;
+        let ps = pass_b(w, &xh, iv, &z, baro)?;
         let mut big: f64 = 0.0;
         for (x, d) in xh.iter_mut().zip(&ps.delta) {
             big = big.max(d.fixed_rows::<3>(0).norm());
@@ -553,6 +620,49 @@ fn read_segs(path: &str) -> Result<Option<Vec<SegL>>, String> {
     Ok(Some(out))
 }
 
+/// The segments left out (`BRGDROP`; their indices `i`, in order) and, of them, the leading ones: the run's first
+/// segments up to the first one kept (nothing before them to tie them to: neither they nor the gap after them are
+/// written). `auto`: the leading rule, then the inner rule. Leading: a first segment shorter than `droplead` (one
+/// that ended within the filter's start phase, the calibration's hold and opening, has not settled), with the
+/// segments after it that are shorter than `droplead` too, up to the first one of at least `droplead`, which is then
+/// the first kept segment (the last segment is never left out by this rule; `droplead` 0: no leading rule; when no
+/// segment reaches `droplead` all are kept by it, and the note says so). Inner: the segments after the first kept
+/// one, before the last, shorter than `droplen`. Without a leading segment left out this is the inner rule alone.
+fn left_out(segs: &[SegL], drop: &str, droplen: f64, droplead: f64) -> Result<(Vec<usize>, Vec<usize>, Option<String>), String> {
+    let len = |s: &SegL| s.t1 - s.t0;
+    let mut note = None;
+    let dropped: Vec<usize> = match drop {
+        "auto" => {
+            let lead = if droplead > 0.0 && segs.len() > 1 && len(&segs[0]) < droplead {
+                match segs.iter().position(|s| len(s) >= droplead) {
+                    Some(q) => q,
+                    None => {
+                        let c: Vec<String> = segs.iter().map(|s| format!("{} ({} s)", s.i, g6(len(s)))).collect();
+                        note = Some(format!("BRGDROP=auto: the leading candidates are segments {}; none reaches BRGDROPLEAD={} s, so the leading rule keeps them all", c.join(", "), g6(droplead)));
+                        0
+                    }
+                }
+            } else {
+                0
+            };
+            segs.iter().enumerate().filter(|(k, s)| *k < lead || (*k > lead && *k + 1 < segs.len() && len(s) < droplen)).map(|(_, s)| s.i).collect()
+        }
+        "none" | "" => Vec::new(),
+        l => l.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| format!("BRGDROP={}: auto, none or segment indices", l))).collect::<Result<Vec<usize>, String>>()?,
+    };
+    let leading: Vec<usize> = segs.iter().take_while(|s| dropped.contains(&s.i)).map(|s| s.i).collect();
+    Ok((dropped, leading, note))
+}
+
+/// the lines of the kept segments (all of them when the trajectory has one segment)
+fn kept_lines(lines: Vec<Line>, n_segs: usize, kept: &[SegL]) -> Vec<Line> {
+    if n_segs == 1 {
+        lines
+    } else {
+        lines.into_iter().filter(|l| kept.iter().any(|s| l.t >= s.t0 - 1e-6 && l.t <= s.t1 + 1e-6)).collect()
+    }
+}
+
 /// the index of the value of `ta` (increasing) nearest to t
 fn nearest(ta: &[f64], t: f64) -> usize {
     let k = ta.partition_point(|&x| x < t);
@@ -567,12 +677,53 @@ fn nearest(ta: &[f64], t: f64) -> usize {
     }
 }
 
+// ---- the barometer (BRGBARO)
+
+/// the barometer file: lines `t_s pressure_Pa [temperature ...]` (t on the clock of the frames), sorted by time
+pub fn read_baro(text: &str) -> Result<Vec<(f64, f64)>, String> {
+    let mut v = Vec::new();
+    for (ln, line) in text.lines().enumerate() {
+        let tok: Vec<&str> = line.split_whitespace().collect();
+        if tok.is_empty() || tok[0].starts_with('#') {
+            continue;
+        }
+        let f = |i: usize| tok.get(i).and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite());
+        match (f(0), f(1)) {
+            (Some(t), Some(p)) => v.push((t, p)),
+            _ => return Err(format!("line {}: not `t pressure`: {}", ln + 1, line)),
+        }
+    }
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(v)
+}
+/// the height of the standard atmosphere at pressure p (Pa), m (only differences are used)
+pub fn baro_alt(p: f64) -> f64 {
+    44330.0 * (1.0 - (p / 101325.0).powf(0.1903))
+}
+/// the fewest samples a window needs
+pub const BARO_MIN: usize = 10;
+/// The barometric height at t: of the median pressure of the samples within `win` seconds either side (the raw
+/// pressure has pulses of a second or two); None when fewer than BARO_MIN samples lie there. Also the count.
+pub fn baro_height(tab: &[(f64, f64)], t: f64, win: f64) -> (Option<f64>, usize) {
+    let (i0, i1) = (tab.partition_point(|s| s.0 < t - win), tab.partition_point(|s| s.0 <= t + win));
+    let mut p: Vec<f64> = tab[i0..i1.max(i0)].iter().map(|s| s.1).collect();
+    let n = p.len();
+    if n < BARO_MIN {
+        return (None, n);
+    }
+    p.sort_by(|a, b| a.total_cmp(b));
+    let med = if n % 2 == 1 { p[n / 2] } else { 0.5 * (p[n / 2 - 1] + p[n / 2]) };
+    (Some(baro_alt(med)), n)
+}
+
 /// the options (environment keys; README.md, "Bridging")
 pub struct Opts {
     pub cdelay: f64,
     pub bback: f64,
     pub drop: String,
     pub droplen: f64,
+    /// (BRGDROPLEAD) leading segments shorter than this are left out (0: never)
+    pub droplead: f64,
     pub cal: CalMode,
     pub caltab: Option<String>,
     pub smoothed: bool,
@@ -580,6 +731,18 @@ pub struct Opts {
     pub max_iter: usize,
     pub tol: f64,
     pub seg: Option<String>,
+    /// the barometer file (BRGBARO), its standard deviation of the height change (BRGBAROSD, m), the half-width of the
+    /// median's window (BRGBAROWIN, s), applied or test only (BRGBAROUSE), the flag threshold (BRGBAROFLAG, standard
+    /// deviations)
+    pub baro: Option<String>,
+    pub baro_sd: f64,
+    pub baro_win: f64,
+    pub baro_use: bool,
+    pub baro_flag: f64,
+    /// (BRGCHI2) the nis above which a solve is inconsistent (0: no test, no tries); (BRGRETRY) the tries of an
+    /// inconsistent bridge: seconds added to BRGBBACK and to BRGCDELAY
+    pub chi2max: f64,
+    pub retry: Vec<(f64, f64)>,
 }
 fn envf(k: &str, d: f64) -> Result<f64, String> {
     match env_str(k) {
@@ -610,6 +773,7 @@ impl Opts {
             bback: envf("BRGBBACK", 0.0)?,
             drop: env_str("BRGDROP").unwrap_or_else(|| "auto".into()).trim().to_string(),
             droplen: envf("BRGDROPLEN", 120.0)?,
+            droplead: envf("BRGDROPLEAD", 60.0)?,
             cal,
             caltab: env_str("BRGCALTAB").filter(|s| !s.is_empty()),
             smoothed,
@@ -617,25 +781,53 @@ impl Opts {
             max_iter: (max_iter as usize).max(iter as usize),
             tol: envf("BRGTOL", crate::prec!(1e-4, 1e-3))?,
             seg: env_str("BRGSEG").filter(|s| !s.is_empty()),
+            baro: env_str("BRGBARO").filter(|s| !s.is_empty()),
+            baro_sd: envf("BRGBAROSD", 1.0)?,
+            baro_win: envf("BRGBAROWIN", 2.0)?,
+            baro_use: match env_str("BRGBAROUSE").as_deref().map(str::trim) {
+                None | Some("1") => true,
+                Some("0") => false,
+                Some(x) => return Err(format!("BRGBAROUSE={}: 1 (applied) or 0 (test only)", x)),
+            },
+            baro_flag: envf("BRGBAROFLAG", 5.0)?,
+            chi2max: envf("BRGCHI2", 400.0)?,
+            retry: parse_retry(&env_str("BRGRETRY").unwrap_or_else(|| "3,6,9,12".into()))?,
         };
-        if !(o.cdelay >= 0.0 && o.bback >= 0.0 && o.tol > 0.0) {
-            return Err("BRGCDELAY, BRGBBACK: not negative; BRGTOL: positive".into());
+        if !(o.cdelay >= 0.0 && o.bback >= 0.0 && o.droplead >= 0.0 && o.tol > 0.0) {
+            return Err("BRGCDELAY, BRGBBACK, BRGDROPLEAD: not negative; BRGTOL: positive".into());
+        }
+        if !(o.baro_sd > 0.0 && o.baro_win > 0.0 && o.baro_flag > 0.0) {
+            return Err("BRGBAROSD, BRGBAROWIN, BRGBAROFLAG: positive".into());
+        }
+        if !(o.chi2max >= 0.0) {
+            return Err("BRGCHI2: not negative (0: no retries)".into());
         }
         Ok(o)
     }
     fn line(&self) -> String {
+        let baro = match &self.baro {
+            // (nothing without a barometer file: the line as before)
+            None => String::new(),
+            Some(f) => format!(" BRGBARO={} BRGBAROSD={} BRGBAROWIN={} BRGBAROUSE={} BRGBAROFLAG={}", f, g6(self.baro_sd), g6(self.baro_win), self.baro_use as i32, g6(self.baro_flag)),
+        };
+        self.line0() + &baro
+    }
+    fn line0(&self) -> String {
         format!(
-            "BRGCDELAY={} BRGBBACK={} BRGDROP={} BRGDROPLEN={} BRGCAL={} BRGCALTAB={} BRGCALCOL={} BRGITER={} BRGMAXIT={} BRGTOL={}",
+            "BRGCDELAY={} BRGBBACK={} BRGDROP={} BRGDROPLEN={} BRGDROPLEAD={} BRGCAL={} BRGCALTAB={} BRGCALCOL={} BRGITER={} BRGMAXIT={} BRGTOL={} BRGCHI2={} BRGRETRY={}",
             g6(self.cdelay),
             g6(self.bback),
             self.drop,
             g6(self.droplen),
+            g6(self.droplead),
             self.cal.name(),
             self.caltab.as_deref().unwrap_or("-"),
             if self.smoothed { "s" } else { "c" },
             self.iter,
             self.max_iter,
-            g6(self.tol)
+            g6(self.tol),
+            g6(self.chi2max),
+            retry_str(&self.retry)
         )
     }
 }
@@ -733,10 +925,113 @@ struct BrgRec {
     tilt: f64,
     dv: f64,
     cal: String,
+    baro: BaroRec,
+    /// the retries: solves made (1: the base only), the seconds added to BRGBBACK and BRGCDELAY by the solve used, the
+    /// base's nis and barometer test (NaN: none), the word `fail` (the solve used is inconsistent)
+    tries: usize,
+    retry_back: f64,
+    retry_delay: f64,
+    nis_base: f64,
+    baro_base: f64,
+    fail: bool,
+}
+
+/// what is written of the barometer's part of a bridge
+struct BaroRec {
+    /// `-` (no file), `few` (too few samples at an end), `test` (BRGBAROUSE=0), `used`
+    state: &'static str,
+    /// the barometric height change b -> c, the bridge's vertical displacement b -> c and its standard deviation
+    /// (the solve without the barometer), the innovation, the innovation in standard deviations
+    dz: f64,
+    dz_bridge: f64,
+    sd_z0: f64,
+    innov: f64,
+    innov_sd: f64,
 }
 
 /// chi2 of 11 degrees of freedom exceeded with probability 0.001
 const CHI2_11: f64 = 31.26;
+
+// ---- the retries of an inconsistent bridge (BRGCHI2, BRGRETRY)
+
+/// what the decision sees of one solve of a gap (the base or a try)
+#[derive(Clone, Copy, Debug)]
+pub struct Test {
+    /// chi2 of the 11 end conditions at the first iterate
+    pub nis: f64,
+    /// the barometer's innovation in standard deviations, when its test was made (a file, enough samples at both ends)
+    pub baro_sd: Option<f64>,
+}
+/// a solve is inconsistent when its nis exceeds `chi2max` or the barometer disagrees by at least `baro_flag` standard
+/// deviations; `chi2max` 0: never (the retries off)
+pub fn inconsistent(t: &Test, chi2max: f64, baro_flag: f64) -> bool {
+    chi2max > 0.0 && (t.nis > chi2max || t.baro_sd.is_some_and(|s| s.abs() >= baro_flag))
+}
+/// The solve of a gap that is used, of the solves in the order made (the base first, then the tries; None: a try that
+/// could not be made): the first consistent one; none: the base, with the word `fail` for the flag
+pub fn choose(c: &[Option<Test>], chi2max: f64, baro_flag: f64) -> (usize, Option<&'static str>) {
+    match c.iter().position(|t| t.as_ref().is_some_and(|t| !inconsistent(t, chi2max, baro_flag))) {
+        Some(i) => (i, None),
+        None => (0, Some("fail")),
+    }
+}
+/// BRGRETRY: the tries, comma-separated, each `back` or `back:delay` (seconds added to BRGBBACK and to BRGCDELAY; not
+/// negative, not both zero); `none` or empty: no tries
+pub fn parse_retry(s: &str) -> Result<Vec<(f64, f64)>, String> {
+    let s = s.trim();
+    if s.is_empty() || s == "none" {
+        return Ok(Vec::new());
+    }
+    let num = |x: Option<&str>| x.map(str::trim).and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite() && *x >= 0.0);
+    s.split(',')
+        .map(|e| {
+            let mut it = e.trim().splitn(2, ':');
+            let back = num(it.next());
+            let delay = match it.next() {
+                None => Some(0.0),
+                d => num(d),
+            };
+            match (back, delay) {
+                (Some(b), Some(d)) if b > 0.0 || d > 0.0 => Ok((b, d)),
+                _ => Err(format!("BRGRETRY={}: the try `{}` is not `back` or `back:delay` (seconds, not negative, not both zero; `none`: no tries)", s, e.trim())),
+            }
+        })
+        .collect()
+}
+/// the tries as BRGRETRY writes them
+fn retry_str(r: &[(f64, f64)]) -> String {
+    if r.is_empty() {
+        return "none".into();
+    }
+    r.iter().map(|&(b, d)| if d > 0.0 { format!("{}:{}", g6(b), g6(d)) } else { g6(b) }).collect::<Vec<_>>().join(",")
+}
+
+/// one solve of a gap (the base, or a try that moves b back by `back` and c on by `delay` seconds): its ends (line
+/// indices `ib`, `ic`), the bridge's frames, the calibration, the intervals, the solve without the barometer and the
+/// barometer's test (with its condition when it is to be applied)
+struct Variant {
+    back: f64,
+    delay: f64,
+    ib: usize,
+    ic: usize,
+    nodes: Vec<(usize, f64)>,
+    xb: Nav,
+    xc: Nav,
+    pb: V3d,
+    vb: CalVals,
+    vc: CalVals,
+    gmode: CalMode,
+    iv: Vec<Interval>,
+    sol0: Sol,
+    br: BaroRec,
+    bline: String,
+    bcond: Option<Baro>,
+}
+impl Variant {
+    fn test(&self) -> Test {
+        Test { nis: self.sol0.chi2, baro_sd: Some(self.br.innov_sd).filter(|x| x.is_finite()) }
+    }
+}
 
 pub const BRG_HEAD: &str = "# bridges of a joined trajectory (srif bridge): the gaps between segments estimated with the filter's inertial model, conditioned exactly on both ends
 # gap: index; t_b: where the bridge starts (the previous segment's last kept pose t_h, or BRGBBACK seconds before it);
@@ -755,14 +1050,26 @@ pub const BRG_HEAD: &str = "# bridges of a joined trajectory (srif bridge): the 
 # bridge's frames before c, and at c; sd_x sd_y sd_z (m) sd_psi_deg and the correlations c_xy c_xz c_xpsi c_yz c_ypsi
 # c_zpsi: posterior of the placement at c; tilt_deg dv: what is left at c between the bridge and the moved segment
 # (tilt, velocity m/s; zero when converged); res_ba res_bg: the first iterate's bias residuals at c; cal: how the
-# inertial calibration states were applied (interp, hold, off; off! when the table had no values for an end)
-# gap t_b t_c0 t_c line_first line_last n len_s disp_h disp_z yaw_deg sd_h sd_yaw_deg nis res_v res_g replaced dropped flag t_h replaced_b iters iter_out d1_gap_m d1_gap_deg d1_c_m d1_c_deg sd_x sd_y sd_z sd_psi_deg c_xy c_xz c_xpsi c_yz c_ypsi c_zpsi tilt_deg dv res_ba res_bg cal
+# inertial calibration states were applied (interp, hold, off; off! when the table had no values for an end);
+# the barometer (BRGBARO): baro_dz: its height change t_b -> t_c (m, of the median pressures within BRGBAROWIN s);
+# bridge_dz: the bridge's vertical displacement b -> c without the barometer; baro_innov: baro_dz - bridge_dz;
+# baro_innov_sd: baro_innov / sqrt(sd_z0^2 + BRGBAROSD^2); baro: used (a condition of the bridge, sd BRGBAROSD), test
+# (BRGBAROUSE=0: not applied), few (too few samples at an end: not applied), - (no file); sd_z0: sd_z without the
+# barometer (sd_z: with it when used); the word baro in flag: |baro_innov_sd| >= BRGBAROFLAG. With BRGBARO the
+# placement, the trajectory and every column but nis come from the solve with the barometer when it is used;
+# the retries (BRGCHI2, BRGRETRY): a solve is inconsistent when nis > BRGCHI2 or |baro_innov_sd| >= BRGBAROFLAG; an
+# inconsistent base is solved again with b moved back and c moved on by the tries, and the first consistent try is
+# used (every column above, t_b and replaced_b included, is of the solve used; the word fail in flag: none consistent,
+# the base used); tries: solves made (1: the base only); retry_back retry_delay: seconds added to BRGBBACK and to
+# BRGCDELAY by the solve used (0 0: the base); nis_base baro_base: nis and baro_innov_sd of the base (- without the
+# barometer's test)
+# gap t_b t_c0 t_c line_first line_last n len_s disp_h disp_z yaw_deg sd_h sd_yaw_deg nis res_v res_g replaced dropped flag t_h replaced_b iters iter_out d1_gap_m d1_gap_deg d1_c_m d1_c_deg sd_x sd_y sd_z sd_psi_deg c_xy c_xz c_xpsi c_yz c_ypsi c_zpsi tilt_deg dv res_ba res_bg cal baro_dz bridge_dz baro_innov baro_innov_sd baro sd_z0 tries retry_back retry_delay nis_base baro_base
 ";
 
 /// `srif bridge <tracks.txt> <trajectory> <out>`
 pub fn main(args: &[String]) -> i32 {
     if args.len() < 5 {
-        eprintln!("usage: srif bridge <tracks.txt> <trajectory> <out> (options: BRGCDELAY BRGBBACK BRGDROP BRGDROPLEN BRGCAL BRGCALTAB BRGCALCOL BRGITER BRGMAXIT BRGTOL BRGSEG; README.md)");
+        eprintln!("usage: srif bridge <tracks.txt> <trajectory> <out> (options: BRGCDELAY BRGBBACK BRGDROP BRGDROPLEN BRGDROPLEAD BRGCAL BRGCALTAB BRGCALCOL BRGITER BRGMAXIT BRGTOL BRGSEG BRGBARO BRGBAROSD BRGBAROWIN BRGBAROUSE BRGBAROFLAG BRGCHI2 BRGRETRY; README.md)");
         return 2;
     }
     let (tracks, traj, out) = (&args[2], &args[3], &args[4]);
@@ -786,6 +1093,10 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
+    run_with(tracks, traj, out, o, &mut || setup(tracks))
+}
+/// `run` with the setup made by `mk` (when there is a gap to bridge)
+fn run_with(tracks: &str, traj: &str, out: &str, o: &Opts, mk: &mut dyn FnMut() -> Result<Setup, i32>) -> Result<(), i32> {
     let fail = |m: String| -> i32 {
         eprintln!("bridge: {}", m);
         1
@@ -805,19 +1116,48 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
     };
     eprintln!("bridge: {}: {} lines, {} segments ({}); {}", traj, lines.len(), segs.len(), segf, o.line());
     // the segments left out
-    let dropped: Vec<usize> = match o.drop.as_str() {
-        "auto" => segs.iter().enumerate().filter(|(k, s)| *k > 0 && *k + 1 < segs.len() && s.t1 - s.t0 < o.droplen).map(|(_, s)| s.i).collect(),
-        "none" | "" => Vec::new(),
-        l => l.split(',').map(|x| x.trim().parse::<usize>().map_err(|_| fail(format!("BRGDROP={}: auto, none or segment indices", l)))).collect::<Result<Vec<usize>, i32>>()?,
-    };
+    let (dropped, leading, note) = left_out(&segs, &o.drop, o.droplen, o.droplead).map_err(fail)?;
+    if let Some(m) = note {
+        eprintln!("bridge: {}", m);
+    }
     let kept: Vec<SegL> = segs.iter().filter(|s| !dropped.contains(&s.i)).copied().collect();
-    let mut a: Vec<Line> = if segs.len() == 1 { lines } else { lines.into_iter().filter(|l| kept.iter().any(|s| l.t >= s.t0 - 1e-6 && l.t <= s.t1 + 1e-6)).collect() };
+    // the leading segments left out: the joined trajectory begins with the first kept segment, in its own world
+    let lead_line = match (leading.is_empty(), kept.first()) {
+        (false, Some(k0)) => {
+            let nl = lines.iter().filter(|l| l.t < k0.t0 - 1e-6).count();
+            let sl = &segs[..leading.len()];
+            let m = format!("leading segments left out: {} (t {} .. {}), {} lines not written", leading.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","), g(sl[0].t0, 12), g(sl[sl.len() - 1].t1, 12), nl);
+            eprintln!("bridge: {}; the joined trajectory begins with segment {} (t {}), as placed in the input", m, k0.i, g(k0.t0, 12));
+            Some(m)
+        }
+        _ => None,
+    };
+    let mut a: Vec<Line> = kept_lines(lines, segs.len(), &kept);
     let n_in = text.lines().filter(|s| !s.trim().is_empty() && !s.starts_with('#')).count();
+    // the barometer
+    let baro_tab = match &o.baro {
+        None => None,
+        Some(p) => {
+            let t = std::fs::read_to_string(p).map_err(|e| fail(format!("BRGBARO {}: {}", p, e)))?;
+            let v = read_baro(&t).map_err(|e| fail(format!("BRGBARO {}: {}", p, e)))?;
+            eprintln!(
+                "bridge: barometer {}: {} samples (t {} .. {}); height change of the median pressures within {} s of the ends, sd {} m, {}",
+                p,
+                v.len(),
+                v.first().map_or(f64::NAN, |s| s.0),
+                v.last().map_or(f64::NAN, |s| s.0),
+                g6(o.baro_win),
+                g6(o.baro_sd),
+                if o.baro_use { "applied" } else { "test only (BRGBAROUSE=0)" }
+            );
+            Some(v)
+        }
+    };
     let mut bridges: Vec<BrgRec> = Vec::new();
     let mut joined: Vec<Line> = Vec::new();
     let mut last = 0usize;
     if kept.len() > 1 {
-        let mut su = setup(tracks)?;
+        let mut su = mk()?;
         eprintln!("bridge: the filter's inertial model: {}", settings_line(&su.e.w));
         let mut mode = o.cal;
         let table = if mode != CalMode::Off && !su.e.w.x.icols.is_empty() {
@@ -842,12 +1182,12 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
         };
         let ta: Vec<f64> = a.iter().map(|l| l.t).collect();
         let stamp = su.stamp.clone();
-        let frame = |t: f64| -> Result<usize, i32> {
+        let frame = |t: f64| -> Result<usize, String> {
             let f = nearest(&stamp, t);
             if (stamp[f] - t).abs() < 1e-4 {
                 Ok(f)
             } else {
-                Err(fail(format!("no frame at t {} (nearest {})", g(t, 12), g(stamp[f], 12))))
+                Err(format!("no frame at t {} (nearest {})", g(t, 12), g(stamp[f], 12)))
             }
         };
         let mut prev_ic = 0usize;
@@ -855,59 +1195,207 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
             let (s0, s1) = (kept[k], kept[k + 1]);
             let ih = nearest(&ta, s0.t1);
             let is0 = nearest(&ta, s0.t0);
-            let ib = if o.bback > 0.0 { nearest(&ta, ta[ih] - o.bback).max(is0).max(prev_ic).min(ih) } else { ih };
             let ic0 = nearest(&ta, s1.t0);
-            let tc = (s1.t0 + o.cdelay).min(s1.t1 - 1.0);
-            let ic = nearest(&ta, tc).max(ic0);
-            // the nodes: b and the previous segment's lines after it, the recording's frames of the gap, the next
-            // segment's lines up to c
-            let mut nodes: Vec<(usize, f64)> = Vec::new();
-            for j in ib..=ih {
-                nodes.push((frame(ta[j])?, ta[j]));
-            }
+            // the recording's frames of the gap
             let (g0, g1) = (stamp.partition_point(|&x| x < ta[ih] + 1e-4), stamp.partition_point(|&x| x < ta[ic0] - 1e-4));
-            for f in g0..g1.max(g0) {
-                nodes.push((f, stamp[f]));
-            }
             let ng = g1.saturating_sub(g0);
-            for j in ic0..=ic {
-                nodes.push((frame(ta[j])?, ta[j]));
-            }
-            if nodes.windows(2).any(|p| p[1].0 <= p[0].0) {
-                return Err(fail(format!("gap {}: the frames of the bridge are not increasing", k)));
-            }
-            let pb = a[ib].p;
-            let xb = a[ib].nav(&pb);
-            let xc = a[ic].nav(&a[ic].p);
-            // the calibration at b and c
-            let (mut vb, mut vc, mut gmode) = (CalVals::default(), CalVals::default(), mode);
-            if let Some(tab) = &table {
-                let w = &su.e.w;
-                let rb = tab.at(&w.x, s0.i, ta[ib], o.smoothed);
-                let rc = tab.at(&w.x, s1.i, ta[ic], o.smoothed);
-                match (rb, rc) {
-                    (Ok((b, tb_, mb)), Ok((c, tc_, mc))) if mb.is_empty() && mc.is_empty() => {
-                        if (tb_ - ta[ib]).abs() > 0.5 || (tc_ - ta[ic]).abs() > 0.5 {
-                            eprintln!("bridge: gap {}: WARNING: the table's rows taken are {} s (b) and {} s (c) from the ends", k, g6(tb_ - ta[ib]), g6(tc_ - ta[ic]));
-                        }
-                        vb = b;
-                        vc = c;
+            // the next bridge's start as its base places it (a try's c must not pass it)
+            let ibn = if k + 2 < kept.len() {
+                let ihn = nearest(&ta, s1.t1);
+                Some(if o.bback > 0.0 { nearest(&ta, ta[ihn] - o.bback).max(ic0).min(ihn) } else { ihn })
+            } else {
+                None
+            };
+            // why a try cannot be made (None: it can)
+            let why_not = |back: f64, delay: f64| -> Option<String> {
+                if back > 0.0 {
+                    let tb = ta[ih] - (o.bback + back);
+                    if tb < s0.t0 + 1.0 {
+                        return Some(format!("b at t {} would fall before the previous segment's first pose + 1 s (t {})", g(tb, 12), g(s0.t0 + 1.0, 12)));
                     }
-                    (rb, rc) => {
-                        let why = |r: &Result<(CalVals, f64, Vec<String>), String>| match r {
-                            Ok((_, _, m)) if m.is_empty() => "ok".to_string(),
-                            Ok((_, _, m)) => format!("no values of {}", m.join(" ")),
-                            Err(e) => e.clone(),
-                        };
-                        eprintln!("bridge: gap {}: WARNING: calibration table: b (segment {}): {}; c (segment {}): {}; this gap without calibration (off)", k, s0.i, why(&rb), s1.i, why(&rc));
-                        gmode = CalMode::Off;
+                    if k > 0 && tb < ta[prev_ic] {
+                        return Some(format!("b at t {} would fall before the previous bridge's conditioning pose (t {})", g(tb, 12), g(ta[prev_ic], 12)));
+                    }
+                }
+                if delay > 0.0 {
+                    let tc = s1.t0 + o.cdelay + delay;
+                    if tc > s1.t1 {
+                        return Some(format!("c at t {} would fall beyond the next segment's last pose (t {})", g(tc, 12), g(s1.t1, 12)));
+                    }
+                    if let Some(j) = ibn {
+                        if nearest(&ta, tc).max(ic0) > j {
+                            return Some(format!("c at t {} would fall beyond the next bridge's start (t {})", g(tc, 12), g(ta[j], 12)));
+                        }
+                    }
+                }
+                None
+            };
+            // one solve of the gap: b moved back by `back`, c on by `delay` seconds (the base: 0, 0)
+            let mut variant = |back: f64, delay: f64| -> Result<Variant, String> {
+                let label = if back > 0.0 || delay > 0.0 { format!(" (try back {} s, delay {} s)", g6(back), g6(delay)) } else { String::new() };
+                let bb = o.bback + back;
+                let ib = if bb > 0.0 { nearest(&ta, ta[ih] - bb).max(is0).max(prev_ic).min(ih) } else { ih };
+                let tc = if delay > 0.0 { s1.t0 + o.cdelay + delay } else { (s1.t0 + o.cdelay).min(s1.t1 - 1.0) };
+                let ic = nearest(&ta, tc).max(ic0);
+                // the nodes: b and the previous segment's lines after it, the recording's frames of the gap, the
+                // next segment's lines up to c
+                let mut nodes: Vec<(usize, f64)> = Vec::new();
+                for j in ib..=ih {
+                    nodes.push((frame(ta[j])?, ta[j]));
+                }
+                for f in g0..g1.max(g0) {
+                    nodes.push((f, stamp[f]));
+                }
+                for j in ic0..=ic {
+                    nodes.push((frame(ta[j])?, ta[j]));
+                }
+                if nodes.windows(2).any(|p| p[1].0 <= p[0].0) {
+                    return Err("the frames of the bridge are not increasing".into());
+                }
+                let pb = a[ib].p;
+                let xb = a[ib].nav(&pb);
+                let xc = a[ic].nav(&a[ic].p);
+                // the calibration at b and c
+                let (mut vb, mut vc, mut gmode) = (CalVals::default(), CalVals::default(), mode);
+                if let Some(tab) = &table {
+                    let w = &su.e.w;
+                    let rb = tab.at(&w.x, s0.i, ta[ib], o.smoothed);
+                    let rc = tab.at(&w.x, s1.i, ta[ic], o.smoothed);
+                    match (rb, rc) {
+                        (Ok((b, tb_, mb)), Ok((c, tc_, mc))) if mb.is_empty() && mc.is_empty() => {
+                            if (tb_ - ta[ib]).abs() > 0.5 || (tc_ - ta[ic]).abs() > 0.5 {
+                                eprintln!("bridge: gap {}{}: WARNING: the table's rows taken are {} s (b) and {} s (c) from the ends", k, label, g6(tb_ - ta[ib]), g6(tc_ - ta[ic]));
+                            }
+                            vb = b;
+                            vc = c;
+                        }
+                        (rb, rc) => {
+                            let why = |r: &Result<(CalVals, f64, Vec<String>), String>| match r {
+                                Ok((_, _, m)) if m.is_empty() => "ok".to_string(),
+                                Ok((_, _, m)) => format!("no values of {}", m.join(" ")),
+                                Err(e) => e.clone(),
+                            };
+                            eprintln!("bridge: gap {}{}: WARNING: calibration table: b (segment {}): {}; c (segment {}): {}; this gap without calibration (off)", k, label, s0.i, why(&rb), s1.i, why(&rc));
+                            gmode = CalMode::Off;
+                        }
+                    }
+                }
+                let iv = intervals(&mut su.e.w, &su.imu, &nodes, &vb, &vc, gmode)?;
+                let n = nodes.len() - 1;
+                // the solve without the barometer: nis, and the barometer's test
+                let sol0 = solve(&su.e.w, &xb, &xc, &iv, o.iter, o.max_iter, o.tol)?;
+                let mut br = BaroRec { state: "-", dz: f64::NAN, dz_bridge: f64::NAN, sd_z0: f64::NAN, innov: f64::NAN, innov_sd: f64::NAN };
+                let mut bline = String::new();
+                let mut bcond = None;
+                if let Some(tab) = &baro_tab {
+                    let ((hb, nb), (hc, nc)) = (baro_height(tab, ta[ib], o.baro_win), baro_height(tab, ta[ic], o.baro_win));
+                    br.dz_bridge = f64::from(sol0.x[n].p.z) - f64::from(sol0.x[0].p.z);
+                    br.sd_z0 = sol0.cov4[(2, 2)].max(0.0).sqrt();
+                    if let (Some(hb), Some(hc)) = (hb, hc) {
+                        br.dz = hc - hb;
+                        br.innov = br.dz - br.dz_bridge;
+                        br.innov_sd = br.innov / (br.sd_z0 * br.sd_z0 + o.baro_sd * o.baro_sd).sqrt();
+                        br.state = if o.baro_use { "used" } else { "test" };
+                        if o.baro_use {
+                            bcond = Some(Baro { dz: br.dz, var: o.baro_sd * o.baro_sd });
+                        }
+                    } else {
+                        br.state = "few";
+                    }
+                    bline = format!(
+                        "barometer ({}): samples within {} s of b {}, of c {}; height change b -> c {} m, the bridge's {} m (sd {} m), innovation {} m = {} sd",
+                        br.state,
+                        g6(o.baro_win),
+                        nb,
+                        nc,
+                        g6(br.dz),
+                        g6(br.dz_bridge),
+                        g6(br.sd_z0),
+                        g6(br.innov),
+                        g6(br.innov_sd)
+                    );
+                }
+                Ok(Variant { back, delay, ib, ic, nodes, xb, xc, pb, vb, vc, gmode, iv, sol0, br, bline, bcond })
+            };
+            // the base; when it is inconsistent, the tries in order up to the first consistent one
+            let base = variant(0.0, 0.0).map_err(|e| fail(format!("gap {}: {}", k, e)))?;
+            let tb0 = base.test();
+            let mut tests = vec![Some(tb0)];
+            let mut made: Vec<Result<Variant, String>> = vec![Ok(base)];
+            if inconsistent(&tb0, o.chi2max, o.baro_flag) {
+                for &(back, delay) in &o.retry {
+                    let v = match why_not(back, delay) {
+                        Some(w) => Err(format!("skipped: {}", w)),
+                        None => variant(back, delay).map_err(|e| format!("skipped: the solve failed: {}", e)),
+                    };
+                    let t = v.as_ref().ok().map(Variant::test);
+                    tests.push(t);
+                    made.push(v);
+                    if t.is_some_and(|t| !inconsistent(&t, o.chi2max, o.baro_flag)) {
+                        break;
                     }
                 }
             }
-            let iv = intervals(&mut su.e.w, &su.imu, &nodes, &vb, &vc, gmode).map_err(|e| fail(format!("gap {}: {}", k, e)))?;
-            let sol = solve(&su.e.w, &xb, &xc, &iv, o.iter, o.max_iter, o.tol).map_err(|e| fail(format!("gap {}: {}", k, e)))?;
+            let (used, fail_w) = choose(&tests, o.chi2max, o.baro_flag);
+            let n_solves = tests.iter().filter(|t| t.is_some()).count();
+            if fail_w.is_some() || made.len() > 1 {
+                let items: Vec<String> = made
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let who = if i == 0 { "base".to_string() } else { format!("try {}", i) };
+                        let (back, delay) = if i == 0 { (0.0, 0.0) } else { o.retry[i - 1] };
+                        match v {
+                            Err(e) => format!("{} (back {} s, delay {} s): {}", who, g6(back), g6(delay), e),
+                            Ok(v) => {
+                                let t = v.test();
+                                format!(
+                                    "{} (back {} s, delay {} s; b {}, c {}): nis {}, barometer {}: {}",
+                                    who,
+                                    g6(back),
+                                    g6(delay),
+                                    g(ta[v.ib], 12),
+                                    g(ta[v.ic], 12),
+                                    g6(t.nis),
+                                    t.baro_sd.map_or("-".to_string(), |x| format!("{} sd", g6(x))),
+                                    if inconsistent(&t, o.chi2max, o.baro_flag) { "inconsistent" } else { "consistent" }
+                                )
+                            }
+                        }
+                    })
+                    .collect();
+                let what = match (used, fail_w) {
+                    (_, Some(_)) if o.retry.is_empty() => "the base (no tries, BRGRETRY=none; flag fail)".to_string(),
+                    (_, Some(_)) => "the base (no try consistent; flag fail)".to_string(),
+                    (i, None) => format!("try {}", i),
+                };
+                eprintln!("  gap {}: retry (BRGCHI2 {}, BRGBAROFLAG {}): {}; used: {}", k, g6(o.chi2max), g6(o.baro_flag), items.join("; "), what);
+            }
+            let Variant { back: rback, delay: rdelay, ib, ic, nodes, xb, xc, pb, vb, vc, gmode, iv, sol0, br, mut bline, bcond } = match made.swap_remove(used) {
+                Ok(v) => v,
+                Err(_) => unreachable!("the solve used was made"),
+            };
+            drop(made);
             let n = nodes.len() - 1;
+            let (nis, xn0) = (sol0.chi2, sol0.x[n]);
+            let sol = match bcond {
+                None => sol0,
+                Some(b) => solve_b(&su.e.w, &xb, &xc, &iv, o.iter, o.max_iter, o.tol, Some(b)).map_err(|e| fail(format!("gap {} (with the barometer): {}", k, e)))?,
+            };
             let xn = sol.x[n];
+            if bcond.is_some() {
+                let dp = v3d(&(xn.p - xn0.p));
+                bline += &format!(
+                    "; applied: vertical displacement b -> c {} m (sd {} m), the placement at c moved by {} m horizontally, {} m vertically, {} deg in heading; iterations {} ({})",
+                    g6(f64::from(xn.p.z) - f64::from(sol.x[0].p.z)),
+                    g6(sol.cov4[(2, 2)].max(0.0).sqrt()),
+                    g6(dp.x.hypot(dp.y)),
+                    g6(dp.z),
+                    g6(f64::from(best_yaw(&xn.r, &xn0.r).0).to_degrees()),
+                    sol.iters,
+                    if sol.converged { "converged" } else { "NOT converged" }
+                );
+            }
             // placement: Rz(psi) R_c' = R_N
             let (psi, tilt) = best_yaw(&xn.r, &xc.r);
             let psi = f64::from(psi);
@@ -967,7 +1455,7 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
                 yaw: psi.to_degrees(),
                 sd: [sd[0], sd[1], sd[2], sd[3].to_degrees()],
                 corr: [cr(0, 1), cr(0, 2), cr(0, 3), cr(1, 2), cr(1, 3), cr(2, 3)],
-                chi2: sol.chi2,
+                chi2: nis,
                 resv: m0[0],
                 resg: m0[1].to_degrees(),
                 resba: m0[2],
@@ -982,6 +1470,13 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
                 tilt: f64::from(tilt).to_degrees(),
                 dv,
                 cal: format!("{}{}", gmode.name(), if gmode != mode { "!" } else { "" }),
+                baro: br,
+                tries: n_solves,
+                retry_back: rback,
+                retry_delay: rdelay,
+                nis_base: tb0.nis,
+                baro_base: tb0.baro_sd.unwrap_or(f64::NAN),
+                fail: fail_w.is_some(),
             };
             let fin = misfit(&xn, &z1);
             eprintln!(
@@ -1025,6 +1520,9 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
                 g6(fin[3]),
                 rec.cal
             );
+            if !bline.is_empty() {
+                eprintln!("  gap {}: {}", k, bline);
+            }
             if gmode != CalMode::Off {
                 eprintln!("  gap {}: calibration ({}) at b: {}", k, gmode.name(), cal_line(&su.e.w, &vb));
                 eprintln!("  gap {}: calibration ({}) at c: {}", k, gmode.name(), cal_line(&su.e.w, &vc));
@@ -1041,11 +1539,29 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
     std::fs::write(out, s).map_err(|e| fail(format!("cannot write {}: {}", out, e)))?;
     let mut b = String::from(BRG_HEAD);
     b.push_str(&format!("# made by: srif bridge {} {} {} | {}\n", tracks, traj, out, o.line()));
+    if let Some(m) = &lead_line {
+        b.push_str(&format!("# {}\n", m));
+    }
     for r in &bridges {
-        let flag = if !r.converged { "noconv" } else if r.chi2 < CHI2_11 { "ok" } else { "check" };
+        let flag0 = if !r.converged { "noconv" } else if r.chi2 < CHI2_11 { "ok" } else { "check" };
+        let flag = match r.baro.innov_sd.abs() >= o.baro_flag {
+            false => flag0.to_string(),
+            true if flag0 == "ok" => "baro".to_string(),
+            true => format!("{},baro", flag0),
+        };
+        // the word fail: the solve used is inconsistent (in place of ok, as baro)
+        let flag = match (r.fail, flag.as_str()) {
+            (false, _) => flag,
+            (true, "ok") => "fail".to_string(),
+            (true, _) => format!("{},fail", flag),
+        };
         let dr = if r.dropped.is_empty() { "-".to_string() } else { r.dropped.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",") };
+        // the barometer's columns: `-` where there is no value
+        let num = |x: f64, p: usize| if x.is_finite() { format!("{:.*}", p, x) } else { "-".to_string() };
+        let bz = &r.baro;
+        let bcols = format!("{} {} {} {} {} {}", num(bz.dz, 3), num(bz.dz_bridge, 3), num(bz.innov, 3), num(bz.innov_sd, 2), bz.state, num(bz.sd_z0, 4));
         b.push_str(&format!(
-            "{} {:.9} {:.9} {:.9} {} {} {} {:.3} {:.3} {:.3} {:.4} {:.3} {:.4} {:.2} {:.4} {:.4} {} {} {} {:.9} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.2e} {:.2e} {:.4e} {:.4e} {}\n",
+            "{} {:.9} {:.9} {:.9} {} {} {} {:.3} {:.3} {:.3} {:.4} {:.3} {:.4} {:.2} {:.4} {:.4} {} {} {} {:.9} {} {} {} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.5} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4} {:.2e} {:.2e} {:.4e} {:.4e} {} {} {} {} {} {:.2} {}\n",
             r.k,
             r.tb,
             r.tc0,
@@ -1087,7 +1603,13 @@ fn run(tracks: &str, traj: &str, out: &str, o: &Opts) -> Result<(), i32> {
             r.dv,
             r.resba,
             r.resbg,
-            r.cal
+            r.cal,
+            bcols,
+            r.tries,
+            g6(r.retry_back),
+            g6(r.retry_delay),
+            r.nis_base,
+            num(r.baro_base, 2)
         ));
     }
     let bp = format!("{}.brg", out);
@@ -1251,7 +1773,7 @@ mod tests {
 
     /// (c) one pass equals the conditional mean of the same linear-Gaussian problem by dense algebra: x = T w - T d,
     /// w ~ N(0, blockdiag Q), conditioned on H x_N = z - h(xh_N); at the forward prediction and at a perturbed
-    /// trajectory (d not zero)
+    /// trajectory (d not zero); also with the barometric row (the measurement extended by e_z' x_N with variance R)
     #[test]
     fn bridge_pass_against_dense() {
         let n = 6;
@@ -1263,7 +1785,8 @@ mod tests {
         let iv = intervals(&mut w, &imu, &nodes(&stamp, n), &CalVals::default(), &CalVals::default(), CalMode::Off).unwrap();
         let z = ends_of(&xc);
         let mut rng = crate::rng::Rng::new(7);
-        for perturbed in [false, true] {
+        let bar = Baro { dz: f64::from(tr[n].p.z - tr[0].p.z) + 0.7, var: 0.3 };
+        for (perturbed, baro) in [(false, None), (true, None), (false, Some(bar)), (true, Some(bar))] {
             let mut xh = forward(&w, &tr[0], &iv);
             if perturbed {
                 for x in xh.iter_mut().skip(1) {
@@ -1271,7 +1794,7 @@ mod tests {
                     *x = boxplus(x, &d);
                 }
             }
-            let ps = pass(&w, &xh, &iv, &z).unwrap();
+            let ps = pass_b(&w, &xh, &iv, &z, baro).unwrap();
             // dense: Phi, Q, d per interval
             let (mut phi, mut q, mut dd) = (Vec::new(), Vec::new(), Vec::new());
             for k in 0..n {
@@ -1300,10 +1823,18 @@ mod tests {
             let mu = -(&t * &dv);
             let sig = &t * &qb * t.transpose();
             let (r0, h) = resid(&xh[n], &z);
-            let mut am = nalgebra::DMatrix::<f64>::zeros(11, nn);
+            let nm = if baro.is_some() { 12 } else { 11 };
+            let mut am = nalgebra::DMatrix::<f64>::zeros(nm, nn);
             am.view_mut((0, 15 * (n - 1)), (11, 15)).copy_from(&h);
-            let y = nalgebra::DVector::<f64>::from_column_slice(r0.as_slice());
-            let s = &am * &sig * am.transpose();
+            let mut y = nalgebra::DVector::<f64>::zeros(nm);
+            y.rows_mut(0, 11).copy_from(&r0);
+            let mut s = &am * &sig * am.transpose();
+            if let Some(b) = baro {
+                am[(11, 15 * (n - 1) + 2)] = 1.0;
+                y[11] = b.dz - f64::from(xh[n].p.z - xh[0].p.z);
+                s = &am * &sig * am.transpose();
+                s[(11, 11)] += b.var;
+            }
             let innov = y - &am * &mu;
             let ex = &mu + &sig * am.transpose() * s.clone().lu().solve(&innov).unwrap();
             let mut worst: f64 = 0.0;
@@ -1313,8 +1844,18 @@ mod tests {
                 worst = worst.max((a - ps.delta[k]).norm());
                 scale = scale.max(a.norm());
             }
-            let chi2 = innov.dot(&s.lu().solve(&innov).unwrap());
-            eprintln!("pass against dense (perturbed {}): largest difference {:e} of corrections up to {:e}; chi2 {} against {}", perturbed, worst, scale, ps.chi2, chi2);
+            let chi2 = innov.dot(&s.clone().lu().solve(&innov).unwrap());
+            eprintln!("pass against dense (perturbed {}, barometric row {}): largest difference {:e} of corrections up to {:e}; chi2 {} against {}", perturbed, baro.is_some(), worst, scale, ps.chi2, chi2);
+            if baro.is_some() {
+                // the posterior of the placement: the dense conditional covariance of x_N
+                let k = 15 * (n - 1);
+                let sn = sig.view((k, k), (15, 15)).into_owned();
+                let an = am.columns(k, 15).into_owned();
+                let post = &sn - &sn * an.transpose() * s.clone().lu().solve(&(&an * &sn)).unwrap();
+                let dp = (0..15).flat_map(|i| (0..15).map(move |j| (i, j))).map(|(i, j)| (post[(i, j)] - ps.pplus[(i, j)]).abs()).fold(0.0, f64::max);
+                eprintln!("  posterior at c against dense: largest difference {:e} (sd_z {})", dp, ps.cov4[(2, 2)].sqrt());
+                assert!(dp < crate::prec!(1e-9, 1e-4) * post.amax().max(1.0), "{}", dp);
+            }
             assert!(worst < crate::prec!(1e-9, 1e-3) * scale.max(1.0), "{} {}", worst, scale);
             assert!((chi2 - ps.chi2).abs() < crate::prec!(1e-8, 1e-2) * chi2.max(1.0));
             assert!(ps.delta[0].norm() == 0.0);
@@ -1367,7 +1908,7 @@ mod tests {
 
     #[test]
     fn bridge_cal_table() {
-        let txt = "# segment 0\n# prev t sub g00:c g00:s i0.f:c i0.f:s   (RTSCAL 0; entries)\n10 1.0 0 0.001 0.002 0.5 0.5\n11 1.1 0 0.003 0.004 nan nan\n# segment 2\n# prev t sub g00:c g00:s   (RTSCAL 0)\n50 5.0 0 -0.001 -0.002\n";
+        let txt = "# segment 0\n# prev t sub g00:c g00:s i0.f:c i0.f:s   (entries of dense_delta: c causal (stored at the step), s smoothed)\n10 1.0 0 0.001 0.002 0.5 0.5\n11 1.1 0 0.003 0.004 nan nan\n# segment 2\n# prev t sub g00:c g00:s   (entries)\n50 5.0 0 -0.001 -0.002\n";
         let tab = parse_cal_table(txt).unwrap();
         assert_eq!(tab.parts.len(), 2);
         let mut x = CalX::default();
@@ -1382,5 +1923,284 @@ mod tests {
         let (v, _, _) = tab.at(&x, 2, 0.0, false).unwrap();
         assert_eq!(v.dg[(0, 0)] as f64, -0.001 as Real as f64);
         assert!(tab.at(&x, 1, 0.0, false).is_err());
+    }
+
+    /// (e) the barometric row on noise-free samples: a consistent height change does not move the bridge; an offset
+    /// moves the vertical placement by the Kalman gain sd_z^2 / (sd_z^2 + R) times the innovation (first order) and
+    /// leaves the 11 end conditions exact; a very large R gives the bridge without the barometer
+    #[test]
+    fn bridge_baro_condition() {
+        let n = 200;
+        let (imu, stamp) = synth(n);
+        let mut w = win(7.8e-4, 1.7e-4, true);
+        let tr = truth(&w, &imu, n);
+        let xc = Yaw::new(0.4, V3::new(-7.0, 3.0, 2.5)).apply(&tr[n]);
+        let iv = intervals(&mut w, &imu, &nodes(&stamp, n), &CalVals::default(), &CalVals::default(), CalMode::Off).unwrap();
+        let tol = crate::prec!(1e-7, 1e-3);
+        let sol0 = solve(&w, &tr[0], &xc, &iv, 20, 20, tol).unwrap();
+        let dz = f64::from(tr[n].p.z - tr[0].p.z);
+        let sd0 = sol0.cov4[(2, 2)].sqrt();
+        let worst = |a: &Sol, b: &Sol| (0..=n).map(|k| f64::from(boxminus(&a.x[k], &b.x[k]).norm())).fold(0.0, f64::max);
+        // consistent
+        let solc = solve_b(&w, &tr[0], &xc, &iv, 20, 20, tol, Some(Baro { dz, var: 1.0 })).unwrap();
+        let dc = worst(&solc, &sol0);
+        // an offset of three standard deviations, R = sd_z^2 (gain 1/2)
+        let (off, r) = (3.0 * sd0, sd0 * sd0);
+        let solo = solve_b(&w, &tr[0], &xc, &iv, 20, 20, tol, Some(Baro { dz: dz + off, var: r })).unwrap();
+        let shift = f64::from(solo.x[n].p.z - sol0.x[n].p.z);
+        let want = sd0 * sd0 / (sd0 * sd0 + r) * off;
+        let dh = f64::from((solo.x[n].p - sol0.x[n].p).xy().norm());
+        let mis = misfit(&solo.x[n], &ends_of(&xc));
+        // a very large R
+        let soll = solve_b(&w, &tr[0], &xc, &iv, 20, 20, tol, Some(Baro { dz: dz + 100.0, var: 1e12 })).unwrap();
+        let dl = worst(&soll, &sol0);
+        eprintln!(
+            "barometric row: sd_z without {:.4e} m; consistent: largest change {:e}; offset {:.4e} m: vertical shift {:.6e} m against the gain's {:.6e} (relative {:.2e}), horizontal {:.2e} m, sd_z after {:.4e} against {:.4e}, end conditions {:?}, iterations {}; R = 1e12: largest change {:e}",
+            sd0,
+            dc,
+            off,
+            shift,
+            want,
+            (shift - want).abs() / want,
+            dh,
+            solo.cov4[(2, 2)].sqrt(),
+            (sd0 * sd0 * r / (sd0 * sd0 + r)).sqrt(),
+            mis,
+            solo.iters,
+            dl
+        );
+        assert!(solc.converged && solo.converged && soll.converged);
+        assert!(dc < crate::prec!(1e-8, 1e-3), "{}", dc);
+        assert!((shift - want).abs() < crate::prec!(1e-2, 5e-2) * want, "{} {}", shift, want);
+        assert!(mis[0] < crate::prec!(1e-9, 1e-4) && mis[1] < crate::prec!(1e-9, 1e-4) && mis[2] < crate::prec!(1e-12, 1e-5) && mis[3] < crate::prec!(1e-12, 1e-6), "end conditions {:?}", mis);
+        assert!((solo.cov4[(2, 2)] - sd0 * sd0 * r / (sd0 * sd0 + r)).abs() < crate::prec!(1e-2, 5e-2) * sd0 * sd0);
+        assert!(dl < crate::prec!(1e-8, 1e-3), "{}", dl);
+    }
+
+    /// the barometric height: the median of the window (robust to a pulse), its count, too few samples
+    #[test]
+    fn bridge_baro_height() {
+        let txt = "# t p T\n".to_string() + &(0..100).map(|i| format!("{} {} 20.0\n", 10.0 + 0.1 * i as f64, if i == 52 { 99000.0 } else { 97000.0 + i as f64 })).collect::<String>();
+        let tab = read_baro(&txt).unwrap();
+        assert_eq!(tab.len(), 100);
+        // t 15 +- 1: samples 40 .. 60 (21), the pulse at 52 is not the median
+        let (h, n) = baro_height(&tab, 15.0, 1.0 + 1e-9);
+        assert_eq!(n, 21);
+        assert!((h.unwrap() - baro_alt(97050.0)).abs() < 1e-9);
+        // 10 samples (even count): the mean of the middle two
+        let (h, n) = baro_height(&tab, 10.0, 0.9 + 1e-9);
+        assert_eq!(n, 10);
+        assert!((h.unwrap() - baro_alt(97004.5)).abs() < 1e-9);
+        assert_eq!(baro_height(&tab, 10.0, 0.8 + 1e-9), (None, 9));
+        assert_eq!(baro_height(&tab, 50.0, 2.0).1, 0);
+        // a metre is about 12 Pa near the ground
+        let dzp = baro_alt(101325.0 - 12.0) - baro_alt(101325.0);
+        assert!(dzp > 0.95 && dzp < 1.05, "{}", dzp);
+        assert!(read_baro("1 x\n").is_err());
+    }
+
+    fn seg(i: usize, t0: f64, t1: f64) -> SegL {
+        SegL { i, t0, t1 }
+    }
+    fn tline(t: f64) -> String {
+        format!("{} {} 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 5 6 0 {}", g(t, 12), t, t)
+    }
+
+    /// leading segments: a first segment shorter than BRGDROPLEAD is left out with the gap after it, the output begins
+    /// with the first kept segment's lines unchanged; a first segment of at least BRGDROPLEAD (though shorter than
+    /// BRGDROPLEN) changes nothing: the inner rule alone, as before the leading rule
+    #[test]
+    fn bridge_leading_segments() {
+        let (len, lead_len) = (120.0, 60.0);
+        // three segments, the first 17 s long
+        let segs = vec![seg(0, 10.0, 27.0), seg(1, 33.0, 400.0), seg(2, 420.0, 900.0)];
+        let (d, lead, note) = left_out(&segs, "auto", len, lead_len).unwrap();
+        assert_eq!((d, lead.clone(), note), (vec![0], vec![0], None));
+        // BRGDROPLEAD=0: no leading rule
+        assert_eq!(left_out(&segs, "auto", len, 0.0).unwrap(), (vec![], vec![], None));
+        // a first segment above BRGDROPLEAD (87 s) and a short second one: the second is inner, as before
+        let segs5 = vec![seg(0, 10.0, 97.0), seg(1, 100.0, 140.0), seg(2, 150.0, 900.0)];
+        assert_eq!(left_out(&segs5, "auto", len, lead_len).unwrap(), (vec![1], vec![], None));
+        // a short first one, then one of 90 s (at least BRGDROPLEAD, below BRGDROPLEN): that one is the first kept
+        // segment, not an inner one (nothing kept before it)
+        let segs6 = vec![seg(0, 10.0, 27.0), seg(1, 30.0, 120.0), seg(2, 130.0, 900.0)];
+        assert_eq!(left_out(&segs6, "auto", len, lead_len).unwrap(), (vec![0], vec![0], None));
+        let lines: Vec<Line> = (0..=900).map(|k| Line::parse(&tline(10.0 + k as f64)).unwrap()).collect();
+        let kept: Vec<SegL> = segs.iter().filter(|s| !lead.contains(&s.i)).copied().collect();
+        let a = kept_lines(lines.clone(), segs.len(), &kept);
+        assert_eq!(a[0].t, 33.0);
+        assert_eq!(a.len(), (400 - 33 + 1) + (900 - 420 + 1));
+        assert!(a.iter().all(|l| l.fmt() == format!("{}\n", tline(l.t))));
+        // the long first segment: today's rule (the short inner ones only)
+        let segs2 = vec![seg(0, 10.0, 300.0), seg(1, 310.0, 330.0), seg(2, 340.0, 900.0)];
+        assert_eq!(left_out(&segs2, "auto", len, lead_len).unwrap(), (vec![1], vec![], None));
+        assert_eq!(left_out(&segs, "none", len, lead_len).unwrap(), (vec![], vec![], None));
+        // a short first one followed by a short second one (40 s): both leading candidates, left out up to the first
+        // segment of at least BRGDROPLEAD; the inner rule after it (segment 3); an explicit list naming segment 0
+        let segs3 = vec![seg(0, 10.0, 27.0), seg(1, 30.0, 70.0), seg(2, 95.0, 400.0), seg(3, 410.0, 420.0), seg(4, 430.0, 900.0)];
+        assert_eq!(left_out(&segs3, "auto", len, lead_len).unwrap(), (vec![0, 1, 3], vec![0, 1], None));
+        assert_eq!(left_out(&segs3, "0,3", len, lead_len).unwrap(), (vec![0, 3], vec![0], None));
+        // none reaches BRGDROPLEAD: all kept by the leading rule, with a note
+        let segs4 = vec![seg(0, 10.0, 27.0), seg(1, 30.0, 50.0)];
+        let (d, lead, note) = left_out(&segs4, "auto", len, lead_len).unwrap();
+        assert!(d.is_empty() && lead.is_empty() && note.is_some());
+        // the whole run on two segments (no bridge: nothing is set up): the output is the second segment's lines
+        // (files next to the test binary, in the build's target directory)
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("srif_bridge_lead_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tp = dir.join("traj.txt");
+        let txt: String = (0..=390).map(|k| tline(10.0 + k as f64) + "\n").filter(|l| {
+            let t: f64 = l.split_whitespace().next().unwrap().parse().unwrap();
+            t <= 27.0 || t >= 33.0
+        }).collect();
+        std::fs::write(&tp, &txt).unwrap();
+        let segtxt = "# seg ...\n0 0 10 17 27 0 0 0 0 - 18 0 0 lost 20 6 6 points\n1 23 33 390 400 1 0 0 0 0 368 0 0 end - - - -\n";
+        std::fs::write(dir.join("traj.txt.seg"), segtxt).unwrap();
+        let out = dir.join("joined.txt");
+        let o = Opts { cdelay: 15.0, bback: 0.0, drop: "auto".into(), droplen: len, droplead: lead_len, cal: CalMode::Off, caltab: None, smoothed: false, iter: 20, max_iter: 20, tol: 1e-4, seg: None, baro: None, baro_sd: 1.0, baro_win: 2.0, baro_use: true, baro_flag: 5.0, chi2max: 400.0, retry: vec![(3.0, 0.0)] };
+        run("unused", tp.to_str().unwrap(), out.to_str().unwrap(), &o).unwrap();
+        let got = std::fs::read_to_string(&out).unwrap();
+        let want: String = txt.lines().filter(|l| l.split_whitespace().next().unwrap().parse::<f64>().unwrap() >= 33.0).map(|l| format!("{}\n", l)).collect();
+        assert_eq!(got, want);
+        let brg = std::fs::read_to_string(dir.join("joined.txt.brg")).unwrap();
+        assert!(brg.contains("# leading segments left out: 0 (t 10 .. 27), 18 lines not written\n"), "{}", brg);
+        assert!(brg.lines().all(|l| l.starts_with('#')));
+        // the long first segment (two segments, nothing left out) would need the bridge: its rule is checked above
+        for f in ["traj.txt", "traj.txt.seg", "joined.txt", "joined.txt.brg"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// the retries' decision (`choose`) and the parsing of BRGRETRY
+    #[test]
+    fn bridge_retry_choice() {
+        let t = |nis: f64, b: Option<f64>| Some(Test { nis, baro_sd: b });
+        let (c, f) = (400.0, 5.0);
+        // the base consistent: the base, no word
+        assert_eq!(choose(&[t(120.0, Some(-2.0))], c, f), (0, None));
+        // the first try consistent
+        assert_eq!(choose(&[t(900.0, None), t(80.0, None)], c, f), (1, None));
+        // the third try consistent, the second skipped
+        assert_eq!(choose(&[t(900.0, Some(1.0)), t(500.0, Some(1.0)), None, t(60.0, Some(-4.9))], c, f), (3, None));
+        // none consistent: the base, fail
+        assert_eq!(choose(&[t(900.0, None), t(800.0, None), None, t(410.0, Some(0.0))], c, f), (0, Some("fail")));
+        // inconsistent by the barometer alone
+        let b = Test { nis: 114.0, baro_sd: Some(-6.8) };
+        assert!(inconsistent(&b, c, f));
+        assert_eq!(choose(&[Some(b), t(93.0, Some(-2.3))], c, f), (1, None));
+        assert_eq!(choose(&[Some(b)], c, f), (0, Some("fail")));
+        // the limits: |baro| = BRGBAROFLAG is inconsistent, nis = BRGCHI2 is not; no barometer test: nis alone
+        assert!(inconsistent(&Test { nis: 1.0, baro_sd: Some(5.0) }, c, f));
+        assert!(!inconsistent(&Test { nis: 400.0, baro_sd: Some(4.99) }, c, f));
+        assert!(!inconsistent(&Test { nis: 399.0, baro_sd: None }, c, f));
+        // BRGCHI2=0: everything consistent, the base
+        assert!(!inconsistent(&Test { nis: 5000.0, baro_sd: Some(-20.0) }, 0.0, f));
+        assert_eq!(choose(&[t(5000.0, Some(-20.0)), t(1.0, None)], 0.0, f), (0, None));
+        // BRGRETRY
+        assert_eq!(parse_retry("3,6,9,12").unwrap(), vec![(3.0, 0.0), (6.0, 0.0), (9.0, 0.0), (12.0, 0.0)]);
+        assert_eq!(parse_retry(" 3, 4.5:10 ,0:5").unwrap(), vec![(3.0, 0.0), (4.5, 10.0), (0.0, 5.0)]);
+        assert!(parse_retry("none").unwrap().is_empty() && parse_retry(" ").unwrap().is_empty());
+        assert_eq!(retry_str(&parse_retry("3,4.5:10").unwrap()), "3,4.5:10");
+        assert_eq!(retry_str(&[]), "none");
+        for bad in ["3,,6", "x", "3:", "-3", "0", "0:0", "3:4:5", "3;6", "nan", "3:-1"] {
+            let e = parse_retry(bad).unwrap_err();
+            assert!(e.starts_with("BRGRETRY=") && e.contains("`back` or `back:delay`"), "{}: {}", bad, e);
+        }
+    }
+
+    /// The retries through `run`: two segments of noise-free samples, the first one's velocity 1 m/s wrong over its
+    /// last 2 s (as a filter going wrong before its segment ends), the second in a world turned and moved. The base
+    /// bridge (from the first segment's last pose) is inconsistent; the try 3 s back starts from a correct state and is
+    /// used: t_b, replaced_b and the replaced lines (the bridge's velocity, the observation counts kept) are the try's.
+    /// A first try that cannot be made (b before the segment's start) is skipped. BRGCHI2=0: the base as before; no
+    /// tries: the base with the word fail.
+    #[test]
+    fn bridge_retry_run() {
+        let n = 600;
+        let (imu, stamp) = synth(n);
+        let w = win(7.8e-4, 1.7e-4, false);
+        let tr = truth(&w, &imu, n);
+        let line = |k: usize, x: &Nav| {
+            let mut l = Line { t: stamp[k], p: V3d::zeros(), q: [1.0, 0.0, 0.0, 0.0], v: V3d::zeros(), ba: V3d::zeros(), bg: V3d::zeros(), nobs: 5, npts: 6, ngate: 0, total: stamp[k], text: None };
+            l.set(x, &V3d::zeros());
+            l.fmt()
+        };
+        // segment 0: frames 0 ..= 250 (t 100 .. 125), wrong from frame 231 (t 123.1); segment 1: frames 300 ..= 600
+        // (t 130 .. 160)
+        let yw = Yaw::new(0.9, V3::new(20.0, -5.0, 1.0));
+        let mut txt = String::new();
+        for k in 0..=250 {
+            let mut x = tr[k];
+            if k > 230 {
+                x.v += V3::new(1.0, 0.0, 0.0);
+            }
+            txt += &line(k, &x);
+        }
+        for k in 300..=n {
+            txt += &line(k, &yw.apply(&tr[k]));
+        }
+        let dir = std::env::current_exe().unwrap().parent().unwrap().join(format!("srif_bridge_retry_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tp = dir.join("traj.txt");
+        std::fs::write(&tp, &txt).unwrap();
+        std::fs::write(dir.join("traj.txt.seg"), "# seg ...\n0 0 100 250 125 0 0 0 0 - 251 0 0 lost 20 6 6 points\n1 300 130 600 160 1 0 0 0 0 301 0 0 end - - - -\n").unwrap();
+        let out = dir.join("joined.txt");
+        let mut mk = || -> Result<Setup, i32> {
+            let mut e = crate::brk::Brk::new(&crate::points::Data::default(), Config::from_env(), w.g);
+            e.w.sa = w.sa;
+            e.w.sg = w.sg;
+            Ok(Setup { e, imu: imu.clone(), stamp: stamp.clone() })
+        };
+        let o = |chi2max: f64, retry: Vec<(f64, f64)>| Opts { cdelay: 2.0, bback: 0.0, drop: "auto".into(), droplen: 120.0, droplead: 0.0, cal: CalMode::Off, caltab: None, smoothed: false, iter: 20, max_iter: 20, tol: crate::prec!(1e-4, 1e-3), seg: None, baro: None, baro_sd: 1.0, baro_win: 2.0, baro_use: true, baro_flag: 5.0, chi2max, retry };
+        // the .brg's columns by name, and the joined trajectory's line at t
+        let brg = || -> std::collections::HashMap<String, String> {
+            let b = std::fs::read_to_string(dir.join("joined.txt.brg")).unwrap();
+            let names: Vec<&str> = b.lines().rfind(|l| l.starts_with("# gap ")).unwrap()[2..].split_whitespace().collect();
+            let rows: Vec<&str> = b.lines().filter(|l| !l.starts_with('#')).collect();
+            assert_eq!(rows.len(), 1);
+            let vals: Vec<&str> = rows[0].split_whitespace().collect();
+            assert_eq!(names.len(), vals.len());
+            names.iter().zip(&vals).map(|(a, b)| (a.to_string(), b.to_string())).collect()
+        };
+        let at = |t: f64| -> Line {
+            let s = std::fs::read_to_string(&out).unwrap();
+            s.lines().map(|l| Line::parse(l).unwrap()).find(|l| (l.t - t).abs() < 1e-6).unwrap()
+        };
+        let num = |m: &std::collections::HashMap<String, String>, k: &str| m[k].parse::<f64>().unwrap();
+        let mut p = |o: &Opts| run_with("unused", tp.to_str().unwrap(), out.to_str().unwrap(), o, &mut mk).unwrap();
+        // the default tries: the base inconsistent, the try 3 s back used
+        p(&o(400.0, vec![(3.0, 0.0), (6.0, 0.0)]));
+        let m = brg();
+        eprintln!("retry: t_b {} replaced_b {} nis {} nis_base {} tries {} flag {}", m["t_b"], m["replaced_b"], m["nis"], m["nis_base"], m["tries"], m["flag"]);
+        assert!(num(&m, "nis_base") > 400.0 && num(&m, "nis") < 1.0, "{:?}", m);
+        assert!((num(&m, "t_b") - 122.0).abs() < 1e-6 && m["replaced_b"] == "30" && m["tries"] == "2", "{:?}", m);
+        assert!(m["retry_back"] == "3" && m["retry_delay"] == "0" && m["baro_base"] == "-" && m["flag"] == "ok", "{:?}", m);
+        // a replaced line: the bridge's velocity (the truth), the counts kept; b itself as it was
+        let l = at(124.0);
+        assert!((l.v - v3d(&tr[240].v)).norm() < crate::prec!(1e-6, 1e-3) && l.nobs == 5 && l.npts == 6, "{:?}", l);
+        assert_eq!(at(122.0).fmt(), line(220, &tr[220]));
+        let joined = std::fs::read_to_string(&out).unwrap();
+        // a first try that cannot be made: skipped, not counted
+        p(&o(400.0, vec![(30.0, 0.0), (3.0, 0.0)]));
+        let m = brg();
+        assert!(m["tries"] == "2" && m["retry_back"] == "3" && m["replaced_b"] == "30", "{:?}", m);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), joined);
+        // BRGCHI2=0: the base, no word
+        p(&o(0.0, vec![(3.0, 0.0)]));
+        let m = brg();
+        assert!((num(&m, "t_b") - 125.0).abs() < 1e-6 && m["replaced_b"] == "0" && m["tries"] == "1" && m["flag"] == "check" && m["retry_back"] == "0", "{:?}", m);
+        assert_eq!(m["nis"], m["nis_base"]);
+        let base = std::fs::read_to_string(&out).unwrap();
+        assert!((at(124.0).v - v3d(&tr[240].v)).norm() > 0.5);
+        // no tries: the base, fail
+        p(&o(400.0, vec![]));
+        let m = brg();
+        assert!((num(&m, "t_b") - 125.0).abs() < 1e-6 && m["tries"] == "1" && m["flag"] == "check,fail", "{:?}", m);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), base);
+        for f in ["traj.txt", "traj.txt.seg", "joined.txt", "joined.txt.brg"] {
+            let _ = std::fs::remove_file(dir.join(f));
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
 }

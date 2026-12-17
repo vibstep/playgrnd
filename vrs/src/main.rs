@@ -2,6 +2,7 @@
 //!   srif-vrs info <file.vrs> [--layout]
 //!   srif-vrs dump-image <file.vrs> <stream label | id> <index | @t_ns> <out.png>
 //!   srif-vrs dump-imu <file.vrs> <stream label | id> [out.csv]
+//!   srif-vrs dump-baro <file.vrs> [out.txt]
 //!   srif-vrs check-png <file.vrs> <raw dir> [--all | --n N] [--seed S] [--threads T] [--cams 0,1]
 //!   srif-vrs bench <file.vrs> <raw dir> [--n N] [--threads T]
 //!   srif-vrs rgb-side <file.vrs> <out prefix> [<seq name>] | rgb-side --json <file.vrs>
@@ -17,6 +18,7 @@ fn usage() -> ! {
         "srif-vrs info <file.vrs> [--layout]\n\
          srif-vrs dump-image <file.vrs> <stream label|id> <index|@t_ns> <out.png>\n\
          srif-vrs dump-imu <file.vrs> <stream label|id> [out.csv]\n\
+         srif-vrs dump-baro <file.vrs> [out.txt]\n\
          srif-vrs check-png <file.vrs> <raw dir> [--all | --n N] [--seed S] [--threads T] [--cams 0,1]\n\
          srif-vrs bench <file.vrs> <raw dir> [--n N] [--threads T]\n\
          srif-vrs rgb-side <file.vrs> <out prefix> [<seq name>] | rgb-side --json <file.vrs>\n\
@@ -133,7 +135,7 @@ fn info(a: &[String]) -> Result<(), String> {
         }
     }
     if a.iter().any(|x| x == "--layout") {
-        for id in [StreamId::SLAM_LEFT, StreamId::RGB, StreamId::IMU_RIGHT, StreamId::IMU_LEFT] {
+        for id in [StreamId::SLAM_LEFT, StreamId::RGB, StreamId::IMU_RIGHT, StreamId::IMU_LEFT, StreamId::BARO] {
             println!("--- {} configuration record 0:\n{}", id, r.layout_text(id, 0, true).unwrap_or_default());
             println!("--- {} data record 0:\n{}", id, r.layout_text(id, 0, false).unwrap_or_default());
         }
@@ -194,6 +196,42 @@ fn dump_imu(a: &[String]) -> Result<(), String> {
         }
     })?;
     eprintln!("{}: {} samples", id, n);
+    Ok(())
+}
+
+/// seconds with 9 decimals from integer nanoseconds (exact)
+fn ns_s(t: i64) -> String {
+    let (s, f) = (t.div_euclid(1_000_000_000), t.rem_euclid(1_000_000_000));
+    format!("{}.{:09}", s, f)
+}
+
+/// dump-baro <file.vrs> [out.txt]: the barometer stream baro0, one line per sample `t_s pressure_Pa temperature_degC`
+/// (t: capture time on the device clock, the clock of the images and the IMUs); only the stream's records are read
+fn dump_baro(a: &[String]) -> Result<(), String> {
+    if a.is_empty() {
+        usage();
+    }
+    let r = Recording::open(&a[0])?;
+    let id = StreamId::BARO;
+    if r.stream(id).map_or(0, |s| s.n_data) == 0 {
+        return Err(format!("{}: no barometer stream ({})", a[0], id));
+    }
+    let mut out: Box<dyn Write> = match a.get(1) {
+        Some(p) => Box::new(std::io::BufWriter::new(std::fs::File::create(p).map_err(|e| format!("{}: {}", p, e))?)),
+        None => Box::new(std::io::BufWriter::new(std::io::stdout())),
+    };
+    let mut bad = 0usize;
+    let n = r.baro_each(id, |v| {
+        for s in v {
+            if s.capture_timestamp_ns < 0 || !s.pressure.is_finite() {
+                bad += 1;
+                continue;
+            }
+            writeln!(out, "{} {:.3} {:.3}", ns_s(s.capture_timestamp_ns), s.pressure, s.temperature).unwrap();
+        }
+    })?;
+    out.flush().map_err(|e| e.to_string())?;
+    eprintln!("{}: {} samples{}", id, n - bad, if bad > 0 { format!(", {} records without a capture time or a pressure left out", bad) } else { String::new() });
     Ok(())
 }
 
@@ -457,6 +495,7 @@ fn main() {
         "info" => info(rest),
         "dump-image" => dump_image(rest),
         "dump-imu" => dump_imu(rest),
+        "dump-baro" => dump_baro(rest),
         "check-png" => check_png(rest),
         "bench" => bench(rest),
         "rgb-side" => rgb_side(rest),

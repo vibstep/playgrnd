@@ -45,7 +45,28 @@
 //!       the longer of DIVHOLD (with DIVV) and W + TRKBACK + 1 s, W the longest reach of the rules that are on
 //!       (TRKWIN; TRKPTSWIN + TRKPTSLOOK), so that h is always still held; were it not, h would be the oldest pose
 //!       of the segment still held.
-//!       The rules are tested in this order at a frame: VIASN, DIVV, TRKLOST, TRKPTS; the first that fires acts.
+//!   BAJUMP=d (0: off), BAJLO (0.05), BAJWIN (12 s), BAJLAG (2 s), BAJSTART (60 s), BAJLOOK (10 s), BAJBACK (1 s)   a
+//!       jump of the accelerometer bias, a test that looks neither at the speed nor at the points. A filter whose
+//!       cameras follow a scene that moves with the carrier (the inside of a vehicle) sees healthy tracking, but when
+//!       the scene accelerates it can put that acceleration into the accelerometer bias; an abrupt change of the bias
+//!       marks the moment the states went wrong. Per segment the rule keeps the accelerometer bias of every
+//!       trajectory line, as written in the line (read back from its text, so that `srif bajump` finds the same on a
+//!       trajectory file). At line k: d_k = |ba_k - m_k|, m_k the per-axis median of ba over the segment's lines
+//!       k - NW ..= k - NL - 1, NW and NL being BAJWIN and BAJLAG in frames at the run's frame spacing (the median
+//!       difference of the frame times): at 10 Hz the 100 lines from 120 to 21 lines before k; an even count takes the
+//!       mean of the two middle values; d is undefined while k < NW. The rule is evaluated at the lines later than
+//!       BAJSTART seconds after the filter's start in the segment (the bias settles before that); an alarm when
+//!       d_k > BAJUMP (m/s^2). From the alarm line the rule walks back to the latest line L with d_L < BAJLO, at most
+//!       BAJLOOK seconds (in frames) and never before the first line at which the rule is evaluated; when none is
+//!       found L is the earliest line reached. h is the line BAJBACK seconds (in frames) before L, never before the
+//!       filter's start in the segment (`baj_d`, `baj_scan`). The rule has no start that is not held: an alarm always
+//!       ends the segment at h as a loss mid-run of TRKPTS does (end `lost`, lost_by `bias`, the alarm's d in
+//!       div_speed), the run restarts from the frame of the declaration (restarts counted against DIVK) and the next
+//!       segment is spliced on. It is tested at the trajectory lines a frame gives, after the frame is solved and its
+//!       line made (after the other rules); lines are held back for at least BAJLOOK + BAJBACK + 1 s. With BAJUMP
+//!       off nothing is kept or tested.
+//!       The rules are tested in this order at a frame: VIASN, DIVV, TRKLOST, TRKPTS, BAJUMP; the first that fires
+//!       acts.
 //!
 //! The splice: a new segment is written in the frame of the trajectory so far, by a rotation about the vertical and a
 //! translation, constant for the segment. Its first pose is put at the position of the pose at h (the motion during
@@ -61,11 +82,19 @@
 //! also after a discarded start of its own (cut back to the same length); a discarded start of the first segment
 //! makes it again, as before. HEALTHLOG, GATELOG and LPALOG are opened once per process and log every attempt.
 //!
-//! The segment file `<trajectory>.seg` (written when DIVV, TRKLOST or TRKPTS is on, or when a late start was warned
-//! about): a comment header, one line `# start ...` and one line per segment. A segment that ends by either
-//! tracking-lost rule has the end `lost`; with TRKPTS on every segment line has a 14th column `lost_by` after `gap_s`
-//! (`share`, `points`, or `-` for the other ends), and the `# start` line counts the start's restarts per rule. With
-//! TRKPTS off the file is as it was before the rule existed.
+//! The segment file `<trajectory>.seg` (written when DIVV, TRKLOST, TRKPTS or BAJUMP is on, or when a late start was
+//! warned about): a comment header, one line `# start ...` and one line per segment. A segment that ends by either
+//! tracking-lost rule or by BAJUMP has the end `lost`; with TRKPTS or BAJUMP on every segment line has a 14th column
+//! `lost_by` after `gap_s` (`share`, `points`, `bias`, or `-` for the other ends), and with TRKPTS on the `# start`
+//! line counts the start's restarts per rule. With TRKPTS and BAJUMP off the file is as it was before these rules
+//! existed.
+//!
+//! `srif bajump <trajectory> [<segment file>]` applies BAJUMP to a trajectory file (`bajump_main`; the environment's
+//! parameters, BAJUMP 0.12 when unset): per segment of the segment file (default `<trajectory>.seg`; its first and
+//! last times; without it the file is one segment) the largest d after BAJSTART and the first alarm with L and h. It
+//! takes the filter's start in a segment to be the segment's first line, which is the filter's start when the
+//! grace time is on (VIAT > 0: a segment's trajectory begins at its first solved frame; run.sh sets it) and the
+//! first segment has no frames filled in before START.
 //!
 //! The speed tests assume a walking carrier (a healthy filter stays well below VIASNV and DIVV); they are not suited
 //! to a platform that moves fast (a vehicle), where the thresholds would have to be chosen for its speeds or the
@@ -309,13 +338,15 @@ impl TrkCfg {
     }
 }
 
-/// which tracking-lost rule declared a loss
+/// which rule declared a loss (end `lost`)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrkRule {
     /// TRKLOST: the median share of rejected tracks
     Share,
     /// TRKPTS: too few well-tracked points at a finite distance
     Pts,
+    /// BAJUMP: a jump of the accelerometer bias
+    Bias,
 }
 impl TrkRule {
     /// the switch's name (log lines, health log)
@@ -323,6 +354,7 @@ impl TrkRule {
         match self {
             TrkRule::Share => "TRKLOST",
             TrkRule::Pts => "TRKPTS",
+            TrkRule::Bias => "BAJUMP",
         }
     }
     /// the word of the segment file
@@ -330,6 +362,7 @@ impl TrkRule {
         match self {
             TrkRule::Share => "share",
             TrkRule::Pts => "points",
+            TrkRule::Bias => "bias",
         }
     }
     /// what the declaration's value is, for the log lines
@@ -337,8 +370,168 @@ impl TrkRule {
         match self {
             TrkRule::Share => "median share",
             TrkRule::Pts => "largest n_fin",
+            TrkRule::Bias => "d",
         }
     }
+}
+
+/// BAJUMP and its companions (see the module documentation); present when the rule is on
+#[derive(Clone, Copy, Debug)]
+pub struct BajCfg {
+    /// the level of d above which the bias jumped (m/s^2, BAJUMP), the level below which d is normal (BAJLO)
+    pub jump: f64,
+    pub lo: f64,
+    /// the median's window: from `win` to `lag` seconds before the line (BAJWIN, BAJLAG)
+    pub win: f64,
+    pub lag: f64,
+    /// delay from the filter's start, look-back from the alarm, step back from L (s; BAJSTART, BAJLOOK, BAJBACK)
+    pub start: f64,
+    pub look: f64,
+    pub back: f64,
+    /// restarts allowed (DIVK, shared with DIVV and the tracking-lost rules)
+    pub k: usize,
+}
+impl BajCfg {
+    /// from the environment; `dflt` is BAJUMP when it is unset (the filter: 0, off; `srif bajump`: 0.12)
+    pub fn from_env(dflt: f64) -> Option<BajCfg> {
+        let f = |k: &str, d: f64| std::env::var(k).ok().map_or(d, |v| crate::fmt::atof(&v));
+        let jump = f("BAJUMP", dflt);
+        if !(jump > 0.0) {
+            return None;
+        }
+        Some(BajCfg {
+            jump,
+            lo: f("BAJLO", 0.05),
+            win: f("BAJWIN", 12.0).max(0.0),
+            lag: f("BAJLAG", 2.0).max(0.0),
+            start: f("BAJSTART", 60.0).max(0.0),
+            look: f("BAJLOOK", 10.0).max(0.0),
+            back: f("BAJBACK", 1.0).max(0.0),
+            k: f("DIVK", 50.0).max(0.0) as usize,
+        })
+    }
+    /// the seconds of trajectory lines held back: the look-back, the step back, one second to spare (the alarm is
+    /// tested at the line of the frame being processed, so it adds no lag)
+    pub fn hold(&self) -> f64 {
+        self.look + self.back + 1.0
+    }
+    /// the counts of lines at the frame spacing `dt` (s): the window ends NL lines before the line and begins NW
+    /// lines before it (at least one line), the look-back and the step back
+    pub fn frames(&self, dt: f64) -> BajN {
+        let n = |s: f64| if dt > 0.0 { (s / dt).round().max(0.0) as usize } else { 0 };
+        let nl = n(self.lag);
+        BajN { nw: n(self.win).max(nl + 1), nl, look: n(self.look), back: n(self.back), dt }
+    }
+}
+
+/// BAJUMP's counts of lines (`BajCfg::frames`): d at line k takes the median over the lines k - nw ..= k - nl - 1;
+/// look-back and step back in lines; the frame spacing they were made with (s)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BajN {
+    pub nw: usize,
+    pub nl: usize,
+    pub look: usize,
+    pub back: usize,
+    pub dt: f64,
+}
+
+/// the frame spacing of increasing times: the median of the positive differences of consecutive times (0: none)
+pub fn frame_spacing(t: &[f64]) -> f64 {
+    let mut d: Vec<f64> = t.windows(2).map(|w| w[1] - w[0]).filter(|&x| x > 0.0).collect();
+    if d.is_empty() {
+        return 0.0;
+    }
+    median(&mut d)
+}
+
+/// the median (an even count: the mean of the two middle values); NaN for none
+fn median(v: &mut [f64]) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let m = v.len() / 2;
+    if v.len() % 2 == 1 {
+        v[m]
+    } else {
+        0.5 * (v[m - 1] + v[m])
+    }
+}
+
+/// time and accelerometer bias of a trajectory line (`io::traj_line`: t, position 3, quaternion 4, velocity 3,
+/// accelerometer bias 3, ...), parsed from its text; a field that does not parse is NaN; None: fewer than 14 fields
+pub fn baj_fields(line: &str) -> Option<(f64, [f64; 3])> {
+    let tok: Vec<&str> = line.split_whitespace().take(14).collect();
+    if tok.len() < 14 {
+        return None;
+    }
+    let p = |s: &str| s.parse::<f64>().unwrap_or(f64::NAN);
+    Some((p(tok[0]), [p(tok[11]), p(tok[12]), p(tok[13])]))
+}
+
+/// BAJUMP's statistic at line k of a segment (`ba`: the accelerometer biases of its lines, in order):
+/// d_k = |ba_k - m_k|, m_k the per-axis median of ba over the lines k - nw ..= k - nl - 1; None while k < nw
+pub fn baj_d(ba: &[[f64; 3]], k: usize, n: &BajN) -> Option<f64> {
+    if k < n.nw || k >= ba.len() || n.nl >= n.nw {
+        return None;
+    }
+    let w = &ba[k - n.nw..k - n.nl];
+    let mut v: Vec<f64> = Vec::with_capacity(w.len());
+    let mut s = 0.0;
+    for a in 0..3 {
+        v.clear();
+        v.extend(w.iter().map(|b| b[a]));
+        let e = ba[k][a] - median(&mut v);
+        s += e * e;
+    }
+    Some(s.sqrt())
+}
+
+/// BAJUMP: the first line of a segment at which the rule is evaluated: d defined (at least nw lines before it) and
+/// its time later than `start` seconds after `t_on` (`t`: the times of the segment's lines, increasing)
+pub fn baj_first(t: &[f64], t_on: f64, c: &BajCfg, n: &BajN) -> usize {
+    n.nw.max(t.partition_point(|&x| x - t_on <= c.start + 1e-6))
+}
+
+/// a jump of the accelerometer bias found by `baj_scan`, as indices into the segment's lines: the alarm (and its d),
+/// L (and its d when below BAJLO; None: none was within the look-back, L is the earliest line reached), h
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BajDecl {
+    pub a: usize,
+    pub d: f64,
+    pub l: usize,
+    pub dl: Option<f64>,
+    pub h: usize,
+}
+
+/// BAJUMP over the lines of a segment (`t` times, `ba` accelerometer biases, in order): the lines from `from` on at
+/// which the rule is evaluated (`baj_first`) are tested in order and the first alarm (d > BAJUMP) is returned with
+/// its L and h (see the module documentation). `on`: the index of the line of the filter's start in the segment (h is
+/// never before it), `t_on` its time; `max`: the largest d of the lines tested (index, d), updated.
+#[allow(clippy::too_many_arguments)]
+pub fn baj_scan(t: &[f64], ba: &[[f64; 3]], from: usize, on: usize, t_on: f64, c: &BajCfg, n: &BajN, max: &mut Option<(usize, f64)>) -> Option<BajDecl> {
+    let e0 = baj_first(t, t_on, c, n);
+    for k in from.max(e0)..t.len().min(ba.len()) {
+        let Some(d) = baj_d(ba, k, n) else { continue };
+        if max.map_or(true, |m| d > m.1) {
+            *max = Some((k, d));
+        }
+        if d > c.jump {
+            // L: from the alarm back to the latest line with d below BAJLO, at most BAJLOOK and never before the first
+            // line evaluated; none: the earliest line reached
+            let lo = k.saturating_sub(n.look).max(e0);
+            let mut l = (lo, None);
+            for j in (lo..=k).rev() {
+                if let Some(dj) = baj_d(ba, j, n).filter(|&dj| dj < c.lo) {
+                    l = (j, Some(dj));
+                    break;
+                }
+            }
+            let h = l.0.saturating_sub(n.back).max(on).min(l.0);
+            return Some(BajDecl { a: k, d, l: l.0, dl: l.1, h });
+        }
+    }
+    None
 }
 
 /// TRKLOST: the value of a frame from its gate statistics (`healthlog::gate_stats`: n, median, share for all, the
@@ -460,8 +653,8 @@ pub enum End {
     Running,
     /// a divergence at frame i (time t), speed v, the state finite or not
     Div { i: usize, t: f64, v: Real, finite: bool },
-    /// (TRKLOST, TRKPTS) tracking lost at frame i (time t): the rule and its value (the window's median share of
-    /// rejected tracks, or its largest n_fin)
+    /// (TRKLOST, TRKPTS, BAJUMP) tracking lost, or the accelerometer bias jumped, at frame i (time t): the rule and
+    /// its value (the window's median share of rejected tracks, its largest n_fin, or the alarm's d)
     Lost { i: usize, t: f64, val: f64, rule: TrkRule },
     /// the end of the data
     Data,
@@ -521,6 +714,18 @@ pub struct Traj {
     pub trk_lost: usize,
     pub pts_sn: usize,
     pub pts_lost: usize,
+    /// BAJUMP (Some when on), its counts of lines (set by the run from the frame spacing, `BajCfg::frames`), its
+    /// declarations
+    pub baj: Option<BajCfg>,
+    pub baj_n: Option<BajN>,
+    pub baj_lost: usize,
+    /// (BAJUMP) the current segment's lines: frame, time and accelerometer bias as written; the next line to test;
+    /// the largest d of the run (segment, frame, time, d)
+    baj_fi: Vec<usize>,
+    baj_t: Vec<f64>,
+    baj_ba: Vec<[f64; 3]>,
+    baj_next: usize,
+    baj_max: Option<(usize, usize, f64, f64)>,
     pub segs: Vec<Seg>,
     /// divergence restarts made
     pub restarts: usize,
@@ -556,6 +761,14 @@ impl Traj {
             trk_lost: 0,
             pts_sn: 0,
             pts_lost: 0,
+            baj: BajCfg::from_env(0.0),
+            baj_n: None,
+            baj_lost: 0,
+            baj_fi: Vec::new(),
+            baj_t: Vec::new(),
+            baj_ba: Vec::new(),
+            baj_next: 0,
+            baj_max: None,
             segs: vec![Seg::new()],
             restarts: 0,
             run_first: (0, 0.0),
@@ -579,12 +792,20 @@ impl Traj {
         self.segs.len() - 1
     }
 
-    /// are trajectory lines held back (DIVV or TRKLOST), and for how many seconds
+    /// are trajectory lines held back (DIVV, TRKLOST, TRKPTS or BAJUMP), and for how many seconds
     pub fn holding(&self) -> bool {
-        self.div.is_some() || self.trk.is_some()
+        self.div.is_some() || self.trk.is_some() || self.baj.is_some()
     }
     fn hold_s(&self) -> f64 {
-        self.div.map_or(0.0, |d| d.hold).max(self.trk.map_or(0.0, |t| t.hold()))
+        self.div.map_or(0.0, |d| d.hold).max(self.trk.map_or(0.0, |t| t.hold())).max(self.baj.map_or(0.0, |b| b.hold()))
+    }
+
+    /// (BAJUMP) the current segment's lines forgotten (a new segment, or the segment's lines dropped)
+    fn baj_clear(&mut self) {
+        self.baj_fi.clear();
+        self.baj_t.clear();
+        self.baj_ba.clear();
+        self.baj_next = 0;
     }
 
     fn write(&mut self, s: &str) {
@@ -613,6 +834,16 @@ impl Traj {
             };
             let x = xf.apply(&r.x);
             let line = traj_line(r.t, &x, r.nobs, r.npts, r.ngate, r.total);
+            if self.baj.is_some() {
+                // (BAJUMP) the line's time and accelerometer bias as written (the segment's first line begins anew)
+                if self.segs[s].first.is_none() {
+                    self.baj_clear();
+                }
+                let (t, ba) = baj_fields(&line).unwrap_or((r.t, [f64::NAN; 3]));
+                self.baj_fi.push(r.fi);
+                self.baj_t.push(t);
+                self.baj_ba.push(ba);
+            }
             self.tail.push_back(Entry { seg: s, fi: r.fi, t: r.t, speed: r.x.v.norm(), x, line });
         }
         let cur = &mut self.segs[s];
@@ -736,6 +967,7 @@ impl Traj {
         self.segs[s] = Seg::new();
         self.segs[s].sn = sn;
         self.xf = None;
+        self.baj_clear();
     }
 
     /// a divergence at frame i: the last healthy frame, the poses after it removed, a new segment
@@ -790,6 +1022,7 @@ impl Traj {
         self.segs.push(Seg::new());
         self.xf = None;
         self.restarts += 1;
+        self.baj_clear();
     }
 
     /// the current segment `s` ends at its held pose `hf` (time `ht`): the poses after it removed (returns how many),
@@ -819,7 +1052,7 @@ impl Traj {
         // (TRKPTS) the low stretch: where it begins, and h placed from there
         let (low, from) = match d.rule {
             TrkRule::Pts => (format!("; n_fin below {} since frame {} (t {})", g6(tc.pts_ok), d.low0.0, g(d.low0.1, 12)), "the low stretch's first frame"),
-            TrkRule::Share => (String::new(), "the window's first frame"),
+            TrkRule::Share | TrkRule::Bias => (String::new(), "the window's first frame"),
         };
         match self.segs[s].first.and_then(|f| trk_choose_h(&recs, f, d.low0.1, tc.back)) {
             Some((k, at_first)) => {
@@ -871,6 +1104,100 @@ impl Traj {
         self.restarts += 1;
         self.trk_lost += 1;
         self.pts_lost += (d.rule == TrkRule::Pts) as usize;
+        self.baj_clear();
+    }
+
+    /// (BAJUMP) the lines the trajectory got since the last test are tested (`baj_scan`); `t_on`: the time of the
+    /// frame the filter started at in the segment. Returns the first alarm (indices into the segment's lines, read
+    /// with `baj_line`); the lines after it are tested at the next call.
+    pub fn baj_test(&mut self, t_on: f64) -> Option<BajDecl> {
+        let (c, n) = (self.baj?, self.baj_n?);
+        let on = self.baj_t.partition_point(|&x| x < t_on - 1e-6);
+        let mut mx = None;
+        let d = baj_scan(&self.baj_t, &self.baj_ba, self.baj_next, on, t_on, &c, &n, &mut mx);
+        if let Some((k, v)) = mx {
+            if self.baj_max.map_or(true, |m| v > m.3) {
+                self.baj_max = Some((self.seg(), self.baj_fi[k], self.baj_t[k], v));
+            }
+        }
+        self.baj_next = d.map_or(self.baj_t.len(), |d| d.a + 1);
+        d
+    }
+
+    /// (BAJUMP) frame and time (as written) of the current segment's line k
+    pub fn baj_line(&self, k: usize) -> (usize, f64) {
+        (self.baj_fi[k], self.baj_t[k])
+    }
+
+    /// (BAJUMP) a jump of the accelerometer bias declared at frame i: the segment ends at h (`d.h`), the poses after
+    /// it removed, a new segment
+    pub fn baj_lose(&mut self, i: usize, t_i: f64, d: &BajDecl) {
+        let c = self.baj.expect("BAJUMP");
+        // (STARTWARN) the first segment's start held
+        self.start_check();
+        let s = self.seg();
+        let ((af, at), (lf, lt), (hf, ht)) = (self.baj_line(d.a), self.baj_line(d.l), self.baj_line(d.h));
+        let recs: Vec<(usize, f64)> = self.tail.iter().filter(|e| e.seg == s).map(|e| (e.fi, e.t)).collect();
+        // h is held (lines are held back for BAJLOOK + BAJBACK + 1 s); were it not, the oldest pose of the segment held
+        let k = recs.iter().position(|r| r.0 == hf).or_else(|| self.segs[s].first.and_then(|f| trk_choose_h(&recs, f, ht, 0.0)).map(|x| x.0));
+        let l_s = match d.dl {
+            Some(dl) => format!("last frame with d below {} L {} (t {}, d {})", g6(c.lo), lf, g(lt, 12), g6(dl)),
+            None => format!("no frame with d below {} within BAJLOOK {} s: L the earliest frame reached {} (t {})", g6(c.lo), g6(c.look), lf, g(lt, 12)),
+        };
+        let what = format!(
+            "{} (t {}, segment {}): accelerometer-bias jump mid-run, d {} m/s^2 above {} at frame {} (t {}); {}",
+            i,
+            g(t_i, 12),
+            s,
+            g6(d.d),
+            g6(c.jump),
+            af,
+            g(at, 12),
+            l_s
+        );
+        match k {
+            Some(k) => {
+                let (kf, kt) = recs[k];
+                let removed = self.cut(s, kf, kt);
+                let nb = self.baj_n.map_or(0, |n| n.back);
+                let why = if kf == hf {
+                    if d.h + nb == d.l {
+                        format!("{} s before L", g6(c.back))
+                    } else {
+                        "the step back goes before the frame the filter started at in the segment: that frame".to_string()
+                    }
+                } else {
+                    format!("h at frame {} (t {}) is no longer held: the oldest pose held", hf, g(ht, 12))
+                };
+                eprintln!(
+                    "BAJUMP: frame {}; last kept frame h {} (t {}; {}); {} poses after it removed; restart {} of at most {} from frame {}",
+                    what,
+                    kf,
+                    g(kt, 12),
+                    why,
+                    removed,
+                    self.restarts + 1,
+                    c.k,
+                    i
+                );
+            }
+            None => {
+                eprintln!(
+                    "BAJUMP: frame {}; the segment has no pose held, nothing kept from it (the next segment is spliced at {}); restart {} of at most {} from frame {}",
+                    what,
+                    self.anchor.as_ref().map_or("nothing: it keeps its own frame".to_string(), |a| format!("frame {}", a.fi)),
+                    self.restarts + 1,
+                    c.k,
+                    i
+                );
+            }
+        }
+        self.segs[s].end = End::Lost { i, t: t_i, val: d.d, rule: TrkRule::Bias };
+        self.segs.push(Seg::new());
+        self.xf = None;
+        self.restarts += 1;
+        self.baj_lost += 1;
+        self.baj_clear();
     }
 
     /// the end of the run: the held lines, the STARTWARN check, the segment file, the summary
@@ -937,6 +1264,18 @@ impl Traj {
                 g6(gap)
             );
         }
+        if let Some(c) = self.baj {
+            eprintln!(
+                "BAJUMP: done: {} declarations (accelerometer-bias jumps, losses mid-run); largest d of the lines tested {}; {} segments ({} restarts after a divergence or a loss)",
+                self.baj_lost,
+                match self.baj_max {
+                    Some((s, fi, t, d)) => format!("{} m/s^2 (segment {}, frame {}, t {}; level {})", g6(d), s, fi, g(t, 12), g6(c.jump)),
+                    None => "none (no line later than BAJSTART with the window filled)".to_string(),
+                },
+                self.segs.len(),
+                self.restarts
+            );
+        }
     }
 
     /// the text of the segment file
@@ -955,12 +1294,20 @@ impl Traj {
         o += "#   at div_frame; div_speed holds the window's median share of rejected tracks, not a speed), end (end of\n";
         o += "#   data), stop (the |p| > 1e5 stop); gap_s: seconds from the last pose to the next segment's first pose;\n";
         o += "#   '-': none\n";
-        // (TRKPTS on) one more column at the end of every segment line: the rule of an end 'lost'
+        // (TRKPTS or BAJUMP on) one more column at the end of every segment line: the rule of an end 'lost'
         let pts_on = self.trk.map_or(false, |tc| tc.pts_on());
+        let by_on = pts_on || self.baj.is_some();
         if pts_on {
             o += "# lost_by (TRKPTS on: a 14th column after gap_s): the rule that declared an end 'lost': share (TRKLOST),\n";
             o += "#   points (TRKPTS: div_speed then holds the window's largest count of well-tracked points at a finite\n";
             o += "#   distance, n_fin, not a speed); '-' for the other ends\n";
+        } else if by_on {
+            o += "# lost_by (BAJUMP on: a 14th column after gap_s): the rule that declared an end 'lost': share (TRKLOST),\n";
+            o += "#   '-' for the other ends\n";
+        }
+        if self.baj.is_some() {
+            o += "#   bias (BAJUMP: a jump of the accelerometer bias; div_speed then holds the alarm's d in m/s^2, not a\n";
+            o += "#   speed)\n";
         }
         let n = self.start_rebase + self.start_sn;
         // the restarts of the start by the tracking-lost rules (without TRKPTS: as before it, "TRKLOST n")
@@ -989,7 +1336,7 @@ impl Traj {
                 End::Data | End::Running => ("end", "-".to_string(), "-".to_string()),
                 End::Stop(i) => ("stop", i.to_string(), "-".to_string()),
             };
-            let by = match (pts_on, s.end) {
+            let by = match (by_on, s.end) {
                 (false, _) => String::new(),
                 (true, End::Lost { rule, .. }) => format!(" {}", rule.word()),
                 (true, _) => " -".to_string(),
@@ -1014,6 +1361,127 @@ impl Traj {
         }
         o
     }
+}
+
+/// `srif bajump <trajectory> [<segment file>]`: BAJUMP on a trajectory file written by the filter, per segment (see
+/// the module documentation); the report on stdout
+pub fn bajump_main(args: &[String]) -> i32 {
+    if args.len() < 3 {
+        eprintln!("usage: srif bajump <trajectory> [<segment file> (default <trajectory>.seg)] (parameters BAJUMP (here 0.12 when unset) BAJLO BAJWIN BAJLAG BAJSTART BAJLOOK BAJBACK; README.md)");
+        return 2;
+    }
+    let path = &args[2];
+    let Some(c) = BajCfg::from_env(0.12) else {
+        eprintln!("bajump: BAJUMP must be above 0");
+        return 2;
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("bajump: cannot read {}: {}", path, e);
+            return 1;
+        }
+    };
+    let mut lines: Vec<(f64, [f64; 3])> = Vec::new();
+    for (k, s) in text.lines().enumerate() {
+        if s.trim().is_empty() || s.starts_with('#') {
+            continue;
+        }
+        match baj_fields(s) {
+            Some(x) => lines.push(x),
+            None => {
+                eprintln!("bajump: {}: line {} has fewer than 14 fields", path, k + 1);
+                return 1;
+            }
+        }
+    }
+    let t_all: Vec<f64> = lines.iter().map(|x| x.0).collect();
+    let n = c.frames(frame_spacing(&t_all));
+    // the segments: their first and last times (columns 3 and 5 of a segment line)
+    let segp = args.get(3).cloned().unwrap_or_else(|| format!("{}.seg", path));
+    let mut segs: Vec<(String, f64, f64)> = Vec::new();
+    let seg_txt = match std::fs::read_to_string(&segp) {
+        Ok(st) => {
+            for s in st.lines() {
+                if s.starts_with('#') || s.trim().is_empty() {
+                    continue;
+                }
+                let tok: Vec<&str> = s.split_whitespace().collect();
+                if tok.len() < 5 {
+                    eprintln!("bajump: {}: a segment line of {} fields: {}", segp, tok.len(), s);
+                    return 1;
+                }
+                let (t0, t1) = (tok[2].parse::<f64>().unwrap_or(f64::NAN), tok[4].parse::<f64>().unwrap_or(f64::NAN));
+                if t0.is_finite() && t1.is_finite() {
+                    segs.push((tok[0].to_string(), t0, t1));
+                } else {
+                    println!("segment {}: no kept pose", tok[0]);
+                }
+            }
+            segp.clone()
+        }
+        Err(_) if args.len() > 3 => {
+            eprintln!("bajump: cannot read {}", segp);
+            return 1;
+        }
+        Err(_) => {
+            segs.push(("0".to_string(), f64::NEG_INFINITY, f64::INFINITY));
+            format!("none ({} not found): the file is one segment", segp)
+        }
+    };
+    println!(
+        "bajump: {}: {} lines, frame spacing {} s: d against the median of the {} lines from {} to {} lines before (BAJWIN {} s, BAJLAG {} s); BAJUMP {} m/s^2, BAJLO {}, BAJSTART {} s, BAJLOOK {} s ({} lines), BAJBACK {} s ({} lines); segments: {}",
+        path,
+        lines.len(),
+        g6(n.dt),
+        n.nw - n.nl,
+        n.nw,
+        n.nl + 1,
+        g6(c.win),
+        g6(c.lag),
+        g6(c.jump),
+        g6(c.lo),
+        g6(c.start),
+        g6(c.look),
+        n.look,
+        g6(c.back),
+        n.back,
+        seg_txt
+    );
+    let mut alarms = 0;
+    for (name, t0, t1) in &segs {
+        let sel: Vec<&(f64, [f64; 3])> = lines.iter().filter(|x| x.0 >= t0 - 1e-6 && x.0 <= t1 + 1e-6).collect();
+        let t: Vec<f64> = sel.iter().map(|x| x.0).collect();
+        let ba: Vec<[f64; 3]> = sel.iter().map(|x| x.1).collect();
+        if t.is_empty() {
+            println!("segment {}: no line", name);
+            continue;
+        }
+        // the filter's start: the segment's first line
+        let mut mx = None;
+        let d = baj_scan(&t, &ba, 0, 0, t[0], &c, &n, &mut mx);
+        let largest = match mx {
+            Some((k, v)) => format!("largest d after BAJSTART {} (t {})", g6(v), g(t[k], 12)),
+            None => "no line evaluated (BAJSTART not passed or the window not filled)".to_string(),
+        };
+        let res = match d {
+            Some(d) => {
+                alarms += 1;
+                format!(
+                    "ALARM at t {} d {}: L t {} ({}), h t {}",
+                    g(t[d.a], 12),
+                    g6(d.d),
+                    g(t[d.l], 12),
+                    d.dl.map_or(format!("no d below {} within BAJLOOK: the earliest line reached", g6(c.lo)), |v| format!("d {}", g6(v))),
+                    g(t[d.h], 12)
+                )
+            }
+            None => "no alarm".to_string(),
+        };
+        println!("segment {}: t {} .. {} ({} lines): {}{}; {}", name, g(t[0], 12), g(t[t.len() - 1], 12), t.len(), largest, if d.is_some() { " (up to the alarm)" } else { "" }, res);
+    }
+    println!("bajump: {} alarm{}", alarms, if alarms == 1 { "" } else { "s" });
+    0
 }
 
 #[cfg(test)]
@@ -1233,6 +1701,148 @@ mod tests {
         // the first pose no longer held and the target before the poses held: the oldest pose held
         assert_eq!(trk_choose_h(&recs[30..], first, 12.0, 1.0), Some((0, true)));
         assert!(trk_choose_h(&[], first, 15.0, 1.0).is_none());
+    }
+
+    fn baj_cfg() -> BajCfg {
+        BajCfg { jump: 0.12, lo: 0.05, win: 12.0, lag: 2.0, start: 60.0, look: 10.0, back: 1.0, k: 50 }
+    }
+
+    /// a uniform number in [-1, 1)
+    fn unif(r: &mut crate::rng::Mt19937) -> f64 {
+        r.next_u32() as f64 / 2147483648.0 - 1.0
+    }
+
+    #[test]
+    fn restart_baj_statistic() {
+        let c = baj_cfg();
+        // the counts at 10 Hz: the window of 100 lines from 120 to 21 lines before; look-back 100 lines, step back 10
+        let n = c.frames(0.1);
+        assert_eq!((n.nw, n.nl, n.look, n.back), (120, 20, 100, 10));
+        assert_eq!(BajCfg { win: 1.0, lag: 2.0, ..c }.frames(0.1).nw, 21);
+        // the frame spacing: the median difference (a gap and a repeated time do not change it)
+        let mut t: Vec<f64> = (0..50).map(|k| 3.0 + 0.1 * k as f64).collect();
+        t.push(20.0);
+        t.push(20.0);
+        t.push(20.1);
+        assert!((frame_spacing(&t) - 0.1).abs() < 1e-12);
+        assert_eq!(frame_spacing(&[1.0]), 0.0);
+        // d against a median computed directly (the 50th and 51st smallest of the 100 values, found by counting) on
+        // a random sequence
+        let mut r = crate::rng::Mt19937::new(7);
+        let ba: Vec<[f64; 3]> = (0..400).map(|_| [0.1 * unif(&mut r), -0.2 + 0.05 * unif(&mut r), 0.3 * unif(&mut r)]).collect();
+        for k in 0..400 {
+            let d = baj_d(&ba, k, &n);
+            if k < 120 {
+                assert!(d.is_none());
+                continue;
+            }
+            let mut s = 0.0;
+            for a in 0..3 {
+                let w: Vec<f64> = (k - 120..=k - 21).map(|j| ba[j][a]).collect();
+                assert_eq!(w.len(), 100);
+                // the value with exactly m smaller ones (the values are distinct)
+                let kth = |m: usize| *w.iter().find(|&&x| w.iter().filter(|&&y| y < x).count() == m).unwrap();
+                let med = 0.5 * (kth(49) + kth(50));
+                s += (ba[k][a] - med) * (ba[k][a] - med);
+            }
+            assert!((d.unwrap() - s.sqrt()).abs() < 1e-15, "{} {:?} {}", k, d, s.sqrt());
+        }
+        // an odd count takes the middle value: 3 lines from 3 to 1 before
+        let n3 = BajN { nw: 3, nl: 0, look: 0, back: 0, dt: 1.0 };
+        let b: Vec<[f64; 3]> = vec![[1.0, 0.0, 0.0], [5.0, 0.0, 0.0], [2.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+        assert_eq!(baj_d(&b, 3, &n3), Some(8.0));
+        // the line's time and bias read back from a trajectory line
+        let x = Nav { ba: V3::new(0.25, -0.125, 0.5), ..Nav::default() };
+        let line = traj_line(12.5, &x, 1, 2, 3, 4.0);
+        assert_eq!(baj_fields(&line), Some((12.5, [0.25, -0.125, 0.5])));
+        assert_eq!(baj_fields("1 2 3"), None);
+    }
+
+    /// 10 Hz lines from t = 0 (the filter's start), the bias `f(k)` at line k
+    fn baj_seq(len: usize, f: impl Fn(usize) -> [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>) {
+        ((0..len).map(|k| k as f64 / 10.0).collect(), (0..len).map(f).collect())
+    }
+
+    #[test]
+    fn restart_baj_quiet() {
+        // a bias that wanders slowly (a random walk of up to 5e-4 m/s^2 per line on each axis) with white noise of up
+        // to 0.01: no alarm in 2 hours, and d stays below BAJLO
+        let (c, n) = (baj_cfg(), baj_cfg().frames(0.1));
+        let mut r = crate::rng::Mt19937::new(11);
+        let mut w = [0.1, -0.05, 0.2];
+        let mut ba = Vec::new();
+        for _ in 0..72000 {
+            for a in w.iter_mut() {
+                *a += 5e-4 * unif(&mut r);
+            }
+            ba.push([w[0] + 0.01 * unif(&mut r), w[1] + 0.01 * unif(&mut r), w[2] + 0.01 * unif(&mut r)]);
+        }
+        let t: Vec<f64> = (0..ba.len()).map(|k| k as f64 / 10.0).collect();
+        let mut mx = None;
+        assert!(baj_scan(&t, &ba, 0, 0, 0.0, &c, &n, &mut mx).is_none());
+        let (k, v) = mx.unwrap();
+        assert!(v < 0.05 && v > 0.0, "largest d {} at line {}", v, k);
+        // the lines before BAJSTART are not tested: the first one tested is the first later than 60 s (line 601)
+        assert_eq!(baj_first(&t, 0.0, &c, &n), 601);
+    }
+
+    #[test]
+    fn restart_baj_step() {
+        let (c, n) = (baj_cfg(), baj_cfg().frames(0.1));
+        // a small ripple on a constant bias, and from line s a ramp of 0.016 m/s^2 per line on the first axis (to
+        // 0.32 at 20 lines, then constant): d 0.016 (j + 1) at line s + j; below BAJLO up to j = 2 (0.048), above
+        // BAJUMP from j = 7 (0.128)
+        let ramp = |s: usize| {
+            move |k: usize| {
+                let rip = 1e-4 * (k as f64).sin();
+                let x = if k < s { 0.0 } else { 0.016 * ((k - s + 1).min(20)) as f64 };
+                [0.1 + x + rip, -0.05 + rip, 0.2 - rip]
+            }
+        };
+        let scan = |t: &[f64], ba: &[[f64; 3]], on: usize, t_on: f64, c: &BajCfg| {
+            let mut mx = None;
+            baj_scan(t, ba, 0, on, t_on, c, &c.frames(0.1), &mut mx)
+        };
+        // mid-run: alarm at s + 7, L at s + 2 (the latest line below BAJLO), h 10 lines (1 s) before L
+        let (t, ba) = baj_seq(1500, ramp(1000));
+        let d = scan(&t, &ba, 0, 0.0, &c).unwrap();
+        assert_eq!((d.a, d.l, d.h), (1007, 1002, 992));
+        assert!((d.d - 0.128).abs() < 1e-3 && (d.dl.unwrap() - 0.048).abs() < 1e-3, "{:?}", d);
+        // tested from a later line on (as the filter does frame by frame): the same alarm; nothing from after it
+        let mut mx = None;
+        assert_eq!(baj_scan(&t, &ba, 1007, 0, 0.0, &c, &n, &mut mx), Some(d));
+        let mut mx = None;
+        assert!(baj_scan(&t[..1007], &ba[..1007], 0, 0, 0.0, &c, &n, &mut mx).is_none());
+        // the look-back's limit reached (BAJLOOK 0.3 s: 3 lines): L the earliest line reached, s + 4, h 1 s before it
+        let d = scan(&t, &ba, 0, 0.0, &BajCfg { look: 0.3, ..c }).unwrap();
+        assert_eq!((d.a, d.l, d.dl, d.h), (1007, 1004, None, 994));
+        // an alarm at the first line tested (601, the first later than BAJSTART; the ramp from 594 is above BAJUMP
+        // there): L the alarm line itself, the earliest line the walk can reach
+        let (t, ba) = baj_seq(1000, ramp(594));
+        let d = scan(&t, &ba, 0, 0.0, &c).unwrap();
+        assert_eq!((d.a, d.l, d.dl, d.h), (601, 601, None, 591));
+        // a ramp that starts before BAJSTART: the alarm at 604 (j = 7), the walk back stops at line 601 (d 0.08)
+        let (t, ba) = baj_seq(1000, ramp(597));
+        let d = scan(&t, &ba, 0, 0.0, &c).unwrap();
+        assert_eq!((d.a, d.l, d.dl, d.h), (604, 601, None, 591));
+        // a sequence shorter than the window: d never defined, nothing tested (BAJSTART passed: the filter's start
+        // 100 s before the first line)
+        let (t, ba) = baj_seq(120, ramp(60));
+        let mut mx = None;
+        assert!(baj_scan(&t, &ba, 0, 0, -100.0, &c, &n, &mut mx).is_none() && mx.is_none());
+        // the window just filled: the walk back never goes before the first line with d (120); a ramp from 115 gives
+        // the alarm at 122 and no line below BAJLO from 120 on
+        let (t, ba) = baj_seq(300, ramp(115));
+        let d = scan(&t, &ba, 0, -100.0, &c).unwrap();
+        assert_eq!((d.a, d.l, d.dl, d.h), (122, 120, None, 110));
+        // h never before the filter's start in the segment (line 100; BAJSTART 0, BAJBACK 3 s)
+        let (t, ba) = baj_seq(300, ramp(125));
+        let c0 = BajCfg { start: 0.0, back: 3.0, ..c };
+        let d = scan(&t, &ba, 100, 10.0, &c0).unwrap();
+        assert_eq!((d.a, d.l, d.h), (132, 127, 100));
+        assert_eq!(scan(&t, &ba, 100, 10.0, &BajCfg { start: 0.0, ..c }).unwrap().h, 117);
+        // the lines held cover the look-back and the step back, with a second to spare
+        assert_eq!(c.hold(), 12.0);
     }
 
     #[test]

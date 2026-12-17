@@ -77,6 +77,18 @@ typedef struct {
 // Data records [start, start + n) of an IMU stream (read in file order); returns the number read, <0 on error.
 int64_t sv_read_imu(SvReader* r, uint16_t type_id, uint16_t instance, uint32_t start, uint32_t n, SvImu* out);
 
+// One sample of a barometer stream (Aria's barometer DataLayout: capture_timestamp_ns, pressure, temperature).
+typedef struct {
+  double record_time;
+  int64_t capture_ns;
+  double pressure;     // pressure, Pa (as recorded)
+  double temperature;  // temperature, degC (NaN when not recorded)
+} SvBaro;
+
+// Data records [start, start + n) of a barometer stream (read in file order, through the index: only the stream's
+// own records are read); returns the number read, <0 on error.
+int64_t sv_read_baro(SvReader* r, uint16_t type_id, uint16_t instance, uint32_t start, uint32_t n, SvBaro* out);
+
 // The DataLayout of the metadata block of data record `index` as text (DataLayout::printLayout); returns the full
 // length, copied up to len bytes. For inspection (srif-vrs info --layout).
 int64_t sv_layout_text(SvReader* r, uint16_t type_id, uint16_t instance, uint32_t index, int config, char* out, size_t len);

@@ -50,6 +50,7 @@ Command line (the run scripts call `real`):
     srif selftest
     srif smooth <records> <causal trajectory> <out> [<cal>]  # backward smoothing of a run made with RTS=<records>
     srif bridge <tracks.txt> <trajectory> <out>               # the gaps of a run of several segments bridged (srif/bridge.sh)
+    srif bajump <trajectory> [<segment file>]                 # the rule BAJUMP applied to a trajectory file
 
 Threads: `OMP_NUM_THREADS` (the rayon pool). Results do not depend on the number of threads (fixed chunks, fixed
 summation order). The run's log (stderr) ends with the counters, the calibration states with their sigmas, and "time
@@ -59,7 +60,7 @@ Profiles (`srif/profiles/`, applied by `srif/run_profile.sh`, which run.sh calls
 
 | profile | what it adds to run.sh |
 |---|---|
-| `aria` | (default on LaMAria) calibration states `CAL=r0t0r1t1i0i1gm` with their safe start, the parasitic-light row time (`PLS=1 ...`, only where `cam0/expo.csv` and `cam1/expo.csv` exist), the Earth's vertical rate (`EARTHLAT` from `aria_latitude.txt`), historical keyrigs `HIST=1 HISTGATE=20`, the start's safety net `VIASN=10`, the tracking-lost rule `TRKPTS=10` |
+| `aria` | (default on LaMAria) calibration states `CAL=r0t0r1t1i0i1gm` with their safe start, the parasitic-light row time (`PLS=1 ...`, only where `cam0/expo.csv` and `cam1/expo.csv` exist), the Earth's vertical rate (`EARTHLAT` from `aria_latitude.txt`), historical keyrigs `HIST=1 HISTGATE=20`, the start's safety net `VIASN=10`, the tracking-lost rule `TRKPTS=10`, the accelerometer-bias jump rule `BAJUMP=0.12` |
 | `aria_rgb` | `aria` plus the RGB camera in its recommended setting: `RGB=1 RGBUSE=3 RGBTRY=100 RGBTEMAX=10`, `CAL` + `r2t2i2`, time offset `RGBTD=-2.5` ms and readout `RGBRO=5` ms fixed, the stream's 10 Hz, side data from the `.vrs` (`VRS=1`) |
 | `tumvi` | nothing |
 | `aria_v1` | the profile before 2026-11-26 (with `VIARULE=1` and `build/srif_u5`: the default of that time) |
@@ -83,6 +84,7 @@ default above).
 | `DIVV=v`, `DIVOK`, `DIVBACK`, `DIVHOLD`, `DIVK` | 0, v/2, 5, 60, 50 | restart after a divergence: a speed above v m/s (or a non-finite state) after the `VIASN` window ends the segment at its last healthy frame (last frame at most `DIVOK` m/s, `DIVBACK` s earlier, at most `DIVHOLD` s back), removes the poses after it, restarts from that frame and splices the new segment on (at most `DIVK` times); segment file `<trajectory>.seg` |
 | `TRKLOST=share`, `TRKMIN`, `TRKWIN`, `TRKSTART`, `TRKSN`, `TRKBACK` | 0, 20, 5, 5, 15, 1 | tracking lost (no speed test): the median over the last `TRKWIN` s of the share of corner tracks the newest-frame gate rejects (all observations when fewer than `TRKMIN` corner tracks are judged; 1 when fewer than `TRKMIN` observations are) above `share`, after the first `TRKSTART` s of a start; within `TRKSN` s of the start the start is discarded as by `VIASN`, later the segment ends `TRKBACK` s before the window and the run restarts as after `DIVV` (`DIVK` shared); needs `GATEMODE=1` |
 | `TRKPTS=N`, `TRKPTSWIN`, `TRKPTSOK`, `TRKPTSLOOK` | 0, 3, 3N, 10 | tracking lost, second criterion: fewer than N well-tracked points at a finite distance (the health log's n_fin: kept in the newest frame, at least `HLAGE` frames old, inverse distance at least `HLRHO`) at every solved frame of the last `TRKPTSWIN` s; otherwise as `TRKLOST` (`TRKSTART`, `TRKSN`, `VIASNK`, `DIVK`), except that after a loss mid-run h is `TRKBACK` s before the start of the low stretch (looked back for from the window's first frame while n_fin < `TRKPTSOK`, at most `TRKPTSLOOK` s; 0: from the window); on alone or with `TRKLOST`, tested after it; the Aria profile sets `TRKPTS=10` |
+| `BAJUMP=d`, `BAJLO`, `BAJWIN`, `BAJLAG`, `BAJSTART`, `BAJLOOK`, `BAJBACK` | 0, 0.05, 12, 2, 60, 10, 1 | a jump of the accelerometer bias (no speed or point-count test): d, the distance of a trajectory line's accelerometer bias from the per-axis median of the segment's lines from `BAJWIN` to `BAJLAG` s before it, above d m/s^2 at a line later than `BAJSTART` s after the filter's start ends the segment `BAJBACK` s before L, the last line with d < `BAJLO` within `BAJLOOK` s before the alarm, and the run restarts as after a loss of tracking mid-run (`DIVK` shared); tested after the other rules; the Aria profile sets `BAJUMP=0.12`; `srif bajump` applies it to a trajectory file |
 | `RESTPH=1`, `RESTW`, `RESTA`, `RESTMAX` | 0, 0.25, 0.5, 10 | after a start at rest, the photometric front end makes and follows no point until the inertial samples of a frame show motion: rate above `RESTW` rad/s or accelerometer sd above `RESTA` m/s2, or `RESTMAX` s have passed |
 | `START=n`, `PHSTART=s`, `INITIT`, `INITITS`, `INITGATE` | 0 | first frame of the run; front end only after s seconds; fewer iterations and another gate during the first seconds |
 | **calibration states** | | |
@@ -161,13 +163,17 @@ default above).
 | `LIFT`, `FEJ`, `LROW`, `RELIN`, `GAUGE`, `ONECAM` | 0, 0, ... | lifted points and where their Jacobians are taken; gauge diagnostics; one camera only |
 | **backward smoothing** | | |
 | `RTS=<file>` | - | records for the backward smoothing: at every frame or keyrig that leaves, its conditional given what remains, from the solve's normal equations (section "Backward smoothing"); with restarts that keep a segment, the records of each ended segment k in `<file>.seg<k>`; the estimate is unchanged; not with `LIFT` or `GPU=1` |
-| `RTSCAL` | 0 | (`srif smooth`) the calibration: 0 held at its value of each record; 1 carried back as its final value; 2 smoothed with its walk, the safe start's hold and opening carried through unchanged; 3 smoothed with its walk everywhere as recorded |
 | **bridging** (`srif bridge`, section "Bridging the gaps of a run") | | |
 | `BRGCDELAY`, `BRGBBACK` | 15 s, 0 s | the far end c: this long after the next segment's first pose; the near end b: this long before the previous segment's last kept pose |
-| `BRGDROP`, `BRGDROPLEN` | auto, 120 s | segments left out: `auto` (inner segments shorter than `BRGDROPLEN`), `none`, or a list of indices `i,j` |
+| `BRGDROP`, `BRGDROPLEN`, `BRGDROPLEAD` | auto, 120 s, 60 s | segments left out: `auto` (leading: a first segment shorter than `BRGDROPLEAD`, with the following ones shorter than it, up to the first segment of at least `BRGDROPLEAD`: the output then begins with that segment; the last segment is never left out; `BRGDROPLEAD=0`: no leading rule; inner: the segments after the first kept one and before the last that are shorter than `BRGDROPLEN`), `none`, or a list of indices `i,j` (one that names segment 0 leaves out the leading segments in the same way) |
 | `BRGCAL`, `BRGCALTAB`, `BRGCALCOL` | interp, -, c | the inertial calibration states across a gap: `interp` (linear in time between b and c), `hold` (b's values), `off`; the calibration table of `srif smooth` they are read from (none: as `off`, with a warning); its causal (`c`) or smoothed (`s`) column |
 | `BRGITER`, `BRGMAXIT`, `BRGTOL` | 20, 20, 1e-4 m | the iterate written (1: the single linearized pass); the most iterations; the largest position change that ends them (single precision: 1e-3 m) |
 | `BRGSEG` | `<trajectory>.seg` | the segment file |
+| `BRGBARO=<file>` | - | the barometer (lines `t_s pressure_Pa ...`, `srif-vrs dump-baro`): the height change from b to c tests every bridge and, with `BRGBAROUSE=1`, is one more condition of it (section "Bridging the gaps of a run"); unset: no barometer, the barometer's columns of the `.brg` hold `-` |
+| `BRGBAROSD`, `BRGBAROWIN` | 1 m, 2 s | standard deviation of the barometric height change; half-width of the window whose median pressure gives the height at an end (at least 10 samples, else the bridge is solved without the barometer: `few`) |
+| `BRGBAROUSE`, `BRGBAROFLAG` | 1, 5 | 1: the condition applied; 0: the test only; the flag gets the word `baro` when the innovation is at least this many standard deviations |
+| `BRGCHI2` | 400 | a bridge is inconsistent when its nis exceeds this, or when the barometer's innovation is at least `BRGBAROFLAG` standard deviations; an inconsistent bridge is solved again by the tries of `BRGRETRY` (section "Bridging the gaps of a run"); 0: no test, no tries, the output as without retries |
+| `BRGRETRY` | 3,6,9,12 | the tries of an inconsistent bridge, in order: `back` or `back:delay` (seconds added to `BRGBBACK` and to `BRGCDELAY`), comma-separated; `none` or empty: no tries |
 | **computation** | | |
 | `GPU=1`, `GPUSTAGES`, `GPURES`, `GPUMIX`, `PHPRE` | 0 | (feature `cuda`) the front end, solve and slide on the device |
 | `SIMD=0`, `ROWCHUNKS=0`, `ELIMSEQ=1` | on | the scalar forms of the vector paths; one factorization of a stack of rows; sequential elimination (other rounding) |
@@ -198,7 +204,7 @@ rule is held back at smeared frames (never the first keyframe or a matcher query
 | `linearize.rs`, `obs4.rs`, `optimize.rs`, `gatelog.rs`, `healthlog.rs` | the solve; four observations at a time; `add_frame` with the gate; the gate log (`GATELOG`); the health log (`HEALTHLOG`) |
 | `slide.rs`, `elim.rs`, `latents.rs`, `kern.rs`, `qr.rs`, `mat.rs` | the slide, elimination of dense scalars, latents, dense kernels and factorizations |
 | `cal.rs`, `calx.rs`, `cons.rs` | camera extrinsics; calibration states beyond them; consider states (`CONS`) |
-| `start.rs`, `restart.rs` | start alignment, start rules, the start fix at rest; restarts (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`), the late-start warning, the trajectory across segments |
+| `start.rs`, `restart.rs` | start alignment, start rules, the start fix at rest; restarts (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`, `BAJUMP`), the late-start warning, the trajectory across segments |
 | `pls.rs`, `rs.rs`, `timing.rs`, `rig.rs` | parasitic-light row time; the motion table around a frame's stamp; the observation time of every camera; the rig |
 | `hist.rs`, `histsim.rs`, `mr.rs` | historical keyrigs and their simulation; matcher rigs |
 | `rts.rs`, `smooth.rs` | backward smoothing: the records (`RTS`); the backward pass (`srif smooth`) |
@@ -396,7 +402,7 @@ bearings X / |X|; 42 the angle (deg, 0 to 90) between the first principal axis o
 (NaN below 0.05 m/s); 43 the angle between that axis and the mean bearing; 36-43 NaN when n_fin < 5; 44 n_st, the
 n_fin points observed by two or more cameras in the newest frame, and 45 d_st, their median |X|; a median or quartile
 of an empty set is NaN. Column 31 alone is also computed without the log when `TRKPTS` is on (`healthlog::n_fin`,
-the same count). A restart (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`) adds a line `# restart at frame <i> (<rule>)` and the
+the same count). A restart (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`, `BAJUMP`) adds a line `# restart at frame <i> (<rule>)` and the
 file goes on. The end of the log has a line `HEALTHLOG: lines ...`. A diagnostic: the estimate does not depend on it.
 
 ## Start (`start.rs`)
@@ -475,6 +481,40 @@ for a loss mid-run, the low stretch's first frame L); the summary line is
 segment ends `lost` with the window's largest n_fin in `div_speed`; with `TRKPTS` on every segment line has a 14th
 column `lost_by` after `gap_s` (`share`, `points`, or `-` for the other ends) and the `# start` line counts the start's
 restarts per rule. The gate is not needed.
+
+**Accelerometer-bias jump** (`BAJUMP=d`, off; the Aria profile sets `BAJUMP=0.12`; `restart.rs`, tested in `main.rs`
+after the other rules). A restart rule that looks neither at the speed nor at the points. When the cameras follow a
+scene that moves with the carrier (the inside of a vehicle), tracking looks healthy, but when the scene accelerates
+the filter can put that acceleration into the accelerometer bias and keep a velocity relative to the scene; the
+tracking-lost rules see nothing, or only much later. An abrupt change of the bias marks the moment the states went
+wrong. Per segment the rule keeps the accelerometer bias of every trajectory line as written in the line (read back
+from its text, so that the rule can be reproduced from a trajectory file). At line k, d_k = |ba_k - m_k|, m_k the
+per-axis median of ba over the segment's lines from `BAJWIN` (12) s to `BAJLAG` (2) s before k: in lines at the frame
+spacing of the recording (the median difference of the frame times), at 10 Hz the 100 lines k - 120 ..= k - 21; an
+even count takes the mean of the two middle values; d is undefined until the segment has `BAJWIN` s of earlier lines.
+The rule is evaluated at the lines later than `BAJSTART` (60) s after the filter's start in the segment (the bias is
+still settling before that); an alarm when d_k > d. From the alarm line the rule walks back to the latest line L with
+d_L < `BAJLO` (0.05), at most `BAJLOOK` (10) s and never before the first line at which the rule is evaluated (none
+found: L is the earliest line reached); h is the line `BAJBACK` (1) s before L, never before the filter's start in the
+segment. What follows is a loss mid-run as for `TRKPTS`: the poses after h are removed, the run restarts from the
+frame of the declaration (restarts counted against `DIVK`) and the new segment is spliced on; the rule has no start
+that is not held. It is tested at the trajectory lines a frame gives, after the frame is solved and its line made;
+at a frame the rules are tested in the order `VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`, `BAJUMP` and the first that fires
+acts; it can be on alone or with the others. Lines are held back for the longest of the hold times of the rules that
+are on, for this rule `BAJLOOK + BAJBACK + 1` s. Log lines `BAJUMP: ...` (the parameters with the counts of lines,
+every declaration with the alarm's frame, time and d, L and h with their frames and times, and a summary
+`BAJUMP: done` with the largest d of the lines tested). In the segment file such a segment ends `lost` with the
+alarm's d in `div_speed` (m/s^2, not a speed); with `BAJUMP` on every segment line has the 14th column `lost_by`
+(`bias` for this rule). The Aria profile's level is well above what d reaches in normal operation. With `BAJUMP=0`
+nothing is kept or tested and the output is that of a run without the rule.
+
+`srif bajump <trajectory> [<segment file>]` applies the same rule (the same code) to a trajectory written by the
+filter, per segment of its segment file (default `<trajectory>.seg`; segments by their first and last time; without
+the file the whole trajectory is one segment), with the parameters of the environment (`BAJUMP` 0.12 when unset). It
+prints per segment the largest d after `BAJSTART` and the first alarm with its time, d, and the times of L and h (the
+rest of a segment after an alarm is not examined: the filter would have restarted). It takes the filter's start in a
+segment to be the segment's first line, which it is when the grace time `VIAT` is on (run.sh sets it) and the first
+segment has no frames filled in before `START`.
 
 **Start fix at rest** (`RESTPH=1`). When the filter starts at rest (no parallax, or a quiet accelerometer at the end
 of the grace time), the photometric front end makes and follows no point until a frame's inertial samples show
@@ -646,14 +686,15 @@ old copy from; frame records carry the epoch (newest frame) of their solve. Then
 
 reads the records from the last to the first: each smoothed state is its stored state plus `e0 + S dr`, `dr` how far
 the variables it was conditioned on ended from their stored values (the final record starts it; a frame adopted as a
-keyrig takes the keyrig's smoothed pose). The calibration (`RTSCAL`, default 0): none (0); its final value as a
-constant (1); smoothed with its walk, one value per epoch, each calibration record giving the epochs before it (3:
-as recorded; 2: the same, but a state of `calx.rs` under the safe start's hold or opening is carried back unchanged
-through that phase, the other columns of such a record given it). A calibration record without a conditional carries
-the calibration back unchanged (counted). The output has the causal trajectory's lines and format: the smoothed state
-where a frame has a record with a conditional (or is in the window at the end), the causal line otherwise (the frames
-before the start, a frame that left without a solve of the newest frame); the counts go to stderr; the optional
-table has per calibration record the causal and the smoothed entry of every column.
+keyrig takes the keyrig's smoothed pose). The calibration is smoothed with its walk, one value per epoch, each
+calibration record giving the epochs before it, from the final record's values back. A state of `calx.rs` under the
+safe start's hold or opening is carried back unchanged through that phase (the hold and the opening walk are devices
+of the safe start, not knowledge about the calibration), and the other columns of such a record are conditioned on
+it at its carried value. A calibration record without a conditional carries the calibration back unchanged
+(counted). The output has the causal trajectory's lines and format: the smoothed state where a frame has a record
+with a conditional (or is in the window at the end), the causal line otherwise (the frames before the start, a frame
+that left without a solve of the newest frame); the counts go to stderr; the optional table has per calibration
+record the causal and the smoothed entry of every column.
 
 Runs of several segments (restarts after a divergence or a loss of tracking, `<trajectory>.seg` with more than one
 segment): such a restart keeps the ended segment k's records as `<file>.seg<k>` with the map of the segment's world
@@ -666,8 +707,8 @@ its pass is cut at the record with which h left the window or was adopted as a k
 ignored, and the pass starts there as if the run had ended at that record's solve (h takes its stored state plus
 `e0`, every variable of the record's R its stored value, which also becomes the smoothed state of a frame of R whose
 time is known from the file). When h's record has no conditional or is missing, the pass starts from the frame record
-with a conditional of the latest frame before h (stderr says so). `RTSCAL` 1 to 3 take the calibration of the cut
-record as the final one; the optional table has a part per segment (`# segment k`; `srif bridge` reads the inertial
+with a conditional of the latest frame before h (stderr says so). The calibration of the cut record is taken as the
+final one; the optional table has a part per segment (`# segment k`; `srif bridge` reads the inertial
 calibration states across the gaps from it, section "Bridging the gaps of a run"). A missing `<records>.seg<k>`
 leaves that segment causal. A run of one segment writes the same records and gives the same output as before; the
 records of a run of several segments carry a record kind (6, the map) that earlier binaries do not read. Approximate by design: what
@@ -676,8 +717,9 @@ marginalized in its record; the points of keyrigs are covered, the keyrigs are v
 (version 2): `rts.rs` (about 8 bytes x 15 x the columns of the solve per frame, and 8 bytes x the calibration columns
 x the dense columns per calibration step). Design: `consider_rts_design.md` (estimator directory, `report/`, sections
 3 and 8). Not with lifted points or on the GPU. Unit tests in `rts.rs` and `smooth.rs` (the conditional against dense
-algebra; a linear chain against batch least squares, also with a random-walking parameter in the measurements:
-`RTSCAL=3` equals the batch solution; the pass of an ended segment, cut at a frame's record, equals the batch
+algebra; a linear chain against batch least squares, also with a random-walking parameter in the measurements,
+whose smoothed walk equals the batch solution; the same chain through an artificial phase, the flagged columns
+carried and the others conditioned on them; the pass of an ended segment, cut at a frame's record, equals the batch
 solution of what the filter knew at that record's solve).
 
 ## Bridging the gaps of a run (`bridge.rs`, `srif bridge`)
@@ -718,6 +760,42 @@ writes the first iterate (the single linearized pass), the iterations still run 
 iterate, chi2 = r' S^-1 r (11 degrees of freedom) tests the two ends against each other. The placement's covariance is
 the posterior at c, P_N - P_N H' S^-1 H P_N, projected on the position and the heading (rotation about the vertical).
 
+**The barometer** (`BRGBARO`). The barometric height at a time is that of the standard atmosphere, 44330 (1 -
+(p / 101325)^0.1903) m, of the median pressure p of the samples within `BRGBAROWIN` seconds either side (the raw
+pressure has pulses lasting a second or two; only differences are used); the measurement is dz_baro = height(t_c) -
+height(t_b) between the two ends the bridge ties. The world's z is up (gravity is (0, 0, -g)), and b is exact, so the
+bridge's vertical displacement is p_N.z - p_0.z with its error coordinate the z position at N. The bridge is first
+solved as above, without the barometer: its displacement dz_bridge and the posterior standard deviation sd_z0 of the
+placement's z give the test, the innovation dz_baro - dz_bridge and the innovation in standard deviations (dz_baro -
+dz_bridge) / sqrt(sd_z0^2 + `BRGBAROSD`^2); a bridge that has gone wrong disagrees with the barometer by many standard
+deviations, and the `.brg` flag gets the word `baro` from `BRGBAROFLAG` on. Then (`BRGBAROUSE=1`) the same smoother is
+solved again with the terminal measurement extended by one scalar, noisy row: z_12 = dz_baro, h_12(x_N) = p_N.z - p_0.z,
+H_12 = e_z' on the position at N, so that r = z - h(xh_N) - H m_N has 12 rows and S = H P_N H' + R with R zero for the
+11 exact rows and `BRGBAROSD`^2 for the new one; lambda_N = H' S^-1 r and the backward pass, the iterations, the
+convergence test and the posterior P_N - P_N H' S^-1 H P_N (which now includes the barometer) are as above. The 11 end
+conditions still hold exactly; to first order the vertical placement moves by sd_z0^2 / (sd_z0^2 + `BRGBAROSD`^2) times
+the innovation, and the horizontal position and the heading only through their posterior correlation with z. This
+second solve gives the trajectory and the placement; nis stays the chi2 of the 11 conditions of the first solve. When
+fewer than 10 samples lie in a window at either end the bridge is solved without the barometer (`few`).
+
+**Retries of an inconsistent bridge** (`BRGCHI2`, `BRGRETRY`). An end state can be wrong: typically the previous
+segment's last seconds, when the filter was already going wrong before the rule that ended the segment placed its last
+pose. The bridge is then far off, and its two tests show it: a large nis, the barometer many standard deviations away.
+A solve (the solve without the barometer, with its barometer's test) is inconsistent when its nis exceeds `BRGCHI2`, or
+when the barometer's test was made (a file, enough samples at both ends) and |baro_innov_sd| >= `BRGBAROFLAG`.
+Consistent bridges also lie well above the nominal chi2 quantile (the end states are estimates treated as exact), so
+the default `BRGCHI2` was chosen empirically, well above that quantile. Per gap the base (the bridge as above) is solved
+first; when it is consistent nothing else happens. When it is not, the tries of `BRGRETRY` are solved in order, each a
+complete solve: its b `back` seconds before the base's (the previous segment's lines after it then carry the bridge's
+states), its c `delay` seconds after the base's, its own nis and its barometer's test between its own two ends. The
+first consistent one is used for everything: the states written, the replaced lines, the placement, and the second solve
+with the barometer when that is applied. A try that cannot be made is skipped: its b before the previous segment's
+first pose plus 1 s or before the previous bridge's c, or its c beyond the next segment's last pose or beyond the next
+bridge's start (as the next bridge's base places it). When no try is consistent the base is used and the flag gets the
+word `fail`. stderr has one line for every gap that needed tries: the base and every try made or skipped (back, delay,
+b, c, nis, the barometer's test, consistent or not, why skipped) and the one used. With `BRGCHI2=0` the output is the
+one without retries.
+
 **Calibration across the gap** (`BRGCAL`). The inertial calibration states of the run (`CAL` tokens `gm`, `am`, `td`,
 `ta` and the further RC fields) are read from the table of `srif smooth` (`BRGCALTAB`; the part of the segment of b and
 of the segment of c, the last row at or before the time; `BRGCALCOL=s` the smoothed column), and every frame interval
@@ -729,14 +807,46 @@ uses them at its middle: interpolated linearly in time between b and c (`interp`
 changed are copied as they are): the segments' lines, moved; per gap the bridge-only lines (the bridge's state,
 0 observations, 0 points, 0 gated, the run time of h); the lines of the next segment between c0 and c, and with
 `BRGBBACK` the previous segment's lines after b, carry the bridge's state and keep their counts (replaced). Segments
-left out (`BRGDROP`) have no lines; a trajectory of one segment is copied. `<out>.brg`: one line per bridge, the
+left out (`BRGDROP`) have no lines; a trajectory of one segment is copied. `BRGDROP=auto` applies two rules. The
+leading rule: a first segment shorter than `BRGDROPLEAD` is left out (a segment that ended within the filter's start
+phase, the calibration's hold and opening, about the first minute, has not settled, and an exact condition on its last
+state harms the bridge), and so is every following segment shorter than `BRGDROPLEAD`, up to the first segment of at
+least `BRGDROPLEAD`, which becomes the first kept segment even when it is shorter than `BRGDROPLEN` (nothing is kept
+before it, so it is not an inner segment); a short second segment after a short first one is thus a leading candidate,
+left out when it too is below `BRGDROPLEAD`. The last segment is never left out by this rule; when no segment reaches
+`BRGDROPLEAD` the leading rule keeps them all (stderr says so); `BRGDROPLEAD=0` switches it off. The inner rule: the
+segments after the first kept one and before the last that are shorter than `BRGDROPLEN`; without a leading segment left
+out this is the rule alone, as before. After leading segments are left out the output begins with the first kept
+segment's first pose, in its own world as the input places it, with no bridge before it, and neither the leading
+segments' lines nor those of the gap after them are written (stderr and a comment line of the `.brg`: `# leading
+segments left out: <indices> (t <first> .. <last>), <n> lines not written`). The same happens when an explicit
+`BRGDROP` list names segment 0. The line indices of the `.brg` (line_first, line_last) are those of
+the output as written. `<out>.brg`: one line per bridge, the
 columns in its header (the first 19 are: gap t_b t_c0 t_c line_first line_last n len_s disp_h disp_z yaw_deg sd_h
 sd_yaw_deg nis res_v res_g replaced dropped flag; `nis` is the chi2 above; then t_h, replaced_b, the iterations, the
 first iterate against the last, the placement's standard deviations and correlations, the tilt and velocity left at c
-after the move, the bias residuals, the calibration mode). Unit tests in `bridge.rs` (noise-free samples: the truth and
+after the move, the bias residuals, the calibration mode; then the barometer's six: baro_dz (m), bridge_dz (m, the
+solve without the barometer), baro_innov (m), baro_innov_sd, baro (`used`, `test` with `BRGBAROUSE=0`, `few`, `-`
+without a file) and sd_z0 (the vertical standard deviation of the placement without the barometer; sd_z is the final
+one); then the retries' five: tries (the solves made for the gap, skipped tries not counted; 1: the base only),
+retry_back and retry_delay (the seconds the solve used adds to `BRGBBACK` and `BRGCDELAY`; 0 0: the base), nis_base and
+baro_base (nis and baro_innov_sd of the base; `-` without the barometer's test); every other column, t_b and
+replaced_b included, is of the solve used; flag: `ok`, `check` or `noconv` as above, with `,baro` appended (or `baro` in
+place of `ok`) when |baro_innov_sd| >= `BRGBAROFLAG`, and `,fail` appended (or `fail` in place of `ok`) when the solve
+used is inconsistent: no try consistent, or no tries). Without `BRGBARO` the output is the one without the barometer,
+its columns `-`. Unit tests in
+`bridge.rs` (noise-free samples: the truth and
 the far world's heading and translation; noisy samples: the end conditions hold, the gap closer to the truth than the
-forward integration; one pass against the conditional mean by dense algebra; a gyroscope matrix changing across the
-gap: `interp` recovers the truth, `hold` does not; the table's reading).
+forward integration; one pass against the conditional mean by dense algebra, also with the barometric row and its
+posterior; a gyroscope matrix changing across the gap: `interp` recovers the truth, `hold` does not; the table's
+reading; the barometric row on noise-free samples: a consistent height change moves nothing, an offset moves the
+vertical placement by the Kalman gain with the 11 conditions exact, a very large `BRGBAROSD` gives the solve without
+it; the median height of a window; leading segments left out below `BRGDROPLEAD`, a first segment above it unchanged,
+a short second segment as a leading candidate or as the first kept segment; the retries' choice (the base consistent,
+the first try, a later try after a skipped one, none consistent, the barometer alone, `BRGCHI2=0`) and the parsing of
+`BRGRETRY`; a run of two segments whose first one is wrong over its last seconds: the base inconsistent, the try 3 s
+back used with its t_b and replaced lines, a try that cannot be made skipped, `BRGCHI2=0` and no tries giving the
+base).
 
 ## Single precision, GPU, `.vrs`
 

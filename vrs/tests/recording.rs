@@ -55,6 +55,21 @@ fn slam_imu_calib() {
     assert!(cal.contains("camera-slam-left") && cal.contains("imu-right"));
 }
 
+/// the barometer: capture times increasing on the clock of the IMU, pressures of the lower atmosphere (Pa)
+#[test]
+fn baro_samples() {
+    let Some(r) = rec() else { return };
+    let n = r.stream(StreamId::BARO).expect("baro0").n_data;
+    let v = r.baro(StreamId::BARO, 0, 200).unwrap();
+    assert_eq!(v.len(), 200.min(n));
+    assert!(v.windows(2).all(|w| w[1].capture_timestamp_ns > w[0].capture_timestamp_ns));
+    assert!(v.iter().all(|s| s.pressure > 50_000.0 && s.pressure < 110_000.0 && s.temperature.is_finite()));
+    let imu = r.imu(StreamId::IMU_RIGHT, 0, 1).unwrap();
+    assert!((v[0].capture_timestamp_ns - imu[0].capture_timestamp_ns).abs() < 5_000_000_000);
+    let t = r.times_ns(StreamId::BARO);
+    assert!((t[0] - v[0].capture_timestamp_ns).abs() < 1000);
+}
+
 /// many threads on one Recording: the same pixels as one thread
 #[test]
 fn threads() {

@@ -1,6 +1,6 @@
 # srif-vrs: reading Meta Aria .vrs recordings with Meta's VRS library (C++, built by build_vrs.sh into
 # ~/vio_ref/vrs_src, or VRS_PREFIX) through the C shim cpp/shim.{h,cpp}. Library `srif_vrs`, binary `srif-vrs`
-# (info, dump-image, dump-imu, check-png). README.md.
+# (info, dump-image, dump-imu, dump-baro, check-png). README.md.
 [package]
 name = "srif-vrs"
 version = "0.1.0"

@@ -56,6 +56,14 @@ mod ffi {
         pub accel_valid: i32,
         pub gyro_valid: i32,
     }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct SvBaro {
+        pub record_time: f64,
+        pub capture_ns: i64,
+        pub pressure: f64,
+        pub temperature: f64,
+    }
     extern "C" {
         pub fn sv_open(path: *const c_char, err: *mut c_char, errlen: usize) -> *mut SvReader;
         pub fn sv_close(r: *mut SvReader);
@@ -81,6 +89,7 @@ mod ffi {
         pub fn sv_decode_jpeg(d: *mut SvDecoder, buf: *const u8, n: usize, w: *mut u32, h: *mut u32, channels: *mut u32, format: *mut u32) -> i32;
         pub fn sv_decoder_pixels(d: *const SvDecoder, size: *mut usize) -> *const u8;
         pub fn sv_read_imu(r: *mut SvReader, type_id: u16, instance: u16, start: u32, n: u32, out: *mut SvImu) -> i64;
+        pub fn sv_read_baro(r: *mut SvReader, type_id: u16, instance: u16, start: u32, n: u32, out: *mut SvBaro) -> i64;
         pub fn sv_layout_text(r: *mut SvReader, type_id: u16, instance: u16, index: u32, config: i32, out: *mut c_char, len: usize) -> i64;
     }
 }
@@ -98,6 +107,7 @@ impl StreamId {
     pub const RGB: StreamId = StreamId { type_id: 214, instance: 1 };
     pub const IMU_RIGHT: StreamId = StreamId { type_id: 1202, instance: 1 };
     pub const IMU_LEFT: StreamId = StreamId { type_id: 1202, instance: 2 };
+    pub const BARO: StreamId = StreamId { type_id: 247, instance: 1 };
     /// "1201-1"
     pub fn parse(s: &str) -> Option<StreamId> {
         let (a, b) = s.split_once('-')?;
@@ -183,6 +193,17 @@ pub struct ImuSample {
     pub temperature: f64,
     pub accel_valid: bool,
     pub gyro_valid: bool,
+}
+
+/// One barometer sample as recorded.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaroSample {
+    pub record_time: f64,
+    pub capture_timestamp_ns: i64,
+    /// Pa
+    pub pressure: f64,
+    /// degC (NaN when the record carries none)
+    pub temperature: f64,
 }
 
 struct Handle(*mut ffi::SvReader);
@@ -493,6 +514,37 @@ impl Recording {
         let mut i = 0;
         while i < total {
             let v = self.imu(id, i, 8192)?;
+            if v.is_empty() {
+                break;
+            }
+            i += v.len();
+            f(&v);
+        }
+        Ok(i)
+    }
+
+    /// Barometer samples [start, start + n) of stream `id` (clipped at the end of the stream); only the stream's own
+    /// records are read (through the index)
+    pub fn baro(&self, id: StreamId, start: usize, n: usize) -> Result<Vec<BaroSample>, String> {
+        let total = self.stream(id).map(|s| s.n_data).ok_or_else(|| format!("{}: no stream {}", self.path, id))?;
+        let n = n.min(total.saturating_sub(start));
+        self.with(|r| {
+            let mut v = vec![ffi::SvBaro::default(); n];
+            let k = unsafe { ffi::sv_read_baro(r, id.type_id, id.instance, start as u32, n as u32, v.as_mut_ptr()) };
+            if k < 0 {
+                return Err(format!("{}: stream {}: VRS read error {}", self.path, id, k));
+            }
+            v.truncate(k as usize);
+            Ok(v.iter().map(|s| BaroSample { record_time: s.record_time, capture_timestamp_ns: s.capture_ns, pressure: s.pressure, temperature: s.temperature }).collect())
+        })?
+    }
+
+    /// All barometer samples of stream `id`, read in chunks (`f` is called for each chunk, in order).
+    pub fn baro_each(&self, id: StreamId, mut f: impl FnMut(&[BaroSample])) -> Result<usize, String> {
+        let total = self.stream(id).map(|s| s.n_data).ok_or_else(|| format!("{}: no stream {}", self.path, id))?;
+        let mut i = 0;
+        while i < total {
+            let v = self.baro(id, i, 8192)?;
             if v.is_empty() {
                 break;
             }

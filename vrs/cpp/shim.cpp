@@ -99,7 +99,7 @@ void packPixels(const utils::PixelFrame& frame, std::vector<uint8_t>& pix, uint3
   }
 }
 
-enum Mode { kNone, kImage, kImu, kLayout };
+enum Mode { kNone, kImage, kImu, kBaro, kLayout };
 
 struct Player : public RecordFormatStreamPlayer {
   Mode mode = kNone;
@@ -108,6 +108,7 @@ struct Player : public RecordFormatStreamPlayer {
   bool configLayout = false;
   SvImageMeta* im = nullptr;
   SvImu* imu = nullptr;
+  SvBaro* baro = nullptr;
   std::string text;
   utils::PixelFrame frame;
   std::vector<uint8_t> enc, pix;
@@ -131,6 +132,10 @@ struct Player : public RecordFormatStreamPlayer {
       getNum(dl, "temperature_deg_c", imu->temperature);
       getBool(dl, "accelerometer_valid", imu->accel_valid);
       getBool(dl, "gyroscope_valid", imu->gyro_valid);
+    } else if (mode == kBaro && rec.recordType == Record::Type::DATA && baro != nullptr) {
+      getInt(dl, "capture_timestamp_ns", baro->capture_ns);
+      getNum(dl, "pressure", baro->pressure);
+      getNum(dl, "temperature", baro->temperature);
     }
     return RecordFormatStreamPlayer::onDataLayoutRead(rec, blockIndex, dl);
   }
@@ -405,6 +410,31 @@ int64_t sv_read_imu(SvReader* r, uint16_t type_id, uint16_t instance, uint32_t s
     int st = r->reader.readRecord(*s->data[i]);
     p.mode = kNone;
     p.imu = nullptr;
+    if (st != 0) {
+      return -3;
+    }
+  }
+  return k;
+}
+
+int64_t sv_read_baro(SvReader* r, uint16_t type_id, uint16_t instance, uint32_t start, uint32_t n, SvBaro* out) {
+  const Stream* s = r->find(type_id, instance);
+  if (s == nullptr) {
+    return -1;
+  }
+  Player& p = r->player;
+  int64_t k = 0;
+  for (uint32_t i = start; i < s->data.size() && i < start + static_cast<uint64_t>(n); i++, k++) {
+    SvBaro* b = out + k;
+    *b = SvBaro{};
+    b->record_time = s->data[i]->timestamp;
+    b->capture_ns = -1;
+    b->pressure = b->temperature = std::nan("");
+    p.mode = kBaro;
+    p.baro = b;
+    int st = r->reader.readRecord(*s->data[i]);
+    p.mode = kNone;
+    p.baro = nullptr;
     if (st != 0) {
       return -3;
     }

@@ -1283,7 +1283,7 @@ impl crate::brk::Brk {
         }
         // (RTS, rts.rs) the release of the safe start is a step of the calibration as well (the variance it adds is
         // the filter's model): its record, as for the walk. (RTS, open) a second hook beside `cal_walk`'s: without
-        // it RTSCAL=3 would tie the calibration before and after the release by the walk alone
+        // it the records would tie the calibration before and after the release by the walk alone
         if self.rts.on {
             self.rts_cal(&s, crate::rts::SUB_RELEASE);
         }

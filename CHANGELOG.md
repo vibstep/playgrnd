@@ -4,6 +4,52 @@ The baselines of the estimator, newest first. A baseline is a state of the estim
 (`profiles/aria.env`) with which full-length runs on LaMAria were made. Switches called "off" are in the binary but
 not in a profile. Every switch: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
 
+## n.5 (2026-12-09)
+
+The filter of n.4 with one more restart rule in the Aria profile, one way of smoothing, and a bridge that checks
+itself.
+
+Profile and estimator
+- New restart rule `BAJUMP=d`, the jump of the accelerometer bias; the Aria profile sets `BAJUMP=0.12`. At a
+  trajectory line later than `BAJSTART` (60 s) after the filter's start, an alarm when the line's accelerometer bias
+  lies more than d m/s^2 from the per-axis median of the segment's lines from `BAJWIN` (12 s) to `BAJLAG` (2 s)
+  before it. The segment then ends `BAJBACK` (1 s) before the last line with a distance below `BAJLO` (0.05),
+  looked for within `BAJLOOK` (10 s), and the run restarts as after a loss of tracking mid-run. For a filter that
+  follows the inside of a moving vehicle and takes the vehicle's acceleration into the bias while tracking looks
+  healthy; it looks neither at the speed nor at the points. Tested after `VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`; in the
+  segment file such a segment ends `lost` with `lost_by` = `bias`.
+- `srif smooth` has one way of smoothing: the calibration is smoothed backward with its walk, and a calibration
+  state under the safe start's hold or opening is carried back unchanged through that phase (the former
+  `RTSCAL=2`). The switch `RTSCAL` and its other modes are removed.
+
+Bridge (`srif bridge`)
+- Barometer: `BRGBARO=<file>` (written by `srif-vrs dump-baro`). The barometric height change between the two ends
+  of a bridge tests every bridge and, with `BRGBAROUSE=1` (default), is one more, noisy condition at its far end
+  (`BRGBAROSD` 1 m; the height at an end from the median pressure within `BRGBAROWIN` 2 s); the 11 exact end
+  conditions stay. An innovation of `BRGBAROFLAG` (5) standard deviations or more adds the flag word `baro`.
+- A short first segment is left out: with `BRGDROP=auto`, a first segment shorter than `BRGDROPLEAD` (60 s), and the
+  following ones shorter than it, are left out, and the joined trajectory begins with the first segment of at least
+  that length; the last segment is never left out; `BRGDROPLEAD=0` switches the rule off.
+- Retries of an inconsistent bridge: a bridge whose chi-square of the end conditions exceeds `BRGCHI2` (400), or
+  whose barometric test is `BRGBAROFLAG` standard deviations off, is solved again with its near end moved back (and
+  optionally its far end later) by the tries of `BRGRETRY` (`3,6,9,12` s; entries `back[:delay]`). The first
+  consistent try is used; when none is, the base bridge with the flag word `fail`. `BRGCHI2=0`: no test, no tries.
+- `.brg` report: six columns of the barometer (baro_dz, bridge_dz, baro_innov, baro_innov_sd, baro, sd_z0) and five
+  of the retries (tries, retry_back, retry_delay, nis_base, baro_base); a comment line names leading segments left
+  out.
+
+Tools
+- `srif bajump <trajectory> [<segment file>]`: the `BAJUMP` rule applied to a stored trajectory, per segment.
+- `srif-vrs dump-baro <file.vrs> [out.txt]`: the barometer stream, one line per sample `t_s pressure_Pa
+  temperature_degC` on the device clock; `srif-vrs info --layout` also prints the barometer's layouts.
+
+Tests and docs
+- `regress/default_aria.ref` regenerated for the profile's two new log lines (the trajectory is unchanged).
+- README.md: the official score of n.5 on the training recordings (instantaneous and smoothed, without and with
+  the RGB camera; means over the 11 recordings 83.9 / 84.3 and 88.3 / 88.4, against 81.9 and 85.1 for n.1).
+- core/README.md: the bias-jump rule, the barometer, the leading segments, the retries; docs/parked.md: four loose
+  ends of the bridge.
+
 ## n.4 (2026-12-08)
 
 The n.3 filter unchanged (same profile, same estimate). Each run has a backward-smoothed trajectory next to the

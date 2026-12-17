@@ -1251,8 +1251,8 @@ impl Brk {
                 }
             }
             if nflag > 0 && nflag < ne {
-                // (mixed flags) the columns without the flag given R and the flagged columns, for RTSCAL=2. (RTS,
-                // open) the design does not say what the other columns of a flagged record take; this is the
+                // (mixed flags) the columns without the flag given R and the flagged columns, for the backward pass,
+                // which carries the flagged columns through the artificial phase. (RTS, open) the design does not say what the other columns of a flagged record take; this is the
                 // consistent reading: conditioned on the flagged columns at their carried values, not on the hold
                 // prior they have in the memory
                 let e2: Vec<usize> = e.iter().zip(&rec.flags).filter(|x| !*x.1).map(|x| *x.0).collect();

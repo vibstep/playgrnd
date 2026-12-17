@@ -7,6 +7,7 @@
 //!   srif selftest                                           the elimination against dense algebra
 //!   srif smooth <records> <causal trajectory> <out>         backward smoothing of a run made with RTS=<records>
 //!   srif bridge <tracks.txt> <trajectory> <out>             the gaps of a run of several segments bridged (bridge.rs)
+//!   srif bajump <trajectory> [<segment file>]               the rule BAJUMP on a trajectory file (restart.rs)
 use srif::Real;
 use srif::brk::Brk;
 use srif::cal::{self, CalSet};
@@ -88,6 +89,10 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     if mode == "bridge" {
         return srif::bridge::main(&args);
     }
+    // (restart.rs) the rule BAJUMP (a jump of the accelerometer bias) applied to a trajectory file
+    if mode == "bajump" {
+        return srif::restart::bajump_main(&args);
+    }
     // (rig.rs) the cameras of the rig: from the CAM<k>_* keys, else from today's switches; the states a rig file
     // asks for (CAM<k>_STATES) go into CAL as tokens
     let rig = match srif::rig::Rig::load(mode == "sim" || mode == "spin", std::env::var("RIG").ok().filter(|s| !s.is_empty() && s != "none")) {
@@ -160,7 +165,7 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
             c.traj.path = args[4].clone();
         }
     } else {
-        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest | srif smooth <records> <causal trajectory> <out> | srif bridge <tracks.txt> <trajectory> <out>");
+        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest | srif smooth <records> <causal trajectory> <out> | srif bridge <tracks.txt> <trajectory> <out> | srif bajump <trajectory> [<segment file>]");
         return 2;
     }
     let d = Arc::new(d);
@@ -381,6 +386,33 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
             g6(tc.pts_look),
             tc.k,
             if tc.share_on() { " and TRKLOST" } else { "" }
+        );
+    }
+    // (BAJUMP, restart.rs) a jump of the accelerometer bias: the time of the frame the filter started at in this
+    // segment; the counts of lines from the frame spacing of the recording (once)
+    let mut baj_on: Option<f64> = None;
+    if let (Some(bc), 0) = (c.traj.baj, attempt) {
+        let n = bc.frames(srif::restart::frame_spacing(&stamp));
+        c.traj.baj_n = Some(n);
+        let others: Vec<&str> = [(div.is_some(), "DIVV"), (trk.map_or(false, |tc| tc.share_on()), "TRKLOST"), (trk.map_or(false, |tc| tc.pts_on()), "TRKPTS")].iter().filter(|x| x.0).map(|x| x.1).collect();
+        eprintln!(
+            "BAJUMP: a jump of the accelerometer bias when d > {} m/s^2 (d: the distance of a trajectory line's accelerometer bias, as written, from the per-axis median of the segment's lines from {} s (BAJWIN) to {} s (BAJLAG) before it: at the frame spacing {} s the {} lines from {} to {} lines before); tested at the lines later than {} s (BAJSTART) after the frame the filter started at; the segment ends {} s (BAJBACK, {} lines) before L, the last line with d < {} (BAJLO) within {} s (BAJLOOK, {} lines) before the alarm, and the run restarts from the frame of the declaration (limit DIVK {}, shared with DIVV); tested after VIASN{}{}, at the frame's trajectory line",
+            g6(bc.jump),
+            g6(bc.win),
+            g6(bc.lag),
+            g6(n.dt),
+            n.nw - n.nl,
+            n.nw,
+            n.nl + 1,
+            g6(bc.start),
+            g6(bc.back),
+            n.back,
+            g6(bc.lo),
+            g6(bc.look),
+            n.look,
+            bc.k,
+            if others.is_empty() { "" } else { ", " },
+            others.join(", ")
         );
     }
     let mut stopped: Option<usize> = None;
@@ -629,7 +661,32 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                 c.traj.emit(line, &d.imu, &e.w.g);
             }
         }
-        // (DIVV, TRKLOST, TRKPTS) the held lines older than the hold time are written; (STARTWARN) the start is judged
+        if let (Some(bc), true) = (c.traj.baj, e.via_state != 0) {
+            // (BAJUMP) a jump of the accelerometer bias, tested at the lines this frame gave the trajectory (after the
+            // frame was solved and its line made, after the rules above): the segment ends BAJBACK seconds before the
+            // last line of normal d and the run starts again from this frame, as after a loss of tracking mid-run
+            let t_on = *baj_on.get_or_insert(stamp[i]);
+            if let Some(d) = c.traj.baj_test(t_on) {
+                if i + 1 < t_frames && c.traj.restarts < bc.k {
+                    c.traj.baj_lose(i, stamp[i], &d);
+                    let k = c.traj.seg() - 1;
+                    e.rts_end_segment(k, &c.traj.segs[k].xf);
+                    if let Some(n) = photo::obs_log_cut(&mut e, c.traj.segs[k].last.map(|x| x.0 as i32)) {
+                        c.obs_keep = n;
+                    }
+                    std::env::remove_var("VIACARRY");
+                    c.origin = usize::MAX;
+                    c.sn_n = 0;
+                    srif::healthlog::restart(i, "BAJUMP");
+                    return RESTART_CODE + i as i32;
+                } else if i + 1 < t_frames && !c.traj.spent_logged {
+                    c.traj.spent_logged = true;
+                    let (af, at) = c.traj.baj_line(d.a);
+                    eprintln!("BAJUMP: frame {}: accelerometer-bias jump (d {} at frame {}, t {}), but the DIVK {} restarts are used up; the run goes on", i, g6(d.d), af, g(at, 12), bc.k);
+                }
+            }
+        }
+        // (DIVV, TRKLOST, TRKPTS, BAJUMP) the held lines older than the hold time are written; (STARTWARN) the start is judged
         // once it holds: after the VIASN window and (TRKLOST, TRKPTS) the TRKSN window
         let trk_open = trk.map_or(true, |tc| trk_on.map_or(false, |(_, t)| stamp[i] - t > tc.sn));
         c.traj.after_frame(stamp[i], sn_open && trk_open);

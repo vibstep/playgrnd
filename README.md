@@ -8,14 +8,17 @@ This folder holds everything needed to build it, fetch a recording, run it and e
 
 ## Baselines
 
-This is baseline **n.4** (2026-12-08): the filter of n.3 unchanged, with a backward-smoothed trajectory next to the
-instantaneous one for every run and the segments of a run that restarts joined into one trajectory. The smoothing
-(`RTS=<file>`, then `srif smooth`) now covers runs of several segments, and the observation log goes on across
-restarts. The new subcommand `srif bridge` (script `bridge.sh`) bridges every gap between segments with the
-inertial model alone, conditioned exactly on both ends, and moves the later segments onto the bridge's end.
+This is baseline **n.5** (2026-12-09): n.4 with one more restart rule and a bridge that checks itself. Over n.4 the
+profile `aria` ends a segment at a jump of the accelerometer bias (`BAJUMP=0.12`: a filter that follows the inside
+of a moving vehicle); `srif smooth` has one way of smoothing, the calibration smoothed jointly with its walk; `srif
+bridge` uses the barometric height change over a gap as a test and as one more condition (`BRGBARO`), leaves out a
+short first segment (`BRGDROPLEAD`) and solves an inconsistent bridge again from earlier ends (`BRGCHI2`,
+`BRGRETRY`). `srif-vrs dump-baro` reads the barometer.
 
 Earlier baselines:
 
+- n.4 (2026-12-08): the n.3 filter unchanged; a backward-smoothed trajectory next to the instantaneous one for every
+  run, also across restarts; the segments of a run that restarts joined by `srif bridge`.
 - n.3 (2026-12-06): start fixes in the Aria profile (`SEMSTART=20`, `VIASN=10`, the elevation sky rule kept without
   label maps) and the tracking-lost rule `TRKPTS=10`; restarts with spliced segments.
 - n.2 (2026-12-05): the consolidated Aria profile: linear cross-blurred alignment, the elevation sky rule off, the
@@ -23,7 +26,8 @@ Earlier baselines:
 - n.1 (2026-11-28): the first version; its Aria profile (calibration states with their safe start, parasitic-light
   row time, the Earth's vertical rate, historical keyrigs) is now `aria_v2`.
 
-The measurements further down this page were made with n.1 (runs of 2026-11-27). Changes per baseline:
+The official score of n.5 on the training recordings is in "Numbers to expect" below; the other measurements on
+this page were made with n.1 (runs of 2026-11-27). Changes per baseline:
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Prerequisites
@@ -110,7 +114,47 @@ Ryzen 7 3700X with other jobs on 12 of its 16 threads):
 The runs are deterministic: the same machine and toolchain give these numbers to the last digit; another CPU or
 compiler changes the rounding, and the numbers move a little.
 
-**Official score on the LaMAria training recordings** (runs of 2026-11-27). Full length, the released estimator;
+**Official score on the LaMAria training recordings, baseline n.5.** Full length, one run each. "Default" is
+`run.sh` with the profile `aria` and label maps computed beforehand for every 20th frame and applied late as from a
+network beside the estimator (`SRIF_SEM=<dir> SRIF_SEMDELAY=3`; section "Settings"). "RGB" is the same run with the RGB camera's keys of
+`profiles/aria_rgb.env` added on the command line (`CAL=r0t0r1t1i0i1gmr2t2i2 RGB=1 RGBUSE=3 RGBTRY=100 RGBTEMAX=10
+RGBTD=-2.5 RGBRO=5 VRS=1`; `PROFILE=aria_rgb` itself is still the profile of n.1 with the RGB camera).
+"Instantaneous" is the trajectory the run writes, "smoothed" the output of `srif smooth` on its records
+(`RTS=<file>`). None of these runs restarts, so no bridge is involved. SLAM Dunk batch: as in the table of n.1
+below.
+
+| recording | default, instantaneous | default, smoothed | RGB, instantaneous | RGB, smoothed | SLAM Dunk batch |
+|---|---:|---:|---:|---:|---:|
+| R_11_5cp | 99.4 | 99.5 | 100.0 | 99.8 | 97.0 |
+| R_12_10cp | 73.1 | 73.6 | 93.6 | 93.4 | 82.1 |
+| R_13_15cp | 86.4 | 86.6 | 92.9 | 92.1 | 90.7 |
+| sequence_1_19 | 96.2 | 96.8 | 92.6 | 93.8 | 94.5 |
+| sequence_1_20 | 80.5 | 80.7 | 96.6 | 96.3 | 91.1 |
+| sequence_2_11 | 79.9 | 79.4 | 87.5 | 87.6 | 95.0 |
+| sequence_2_12 | 66.2 | 67.0 | 65.5 | 65.6 | 72.8 |
+| sequence_3_17 | 81.4 | 82.2 | 86.3 | 87.0 | 87.4 |
+| sequence_3_18 | 92.5 | 92.8 | 92.7 | 92.0 | 88.5 |
+| sequence_4_10 (night) | 87.9 | 89.0 | 82.6 | 83.1 | 90.6 |
+| sequence_4_11 (night) | 79.7 | 80.2 | 81.4 | 81.5 | 93.6 |
+| mean over the 11 | 83.9 | 84.3 | 88.3 | 88.4 | 89.4 |
+
+How to read it:
+
+- One run per cell, and one run's score moves by 1-2 points (up to 5, more at night) with the rounding alone
+  ([docs/tried.md](docs/tried.md), "How to read the numbers"): the means carry the comparison, single recordings
+  only where the difference is well beyond that.
+- Against n.1 (the table below; means of its two samples, 81.9 default and 85.1 RGB): the default is at 83.9 and the
+  RGB run at 88.3; the runs of n.1 had no label maps. The RGB run is about 1 point below SLAM Dunk's batch in the
+  mean; the gap sits in four recordings, the two night ones, sequence_2_11 and sequence_2_12.
+- RGB against the default: +4.1 in the mean (smoothed), carried by R_12_10cp (+19.8), sequence_1_20 (+15.6),
+  sequence_2_11 (+8.2), R_13_15cp (+5.5) and sequence_3_17 (+4.8). At night the RGB camera is effectively off (its
+  images exposed longer than 10 ms are skipped), and the differences on the two night recordings (-5.9, +1.3) are
+  within the run-to-run spread seen there (the two samples of n.1 differ by up to 7.9).
+- Smoothing adds 0.4 (default) and 0.1 (RGB) in the mean: on recordings without a restart it changes the score
+  little.
+- sequence_5_11, not in the table: RGB run 88.0 instantaneous, 87.5 smoothed.
+
+**Official score on the LaMAria training recordings, baseline n.1** (runs of 2026-11-27). Full length, the released estimator;
 `a / b` are two runs that differ only in rounding (`ROWCHUNKS=0` in the second). "Default" is plain `run.sh`; "RGB"
 is `PROFILE=aria_rgb` (RGB images exposed longer than 10 ms are skipped, which at night is nearly all of them:
 sequence_4_10 used 0 of 14202, sequence_4_11 81 of 11268). The last two columns are our own runs of the external
@@ -223,7 +267,9 @@ elevation sky rule off where a label map is given (without one `run.sh`'s elevat
 the start's safety net (`VIASN=10`: a start whose speed runs away within 10 s is discarded and tried again), and the
 tracking-lost rule (`TRKPTS=10`: when fewer than 10 well-tracked points at a finite distance are kept over 3 s, a
 start not held is discarded and tried again, later the segment ends and the run restarts; the segments are listed in
-`<trajectory>.seg`). `aria_v2` and `aria_v1` are earlier versions of the
+`<trajectory>.seg`), and the accelerometer-bias jump rule (`BAJUMP=0.12`: an abrupt change of the accelerometer
+bias against its median of the preceding seconds ends the segment shortly before the change and the run restarts, as
+after a loss of tracking). `aria_v2` and `aria_v1` are earlier versions of the
 Aria profile, kept so that their runs stay reproducible. The RGB camera profile (`PROFILE=aria_rgb`) remains an option
 to enable on demand. All switches: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
 

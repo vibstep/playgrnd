@@ -2,24 +2,21 @@
 //! records are written by the estimator with `RTS=<file>`, rts.rs; design: report/consider_rts_design.md of the
 //! estimator directory, 3.3 and 8.2).
 //!
-//! The records are read from the last to the first. The final record gives the values of the frames and keyrigs at
-//! the end of the run; for every record before it, `dr` is the smoothed value of each variable of its R minus its
-//! value at the capture (`Nav64::minus`, the tangent of `nav::boxminus`; for a calibration column as RTSCAL says,
-//! below), and the smoothed state of what left is `state [+] (e0 + S dr)` (`Nav64::plus`, as `nav::boxplus`). A frame
-//! adopted as a keyrig takes its velocity and biases from its own record and its pose from the keyrig's smoothed
-//! pose. No relinearization.
+//! The records are read from the last to the first. The final record gives the values of the frames, keyrigs and
+//! calibration columns at the end of the run; for every record before it, `dr` is the smoothed value of each variable
+//! of its R minus its value at the capture (`Nav64::minus`, the tangent of `nav::boxminus`; for a calibration column
+//! the smoothed calibration of the record's epoch, below), and the smoothed state of what left is
+//! `state [+] (e0 + S dr)` (`Nav64::plus`, as `nav::boxplus`). A frame adopted as a keyrig takes its velocity and
+//! biases from its own record and its pose from the keyrig's smoothed pose. No relinearization.
 //!
-//! The calibration (RTSCAL, default 0):
-//!   0  no correction: `dr` of a calibration column is zero;
-//!   1  the final calibration carried back as a constant: final entry of `dense_delta` minus the stored one;
-//!   2  the walk smoothed (the calibration records of `cal_walk` and of the release of the safe start): the smoothed
-//!      calibration of the epochs from the final record back to the last calibration record read is `c*`; a
-//!      calibration record gives the epochs before it `stored + e0 + S dr` (dr of the new copy `c* - stored`);
-//!      frame, adoption and keyrig records use `c* - stored`. A column flagged as artificial phase (under the safe
-//!      start's hold or opening) is carried back unchanged, and the other columns of that record are taken from its
-//!      second conditional (given R and the flagged columns at their carried values);
-//!   3  the walk smoothed everywhere as recorded (the filter's model taken literally).
-//! A calibration record without a conditional carries the calibration back unchanged (counted).
+//! The calibration is smoothed with its walk, one value per epoch (the calibration records of `cal_walk` and of the
+//! release of the safe start): the smoothed calibration of the epochs from the final record back to the last
+//! calibration record read is `c*`; a calibration record gives the epochs before it `stored + e0 + S dr` (dr of the
+//! new copy `c* - stored`); frame, adoption and keyrig records use `c* - stored`. A column flagged as artificial phase
+//! (a state under the safe start's hold or opening) is carried back unchanged through that phase: the hold and the
+//! opening walk are devices of the safe start, not knowledge about the calibration, and are not smoothed through. The
+//! other columns of such a record are taken from its second conditional (given R and the flagged columns at their
+//! carried values). A calibration record without a conditional carries the calibration back unchanged (counted).
 //!
 //! The output has one line per line of the causal trajectory, in the format of `io::traj_line`: the smoothed state
 //! where a frame has a record with a conditional (or is in the final window), the causal line otherwise. The
@@ -35,9 +32,9 @@
 //! `find_cut`) at the record with which h left the window or was adopted as a keyrig, the records after it are
 //! ignored, and the pass starts there as if the run had ended at that record's capture (`Smoother::seed`: every
 //! variable of its R at its stored value, h at `state [+] e0`). Without a conditional of h's own, it starts from the
-//! frame record with a conditional of the latest frame before h. RTSCAL 1 to 3 take the cut record's calibration as
-//! the final one (columns not in its R, the considered ones, are never used). A missing `<records>.seg<k>`, or one
-//! without the segment's map, leaves the segment causal. With one segment the pass and its output are as before.
+//! frame record with a conditional of the latest frame before h. The cut record's calibration is the final one
+//! (columns not in its R, the considered ones, are never used). A missing `<records>.seg<k>`, or one without the
+//! segment's map, leaves the segment causal. With one segment the pass and its output are as before.
 use crate::rts::{self, CalRecord, Final, Nav64, RVar, Rec, Record, SegXf, KIND_ADOPT, KIND_KEYRIG, SUB_RELEASE, VK_CAL, VK_FRAME};
 use std::collections::BTreeMap;
 
@@ -54,15 +51,13 @@ pub struct CalRow {
 
 /// The backward recursion over the records (fed from the last to the first).
 pub struct Smoother {
-    /// RTSCAL (0 .. 3, above)
-    pub mode: u8,
     /// the smoothed value of every frame and keyrig seen so far, and whether it comes from a record with a
     /// conditional (or the final record); a record without one leaves the state the frame had when it left
     pub frames: BTreeMap<i32, (Nav64, bool)>,
     pub keyrigs: BTreeMap<i32, (Nav64, bool)>,
     /// the final `dense_delta` of the calibration columns
     pub cal: Vec<f64>,
-    /// (RTSCAL 2, 3) the smoothed calibration of the epochs up to `cal_lo`, the `prev` of the calibration record read
+    /// the smoothed calibration of the epochs up to `cal_lo`, the `prev` of the calibration record read
     /// last (None: the epochs of the final record), back to the calibration record before it
     pub calv: Vec<f64>,
     pub cal_lo: Option<i32>,
@@ -79,7 +74,7 @@ pub struct Smoother {
     pub n_missing: usize,
     pub n_final: usize,
     /// calibration records: read, of the release; smoothed; carried back for lack of a valid record; with a flagged
-    /// column (RTSCAL 2), flagged columns carried; frame records whose epoch is after the `prev` of the calibration
+    /// column, flagged columns carried, the columns ever flagged; frame records whose epoch is after the `prev` of the calibration
     /// record read last (an order that should not occur)
     pub n_cal: usize,
     pub n_cal_release: usize,
@@ -96,14 +91,14 @@ pub struct Smoother {
 }
 
 /// dr of the variables of R: frames and keyrigs their smoothed value minus the stored one (none: zero, counted in
-/// `missing`), calibration columns `cal[j] - stored` (`cal` None: zero)
-fn dr_of(frames: &BTreeMap<i32, (Nav64, bool)>, keyrigs: &BTreeMap<i32, (Nav64, bool)>, rvars: &[RVar], cal: Option<&[f64]>, missing: &mut usize) -> Vec<f64> {
+/// `missing`), calibration columns `cal[j] - stored`
+fn dr_of(frames: &BTreeMap<i32, (Nav64, bool)>, keyrigs: &BTreeMap<i32, (Nav64, bool)>, rvars: &[RVar], cal: &[f64], missing: &mut usize) -> Vec<f64> {
     let mut dr: Vec<f64> = Vec::with_capacity(rts::nrc_of(rvars));
     for v in rvars {
         if v.kind == VK_CAL {
             for (q, &j) in v.comps.iter().enumerate() {
                 // (a column without a value: NaN in the start of an ended segment, `Smoother::seed`)
-                let d = match (cal.and_then(|c| c.get(j as usize)), v.vals.get(q)) {
+                let d = match (cal.get(j as usize), v.vals.get(q)) {
                     (Some(&c), Some(&s)) if !c.is_nan() => c - s,
                     _ => 0.0,
                 };
@@ -129,8 +124,8 @@ fn dr_of(frames: &BTreeMap<i32, (Nav64, bool)>, keyrigs: &BTreeMap<i32, (Nav64, 
     }
     dr
 }
-/// `init` + row i of a row-major matrix with `x.len()` columns times `x`, summed in this order (the order of the
-/// first version: smoothed values of RTSCAL 0 and 1 bit for bit as then)
+/// `init` + row i of a row-major matrix with `x.len()` columns times `x`, summed in this order (keep it: the smoothed
+/// values are reproduced bit for bit)
 fn row_dot(init: f64, s: &[f64], i: usize, x: &[f64]) -> f64 {
     let n = x.len();
     let mut y = init;
@@ -141,9 +136,8 @@ fn row_dot(init: f64, s: &[f64], i: usize, x: &[f64]) -> f64 {
 }
 
 impl Smoother {
-    pub fn new(mode: u8) -> Self {
+    pub fn new() -> Self {
         Smoother {
-            mode,
             frames: BTreeMap::new(),
             keyrigs: BTreeMap::new(),
             cal: Vec::new(),
@@ -228,21 +222,14 @@ impl Smoother {
     }
     /// e0 + S dr of a record with a conditional, at its components (zero elsewhere)
     fn delta(&mut self, rec: &Record) -> [f64; 15] {
-        let cal: Option<&[f64]> = match self.mode {
-            0 => None,
-            1 => Some(&self.cal),
-            _ => Some(&self.calv),
-        };
-        if self.mode >= 2 {
-            // (the calibration record read last gives the epochs up to its `prev`: a frame record read after it must
-            // be of one of them)
-            if let Some(lo) = self.cal_lo {
-                if rec.epoch > lo {
-                    self.n_epoch_bad += 1;
-                }
+        // (the calibration record read last gives the epochs up to its `prev`: a frame record read after it must be of
+        // one of them)
+        if let Some(lo) = self.cal_lo {
+            if rec.epoch > lo {
+                self.n_epoch_bad += 1;
             }
         }
-        let dr = dr_of(&self.frames, &self.keyrigs, &rec.rvars, cal, &mut self.n_missing);
+        let dr = dr_of(&self.frames, &self.keyrigs, &rec.rvars, &self.calv, &mut self.n_missing);
         let mut d15 = [0.0f64; 15];
         for (i, &c) in rec.ecomps.iter().enumerate() {
             d15[c as usize] = row_dot(rec.e0[i], &rec.s, i, &dr);
@@ -296,7 +283,7 @@ impl Smoother {
             self.out.insert(rec.id, (rec.t, x));
         }
     }
-    /// one calibration record, backwards (RTSCAL 2, 3: `calv` becomes the calibration of the epochs before it)
+    /// one calibration record, backwards: `calv` becomes the calibration of the epochs before it
     pub fn cal_step(&mut self, c: &CalRecord) {
         self.n_cal += 1;
         if c.sub == SUB_RELEASE {
@@ -310,48 +297,37 @@ impl Smoother {
         let nf = c.n_flagged();
         let shape = ne > 0 && c.vals.len() == ne && c.flags.len() == ne && c.cols.iter().all(|&j| (j as usize) < nc);
         let ok = shape && c.valid && c.e0.len() == ne && c.s.len() == ne * c.nrc() && c.e02.len() == c.cols2.len() && c.s2.len() == c.cols2.len() * (c.nrc() + nf);
-        if self.mode >= 2 {
-            if !ok {
-                // (an epoch without a valid record: carried back unchanged)
-                self.n_cal_carried += 1;
-            } else {
-                self.n_cal_valid += 1;
-                let dr = dr_of(&self.frames, &self.keyrigs, &c.rvars, Some(&self.calv), &mut self.n_missing);
-                let mut new = self.calv.clone();
-                for (i, &j) in c.cols.iter().enumerate() {
-                    new[j as usize] = c.vals[i] + row_dot(c.e0[i], &c.s, i, &dr);
-                }
-                if self.mode == 2 && nf > 0 {
-                    // the artificial phase: the flagged columns carried back unchanged, the others given them
-                    self.n_cal_flag_recs += 1;
-                    let mut dr2 = dr.clone();
-                    for (i, &j) in c.cols.iter().enumerate() {
-                        if c.flags[i] {
-                            new[j as usize] = self.calv[j as usize];
-                            dr2.push(self.calv[j as usize] - c.vals[i]);
-                            self.n_cal_flag_cols += 1;
-                            self.flagged[j as usize] = true;
-                        }
-                    }
-                    for (u, &j) in c.cols2.iter().enumerate() {
-                        let i = c.cols.iter().position(|&q| q == j).unwrap();
-                        new[j as usize] = c.vals[i] + row_dot(c.e02[u], &c.s2, u, &dr2);
-                    }
-                }
-                self.calv = new;
+        if !ok {
+            // (an epoch without a valid record: carried back unchanged)
+            self.n_cal_carried += 1;
+        } else {
+            self.n_cal_valid += 1;
+            let dr = dr_of(&self.frames, &self.keyrigs, &c.rvars, &self.calv, &mut self.n_missing);
+            let mut new = self.calv.clone();
+            for (i, &j) in c.cols.iter().enumerate() {
+                new[j as usize] = c.vals[i] + row_dot(c.e0[i], &c.s, i, &dr);
             }
+            if nf > 0 {
+                // the artificial phase: the flagged columns carried back unchanged, the others given them
+                self.n_cal_flag_recs += 1;
+                let mut dr2 = dr.clone();
+                for (i, &j) in c.cols.iter().enumerate() {
+                    if c.flags[i] {
+                        new[j as usize] = self.calv[j as usize];
+                        dr2.push(self.calv[j as usize] - c.vals[i]);
+                        self.n_cal_flag_cols += 1;
+                        self.flagged[j as usize] = true;
+                    }
+                }
+                for (u, &j) in c.cols2.iter().enumerate() {
+                    let i = c.cols.iter().position(|&q| q == j).unwrap();
+                    new[j as usize] = c.vals[i] + row_dot(c.e02[u], &c.s2, u, &dr2);
+                }
+            }
+            self.calv = new;
         }
         if self.keep_cal && shape {
-            let smoothed: Vec<f64> = c
-                .cols
-                .iter()
-                .enumerate()
-                .map(|(i, &j)| match self.mode {
-                    0 => c.vals[i],
-                    1 => self.cal[j as usize],
-                    _ => self.calv[j as usize],
-                })
-                .collect();
+            let smoothed: Vec<f64> = c.cols.iter().map(|&j| self.calv[j as usize]).collect();
             self.cal_rows.push(CalRow { prev: c.prev, t: c.t, sub: c.sub, cols: c.cols.clone(), stored: c.vals.clone(), smoothed });
         }
         self.cal_lo = Some(c.prev);
@@ -379,7 +355,7 @@ fn cal_table(sm: &Smoother) -> String {
     for j in 0..nc {
         o.push_str(&format!(" {}:c {}:s", name(j), name(j)));
     }
-    o.push_str(&format!("   (RTSCAL {}; entries of dense_delta: c causal (stored at the step), s smoothed)\n", sm.mode));
+    o.push_str("   (entries of dense_delta: c causal (stored at the step), s smoothed)\n");
     for r in sm.cal_rows.iter().rev() {
         o.push_str(&format!("{} {} {}", r.prev, crate::fmt::g(r.t, 15), r.sub));
         for j in 0..nc {
@@ -445,7 +421,7 @@ pub fn find_cut(heads: &[Head], t_h: f64) -> Option<Cut> {
 /// The backward pass of an ended segment over its record file `r`: an index pass (the records' heads, the frame times,
 /// the segment's map), the cut (`find_cut`), then the records from the cut back to the first, the cut record by
 /// `Smoother::seed`, every record after it ignored. None for the cut: no record to start from (nothing smoothed).
-pub fn run_cut<R: std::io::Read + std::io::Seek>(r: &mut R, mode: u8, keep_cal: bool, t_h: f64) -> Result<(Smoother, Option<Cut>, usize), String> {
+pub fn run_cut<R: std::io::Read + std::io::Seek>(r: &mut R, keep_cal: bool, t_h: f64) -> Result<(Smoother, Option<Cut>, usize), String> {
     let mut heads: Vec<Head> = Vec::new();
     let mut times: BTreeMap<i32, f64> = BTreeMap::new();
     let mut xf: Option<SegXf> = None;
@@ -468,7 +444,7 @@ pub fn run_cut<R: std::io::Read + std::io::Seek>(r: &mut R, mode: u8, keep_cal: 
         Rec::Names(_) => heads.push(Head { kind: rts::KIND_NAMES, id: -1, t: f64::NAN, valid: false, epoch: -1 }),
     })?;
     heads.reverse();
-    let mut sm = Smoother::new(mode);
+    let mut sm = Smoother::new();
     sm.keep_cal = keep_cal;
     sm.xf = xf;
     let cut = match find_cut(&heads, t_h) {
@@ -548,13 +524,13 @@ struct SegOut {
 /// `srif smooth` on a run of several segments (`<causal trajectory>.seg` with more than one segment): every segment
 /// with its own records (`<records>.seg<k>` for the ended ones, `<records>` for the last), its smoothed states mapped
 /// into the trajectory's frame by the segment's map as the run applied it (kind 6 record)
-fn main_segments(args: &[String], mode: u8, segs: &[SegLine]) -> i32 {
+fn main_segments(args: &[String], segs: &[SegLine]) -> i32 {
     let last = segs.len() - 1;
     let keep_cal = args.len() > 5;
     let mut outs: Vec<SegOut> = Vec::new();
     let mut table = String::new();
     let (mut tot_rec, mut tot_valid, mut tot_invalid, mut tot_missing) = (0usize, 0usize, 0usize, 0usize);
-    eprintln!("smooth: {} segments ({}.seg); RTSCAL {}", segs.len(), args[3], mode);
+    eprintln!("smooth: {} segments ({}.seg)", segs.len(), args[3]);
     for s in segs {
         let k = s.seg;
         let (Some(first), Some(lastp)) = (s.first.clone(), s.last.clone()) else {
@@ -571,11 +547,11 @@ fn main_segments(args: &[String], mode: u8, segs: &[SegLine]) -> i32 {
             }
         };
         let res = if k == last {
-            let mut sm = Smoother::new(mode);
+            let mut sm = Smoother::new();
             sm.keep_cal = keep_cal;
             rts::read_rev(&mut f, |r| sm.apply(&r)).map(|n| (sm, None, n))
         } else {
-            run_cut(&mut f, mode, keep_cal, t1)
+            run_cut(&mut f, keep_cal, t1)
         };
         let (sm, cut, nrec) = match res {
             Ok(x) => x,
@@ -719,13 +695,12 @@ fn main_segments(args: &[String], mode: u8, segs: &[SegLine]) -> i32 {
     }
     let per: Vec<String> = outs.iter().map(|s| format!("{}/{}", s.lines_sm, s.lines_causal)).collect();
     eprintln!(
-        "smooth: {} records in {} files ({} with a conditional, {} without), variables without a smoothed value {}, RTSCAL {}; lines smoothed {}, causal {} (per segment smoothed/causal: {}; outside every segment {})",
+        "smooth: {} records in {} files ({} with a conditional, {} without), variables without a smoothed value {}; lines smoothed {}, causal {} (per segment smoothed/causal: {}; outside every segment {})",
         tot_rec,
         outs.len(),
         tot_valid,
         tot_invalid,
         tot_missing,
-        mode,
         n_sm,
         n_causal,
         per.join(" "),
@@ -746,21 +721,19 @@ fn smoothed_line_xf(tok: &[&str], t: f64, x: &Nav64, yaw: &crate::restart::Yaw) 
     Some(crate::io::traj_line(t, &yaw.apply(&x.to_nav()), nobs, npts, n_gate, total))
 }
 
-/// `srif smooth <records> <causal trajectory> <out> [<calibration table>]`; RTSCAL=0 .. 3 (default 0)
+/// `srif smooth <records> <causal trajectory> <out> [<calibration table>]`
 pub fn main(args: &[String]) -> i32 {
     if args.len() < 5 {
         eprintln!("usage: srif smooth <records (RTS=<file> of a run)> <causal trajectory> <out> [<calibration table>]");
         return 2;
     }
-    let m = crate::config::env("RTSCAL", 0.0);
-    if !(m == 0.0 || m == 1.0 || m == 2.0 || m == 3.0) {
-        eprintln!("smooth: RTSCAL={} (0: no calibration correction, 1: the final calibration as a constant, 2: the walk smoothed with the safe start's phase carried, 3: the walk smoothed as recorded)", m);
-        return 2;
+    // (the option of the former calibration modes: ignored)
+    if crate::config::env_set("RTSCAL") && crate::config::env("RTSCAL", 2.0) != 2.0 {
+        eprintln!("smooth: the option RTSCAL no longer exists (ignored): the calibration is always smoothed with its walk");
     }
-    let mode = m as u8;
     // (a run of several segments: each with its own records)
     match read_seg_file(&format!("{}.seg", args[3])) {
-        Some(Ok(segs)) if segs.len() > 1 => return main_segments(args, mode, &segs),
+        Some(Ok(segs)) if segs.len() > 1 => return main_segments(args, &segs),
         Some(Err(e)) => {
             eprintln!("smooth: {}", e);
             return 1;
@@ -774,7 +747,7 @@ pub fn main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut sm = Smoother::new(mode);
+    let mut sm = Smoother::new();
     sm.keep_cal = args.len() > 5;
     let nrec = match rts::read_rev(&mut f, |r| sm.apply(&r)) {
         Ok(n) => n,
@@ -826,35 +799,27 @@ pub fn main(args: &[String]) -> i32 {
         }
     }
     eprintln!(
-        "smooth: {} records ({} with a conditional, {} without, final {}), variables without a smoothed value {}, RTSCAL {}; lines smoothed {}, causal {} (of the smoothed states {} found no line)",
+        "smooth: {} records ({} with a conditional, {} without, final {}), variables without a smoothed value {}; lines smoothed {}, causal {} (of the smoothed states {} found no line)",
         nrec,
         sm.n_valid,
         sm.n_invalid,
         sm.n_final,
         sm.n_missing,
-        mode,
         n_sm,
         n_causal,
         by_t.len().saturating_sub(n_sm)
     );
     let fl: Vec<String> = sm.flagged.iter().enumerate().filter(|x| *x.1).map(|(j, _)| sm.names.get(j).cloned().unwrap_or_else(|| format!("c{}", j))).collect();
     eprintln!(
-        "smooth: calibration records {} (release {}){}",
+        "smooth: calibration records {} (release {}): epochs smoothed {}, carried back for lack of a valid record {}; artificial phase: {} records, {} columns carried ({}); frame records out of epoch order {}",
         sm.n_cal,
         sm.n_cal_release,
-        if mode >= 2 {
-            format!(
-                ": epochs smoothed {}, carried back for lack of a valid record {}; artificial phase (RTSCAL 2): {} records, {} columns carried ({}); frame records out of epoch order {}",
-                sm.n_cal_valid,
-                sm.n_cal_carried,
-                sm.n_cal_flag_recs,
-                sm.n_cal_flag_cols,
-                if fl.is_empty() { "-".to_string() } else { fl.join(" ") },
-                sm.n_epoch_bad
-            )
-        } else {
-            " not used (RTSCAL 0, 1)".to_string()
-        }
+        sm.n_cal_valid,
+        sm.n_cal_carried,
+        sm.n_cal_flag_recs,
+        sm.n_cal_flag_cols,
+        if fl.is_empty() { "-".to_string() } else { fl.join(" ") },
+        sm.n_epoch_bad
     );
     0
 }
@@ -1000,19 +965,17 @@ mod tests {
         let xl = -(lam.try_inverse().unwrap() * eta);
         let fin = Final { frames: vec![((tn - 1) as i32, 0.1 * (tn - 1) as f64, at(&xl))], keyrigs: vec![], cal: vec![] };
         rts::write_rec(&mut file, KIND_FINAL, &fin.encode()).unwrap();
-        for mode in [0u8, 1, 3] {
-            let mut sm = Smoother::new(mode);
-            let n = rts::read_rev(&mut std::io::Cursor::new(file.clone()), |r| sm.apply(&r)).unwrap();
-            assert_eq!(n, tn);
-            assert_eq!((sm.n_valid, sm.n_invalid, sm.n_missing, sm.n_final), (tn - 1, 0, 0, 1));
-            for k in 0..tn {
-                let x = sm.out[&(k as i32)].1;
-                for i in 0..3 {
-                    let b = xb[3 * k + i];
-                    assert!((x.p[i] - b).abs() < 1e-6 * (1.0 + b.abs()), "state {} component {}: smoothed {} batch {}", k, i, x.p[i], b);
-                }
-                assert_eq!(x.r, Matrix3::identity());
+        let mut sm = Smoother::new();
+        let n = rts::read_rev(&mut std::io::Cursor::new(file), |r| sm.apply(&r)).unwrap();
+        assert_eq!(n, tn);
+        assert_eq!((sm.n_valid, sm.n_invalid, sm.n_missing, sm.n_final), (tn - 1, 0, 0, 1));
+        for k in 0..tn {
+            let x = sm.out[&(k as i32)].1;
+            for i in 0..3 {
+                let b = xb[3 * k + i];
+                assert!((x.p[i] - b).abs() < 1e-6 * (1.0 + b.abs()), "state {} component {}: smoothed {} batch {}", k, i, x.p[i], b);
             }
+            assert_eq!(x.r, Matrix3::identity());
         }
     }
 
@@ -1117,7 +1080,7 @@ mod tests {
         let ch = cut_chain(None);
         let tn = ch.tn;
         for m in [0usize, 4, 7, tn - 2] {
-            let (sm, cut, n) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, 0.1 * m as f64).unwrap();
+            let (sm, cut, n) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), false, 0.1 * m as f64).unwrap();
             assert_eq!(n, tn);
             let cut = cut.unwrap();
             assert_eq!((cut.id, cut.epoch, cut.own, cut.h_invalid, cut.ignored), (m as i32, (m + 1) as i32, true, false, tn - 1 - m));
@@ -1151,7 +1114,7 @@ mod tests {
             assert_eq!(pos, m + 1);
             let fin = Final { frames: vec![((m + 1) as i32, 0.1 * (m + 1) as f64, at(&ch.filt[m + 1]))], keyrigs: vec![], cal: vec![] };
             rts::write_rec(&mut part, rts::KIND_FINAL, &fin.encode()).unwrap();
-            let mut sf = Smoother::new(0);
+            let mut sf = Smoother::new();
             rts::read_rev(&mut std::io::Cursor::new(part), |r| sf.apply(&r)).unwrap();
             assert_eq!(sf.out.len(), sm.out.len());
             for (id, (t, x)) in &sf.out {
@@ -1161,7 +1124,7 @@ mod tests {
         }
         // frame 5's record without a conditional: the pass starts from frame 4's record (its capture: step 5)
         let ch = cut_chain(Some(5));
-        let (sm, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, 0.5).unwrap();
+        let (sm, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), false, 0.5).unwrap();
         let cut = cut.unwrap();
         assert_eq!((cut.id, cut.own, cut.h_invalid, cut.ignored), (4, false, true, tn - 1 - 4));
         let xb = (ch.batch)(6);
@@ -1171,11 +1134,11 @@ mod tests {
         }
         // no record at the time of h (between frames 6 and 7): the record of frame 6
         let ch = cut_chain(None);
-        let (_, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, 0.65).unwrap();
+        let (_, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), false, 0.65).unwrap();
         let cut = cut.unwrap();
         assert_eq!((cut.id, cut.own, cut.h_invalid), (6, false, false));
         // nothing at or before h: no cut
-        let (_, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, -1.0).unwrap();
+        let (_, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), false, -1.0).unwrap();
         assert!(cut.is_none());
     }
 
@@ -1369,8 +1332,8 @@ mod tests {
         rts::write_rec(&mut file, KIND_FINAL, &fin.encode()).unwrap();
         CalChain { file, batch, tn, steps }
     }
-    fn run(ch: &CalChain, mode: u8) -> Smoother {
-        let mut sm = Smoother::new(mode);
+    fn run(ch: &CalChain) -> Smoother {
+        let mut sm = Smoother::new();
         sm.keep_cal = true;
         let n = rts::read_rev(&mut std::io::Cursor::new(ch.file.clone()), |r| sm.apply(&r)).unwrap();
         assert_eq!(n, 2 * (ch.tn - 1) + 2);
@@ -1387,51 +1350,63 @@ mod tests {
         r.smoothed.clone()
     }
     /// design 8.3: the chain with a random-walking parameter, forward with frame and calibration records, backward
-    /// with RTSCAL=3: equal to the batch least-squares solution with the walk factors (M empty). RTSCAL=2 without a
-    /// flag is the same; RTSCAL=0 and 1 are not.
+    /// with the walk smoothed: without a flag equal to the batch least-squares solution with the walk factors (M
+    /// empty), the frames and the calibration of every epoch
     #[test]
     fn cal_chain_equals_batch() {
         let ch = cal_chain(&|_, _| false);
         let tn = ch.tn;
-        for mode in [3u8, 2] {
-            let sm = run(&ch, mode);
-            assert_eq!((sm.n_valid, sm.n_invalid, sm.n_missing, sm.n_final), (tn - 1, 0, 0, 1));
-            assert_eq!((sm.n_cal, sm.n_cal_valid, sm.n_cal_carried, sm.n_cal_flag_cols, sm.n_epoch_bad), (tn - 1, tn - 1, 0, 0, 0));
-            for k in 0..tn {
-                let x = sm.out[&(k as i32)].1;
-                let c = cal_at(&sm, k, tn);
-                for i in 0..3 {
-                    let b = ch.batch[2 * tn + 3 * k + i];
-                    assert!((x.p[i] - b).abs() < 1e-8 * (1.0 + b.abs()), "mode {} state {} component {}: smoothed {} batch {}", mode, k, i, x.p[i], b);
-                }
-                for j in 0..2 {
-                    let b = ch.batch[2 * k + j];
-                    assert!((c[j] - b).abs() < 1e-8 * (1.0 + b.abs()), "mode {} calibration {} column {}: smoothed {} batch {}", mode, k, j, c[j], b);
-                }
+        let sm = run(&ch);
+        assert_eq!((sm.n_valid, sm.n_invalid, sm.n_missing, sm.n_final), (tn - 1, 0, 0, 1));
+        assert_eq!((sm.n_cal, sm.n_cal_valid, sm.n_cal_carried, sm.n_cal_flag_recs, sm.n_cal_flag_cols, sm.n_epoch_bad), (tn - 1, tn - 1, 0, 0, 0, 0));
+        for k in 0..tn {
+            let x = sm.out[&(k as i32)].1;
+            let c = cal_at(&sm, k, tn);
+            for i in 0..3 {
+                let b = ch.batch[2 * tn + 3 * k + i];
+                assert!((x.p[i] - b).abs() < 1e-8 * (1.0 + b.abs()), "state {} component {}: smoothed {} batch {}", k, i, x.p[i], b);
+            }
+            for j in 0..2 {
+                let b = ch.batch[2 * k + j];
+                assert!((c[j] - b).abs() < 1e-8 * (1.0 + b.abs()), "calibration {} column {}: smoothed {} batch {}", k, j, c[j], b);
             }
         }
-        // without the walk smoothed the frames are not the batch solution
-        for mode in [0u8, 1] {
-            let sm = run(&ch, mode);
-            let worst = (0..tn - 1).map(|k| (sm.out[&(k as i32)].1.p[0] - ch.batch[2 * tn + 3 * k]).abs()).fold(0.0, f64::max);
-            assert!(worst > 1e-4, "mode {}: the frames equal the batch solution ({})", mode, worst);
-        }
     }
-    /// RTSCAL=2 through an artificial phase: columns flagged in the first steps are carried back unchanged (both
-    /// flagged: steps 1 .. 3; column 0 alone: steps 4 .. 6, where column 1 is the minimum of the step's quadratic with
-    /// column 0 at its carried value and R at the smoothed values); RTSCAL=3 ignores the flags
+    /// Through an artificial phase: columns flagged in the first steps are carried back unchanged (both flagged:
+    /// steps 1 .. 3; column 0 alone: steps 4 .. 6, where column 1 is the minimum of the step's quadratic with column 0
+    /// at its carried value and R at the smoothed values); after the phase the batch solution, as without a flag. The
+    /// flags only add the second conditional: the records are otherwise those of the chain without a flag.
     #[test]
     fn cal_chain_artificial_phase() {
         let ch = cal_chain(&|k, j| k <= 3 || (k <= 6 && j == 0));
         let tn = ch.tn;
-        let s3 = run(&ch, 3);
         let free = cal_chain(&|_, _| false);
-        let f3 = run(&free, 3);
-        for k in 0..tn {
-            let (a, b) = (cal_at(&s3, k, tn), cal_at(&f3, k, tn));
-            assert!((a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1e-12, "RTSCAL=3 depends on the flags at epoch {}", k);
+        // the records with and without the flags: the same conditionals, the second one with mixed flags only
+        let recs = |f: &Vec<u8>| {
+            let mut v: Vec<Rec> = Vec::new();
+            rts::read_rev(&mut std::io::Cursor::new(f.clone()), |r| v.push(r)).unwrap();
+            v
+        };
+        let (ra, rb) = (recs(&ch.file), recs(&free.file));
+        assert_eq!(ra.len(), rb.len());
+        let mut n2 = 0usize;
+        for (a, b) in ra.iter().zip(&rb) {
+            match (a, b) {
+                (Rec::Cal(a), Rec::Cal(b)) => {
+                    assert_eq!((a.prev, &a.cols, &a.vals, &a.e0, &a.s), (b.prev, &b.cols, &b.vals, &b.e0, &b.s), "calibration record {}", a.prev);
+                    assert!(b.cols2.is_empty());
+                    let mixed = a.n_flagged() == 1;
+                    assert_eq!(!a.cols2.is_empty(), mixed, "calibration record {}", a.prev);
+                    n2 += mixed as usize;
+                }
+                (Rec::Frame(a), Rec::Frame(b)) => assert_eq!((a.id, &a.e0, &a.s), (b.id, &b.e0, &b.s)),
+                (Rec::Final(a), Rec::Final(b)) => assert_eq!(a.cal, b.cal),
+                (Rec::Names(a), Rec::Names(b)) => assert_eq!(a, b),
+                _ => panic!("the record files differ in their kinds of records"),
+            }
         }
-        let sm = run(&ch, 2);
+        assert_eq!(n2, 3);
+        let sm = run(&ch);
         assert_eq!((sm.n_cal_flag_recs, sm.n_cal_flag_cols), (6, 9));
         assert_eq!(sm.flagged, vec![true, true]);
         // epochs 0 .. 2 (records of steps 1 .. 3): both columns equal to those of epoch 3
@@ -1465,10 +1440,24 @@ mod tests {
             let want = ub[1] - rest / (h[(1, 1)] + rts::EPS);
             assert!((cold[1] - want).abs() < 1e-9 * (1.0 + want.abs()), "column 1 at epoch {}: {} against {}", k - 1, cold[1], want);
         }
-        // after the phase: the same recursion as RTSCAL=3 from the same values (epochs 6 ..)
-        for k in 6..tn {
-            let (a, b) = (cal_at(&sm, k, tn), cal_at(&s3, k, tn));
-            assert!((a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1e-12, "epoch {}: {:?} against {:?}", k, a, b);
+        // after the phase (the calibration of epochs 6 .., the frames 5 .. conditioned on it): the batch solution, as
+        // without a flag
+        for k in 5..tn {
+            let x = sm.out[&(k as i32)].1;
+            for i in 0..3 {
+                let b = ch.batch[2 * tn + 3 * k + i];
+                assert!((x.p[i] - b).abs() < 1e-8 * (1.0 + b.abs()), "state {} component {}: smoothed {} batch {}", k, i, x.p[i], b);
+            }
+            if k > 5 {
+                let c = cal_at(&sm, k, tn);
+                for j in 0..2 {
+                    let b = ch.batch[2 * k + j];
+                    assert!((c[j] - b).abs() < 1e-8 * (1.0 + b.abs()), "calibration {} column {}: smoothed {} batch {}", k, j, c[j], b);
+                }
+            }
         }
+        // through the phase the walk is not smoothed: column 0 is not the batch solution there
+        let worst = (0..6).map(|k| (cal_at(&sm, k, tn)[0] - ch.batch[2 * k]).abs()).fold(0.0, f64::max);
+        assert!(worst > 1e-4, "the carried calibration equals the batch solution ({})", worst);
     }
 }

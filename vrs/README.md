@@ -84,9 +84,17 @@ decoding outside the reader one reader is as fast as four, at a quarter of the m
     srif-vrs info <file.vrs> [--layout]                 # streams, rates, image sizes, tags, first images; --layout: DataLayouts
     srif-vrs dump-image <file.vrs> <stream|label> <index|@t_ns> <out.png>
     srif-vrs dump-imu <file.vrs> <stream|label> [out.csv]
+    srif-vrs dump-baro <file.vrs> [out.txt]             # the barometer baro0: lines `t_s pressure_Pa temperature_degC`
     srif-vrs check-png <file.vrs> <raw dir> [--all | --n N] [--seed S] [--threads T] [--cams 0,1]
     srif-vrs bench <file.vrs> <raw dir> [--n N] [--threads T]
     srif-vrs prep <file.vrs> <sequence dir> [--imu1]    # <sequence dir>/raw/ from the recording (section `prep`)
+
+`dump-baro` reads only the records of the barometer stream (`baro0`, 247-1), through the file's index. Its data layout
+holds `capture_timestamp_ns` (int64), `temperature` (double, degC), `pressure` (double, Pa) and `altitude` (double,
+not filled: 0); the configuration record holds `sample_rate` and `sensor_model_name`. One line per sample: the capture
+time in seconds on the device clock (the clock of the images and the IMU samples), printed exactly from the integer
+nanoseconds with 9 decimals, the pressure and the temperature with 3 decimals. This is the input of `srif bridge`'s
+`BRGBARO` (core/README.md, "Bridging the gaps of a run"). `info --layout` also prints the barometer's layouts.
 
 `check-png` is the identity test: for every selected `t,name` of `raw/cam{c}/data.csv` it decodes the PNG and the
 recording's image at t and compares the bytes; it also checks that every stamp of data.csv names a record (by the
