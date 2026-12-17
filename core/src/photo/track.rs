@@ -6,10 +6,10 @@
 //! The OpenMP loops of the C++ are rayon loops whose items do not depend on each other; their results are merged in
 //! the order of the serial loop, and the counters the C++ increments atomically are kept per item and summed.
 use crate::Real;
-use super::align::{align, align_xblur, eig2, linearize_at, lvl, make_patch, make_template, sqrt_info, Pattern, M2};
+use super::align::{align, align_xblur, xblur_extra, xblur_linear, eig2, linearize_at, lvl, make_patch, make_template, sqrt_info, Pattern, M2};
 use super::cand::{candidates, cell_best, Cand};
 use super::img::{self, Img};
-use super::{ph_value, ph_world, Cnt, Opts, PPt, PhPre, Photo, PHD};
+use super::{ph_value, ph_world, Cnt, IdPend, Opts, PPt, PhPre, Photo, PHD};
 use crate::brk::Brk;
 use crate::cam::Kb;
 use crate::fmt::g6;
@@ -24,6 +24,33 @@ use std::collections::{BTreeMap, BTreeSet};
 /// replaced the plain alignment's; summed over the threads, printed by `photo_done`
 pub(super) static XB_TRY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(super) static XB_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// (PHXBLUR=2 and 3) of the tried, those skipped (both extra segments below 0.05 px); over the cross-blurred alignments run,
+/// the summed lengths (target pixels, in 1e-6 px) of the template's extra segment, the image's extra segment, the
+/// host's segment and the target's segment (the last two: what mode 1 would have applied)
+pub(super) static XB_SKIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static XB_LEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// (PHW2) the alignments given a direction weight: made (every observation of a patch alignment that passed the
+/// tests, kept or not), of those given a matrix (weak rho < 1), lost because dz / dpixel could not be taken there;
+/// the weak rho of the made ones in 1000 bins of 0.001 (the last: 1) and summed (in 1e-9); printed by `photo_done`
+pub(super) static W2_N: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(super) static W2_SUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static W2_HIST: [std::sync::atomic::AtomicU64; 1001] = [const { std::sync::atomic::AtomicU64::new(0) }; 1001];
+/// (PHW2) the counts set to zero (at setup: a start again of the run (VIA) runs in the same process)
+pub(super) fn w2_reset() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for x in W2_N.iter().chain(W2_HIST.iter()).chain(std::iter::once(&W2_SUM)) {
+        x.store(0, Relaxed);
+    }
+}
+/// the bin of a weak rho in the histograms of PHW2
+pub(super) fn w2_bin(r: Real) -> usize {
+    ((r.max(0.0).min(1.0) * 1000.0).floor() as usize).min(1000)
+}
+fn xb_len_add(l: &[Real; 4]) {
+    for k in 0..4 {
+        XB_LEN[k].fetch_add((l[k] * 1e6).round() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// What the alignment of a point reads: switches, intrinsics, the pyramids of the newest frame, the window
 pub(crate) struct View<'a> {
@@ -35,7 +62,7 @@ pub(crate) struct View<'a> {
     /// (PLS, pls.rs) the row-time model for the frame worked on; None: not used
     pub sh: Option<crate::pls::FrSh>,
     /// (PHXBLUR) the smear's inputs of the frame, with or without the row-time model (`Win::xb_frsh`; None unless
-    /// PHXBLUR=1)
+    /// PHXBLUR is on, in either mode)
     pub xs: Option<crate::pls::XbSh>,
     /// (rig.rs) the auxiliary cameras (2 ..), by camera index: their models at the size their images are used at, the
     /// pyramids of their images for the frame worked on (empty: none), whether there is one (`ha`), and the body's
@@ -126,6 +153,43 @@ impl<'a> View<'a> {
         }
         Some(self.w.cam.project(&V3::new(ray.x / ray.z, ray.y / ray.z, 1.0), None))
     }
+    /// (PHW2) The direction weight of an observation aligned at pixel `p` of camera `c` (the image of the alignment)
+    /// with Hessian `h`: M = A F A^-1, F of align.rs `w2_rel` in the pixel axes, A = dz / dpixel there (central
+    /// differences of `to_est`, 0.5 px). Ok(None): both directions at the floor (the scalar weight alone); Err: A not
+    /// available there (the observation is lost).
+    pub(super) fn w2(&self, h: &M2, p: &V2, c: usize) -> Result<Option<M2>, ()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let o = self.o;
+        let (f, rho) = super::align::w2_rel(h, o.w2_sig, o.w2_min);
+        let res = if rho[0] >= 1.0 {
+            Ok(None)
+        } else {
+            let dd = 0.5;
+            match (self.to_est(&(p - V2::new(dd, 0.0)), c), self.to_est(&(p + V2::new(dd, 0.0)), c), self.to_est(&(p - V2::new(0.0, dd)), c), self.to_est(&(p + V2::new(0.0, dd)), c)) {
+                (Some(a0), Some(a1), Some(b0), Some(b1)) => {
+                    let (gx, gy) = ((a1 - a0) / (2.0 * dd), (b1 - b0) / (2.0 * dd));
+                    let a = M2::new(gx.x, gy.x, gx.y, gy.y);
+                    match a.try_inverse() {
+                        Some(ai) => Ok(Some(a * f * ai)),
+                        None => Err(()),
+                    }
+                }
+                _ => Err(()),
+            }
+        };
+        match res {
+            Err(()) => {
+                W2_N[2].fetch_add(1, Relaxed);
+            }
+            Ok(m) => {
+                W2_N[0].fetch_add(1, Relaxed);
+                W2_N[1].fetch_add(m.is_some() as u64, Relaxed);
+                W2_SUM.fetch_add((f64::from(rho[0]) * 1e9).round() as u64, Relaxed);
+                W2_HIST[w2_bin(rho[0])].fetch_add(1, Relaxed);
+            }
+        }
+        res
+    }
     /// (PHXBLUR) the smear segment at pixel px of camera c in this frame: the image motion of the ray under the
     /// body's rotation over the exposure (`View::xs`, pls.rs `smear_seg`); None without them
     pub(super) fn smear(&self, c: usize, px: &V2) -> Option<V2> {
@@ -178,6 +242,23 @@ impl<'a> View<'a> {
     /// `cn` when `count` and c is the host camera.
     #[allow(clippy::too_many_arguments)]
     pub fn obs(&self, x: &Nav, fid: i32, id: i32, pt: &PPt, pw: &V3, w: Real, c: usize, count: bool, cn: &mut Cnt) -> Result<(Ob, V2), usize> {
+        self.obs_z(x, fid, id, pt, pw, w, c, count, cn).map(|(ob, p, _)| (ob, p))
+    }
+    /// `obs`, with the correlation of the accepted alignment (PHRENEW)
+    #[allow(clippy::too_many_arguments)]
+    pub fn obs_z(&self, x: &Nav, fid: i32, id: i32, pt: &PPt, pw: &V3, w: Real, c: usize, count: bool, cn: &mut Cnt) -> Result<(Ob, V2, Real), usize> {
+        self.obs_zd(x, fid, id, pt, pw, w, c, count, cn).map(|(ob, p, z, _)| (ob, p, z))
+    }
+    /// `obs_z`, with the distance (pixels) of the aligned position from the prediction (PHRETRY)
+    #[allow(clippy::too_many_arguments)]
+    pub fn obs_zd(&self, x: &Nav, fid: i32, id: i32, pt: &PPt, pw: &V3, w: Real, c: usize, count: bool, cn: &mut Cnt) -> Result<(Ob, V2, Real, Real), usize> {
+        self.obs_at(x, fid, id, pt, pw, w, c, count, cn, None)
+    }
+    /// `obs_zd`; with `start` (HISTID) the alignment starts at that pixel instead of the prediction (no epipolar
+    /// search), and the distance limit and the distance returned are taken from it; the warp, the row time and the
+    /// test of the prediction against the image circle stay those of the predicted place
+    #[allow(clippy::too_many_arguments)]
+    pub fn obs_at(&self, x: &Nav, fid: i32, id: i32, pt: &PPt, pw: &V3, w: Real, c: usize, count: bool, cn: &mut Cnt, start: Option<V2>) -> Result<(Ob, V2, Real, Real), usize> {
         let o = self.o;
         let cnt = count && c == pt.hc;
         macro_rules! lost {
@@ -223,9 +304,12 @@ impl<'a> View<'a> {
         if (pred.x - self.kbc(c).cx).hypot(pred.y - self.kbc(c).cy) > max_r + 10.0 {
             lost!(1);
         }
+        if let Some(s) = start {
+            pred = s;
+        }
         let mut p = pred;
         let mut lev = o.lev;
-        if c == pt.hc && o.trace > 0 && !pt.stereo && fid - pt.born <= o.trace {
+        if start.is_none() && c == pt.hc && o.trace > 0 && !pt.stereo && fid - pt.born <= o.trace {
             let (mut rho, mut bz, mut z0) = (0.0 as Real, -1.0 as Real, -1.0 as Real);
             let mut bp = pred;
             if let Some((_, z)) = self.score(c, &pt.t, &a, &pred, o.z - 0.3) {
@@ -277,15 +361,36 @@ impl<'a> View<'a> {
                 let vh_img = a * pt.vh;
                 if (vt_img.norm() - vh_img.norm()).abs().max((vt_img - vh_img).norm().min((vt_img + vh_img).norm())) > o.xb_min {
                     if let Some(ai) = a.try_inverse() {
-                        let vt_host = ai * vt_img;
+                        // the segment the template is smeared with (target pixels) and the one the image is smeared
+                        // with: mode 1 the target's and the host's; mode 2 (PHXBLUR=2) the extras of the smallest
+                        // common blur (align.rs `xblur_extra`); mode 3 (PHXBLUR=3) the extras of the linear common
+                        // blur scaled by PHXBK (align.rs `xblur_linear`)
+                        let (st_img, si_img) = if o.xb_mode == 2 {
+                            xblur_extra(&vh_img, &vt_img)
+                        } else if o.xb_mode == 3 {
+                            xblur_linear(&vh_img, &vt_img, o.xb_k)
+                        } else {
+                            (vt_img, vh_img)
+                        };
+                        let vt_host = ai * st_img;
                         // (samples every 0.5 px along the longer segment, at most PHXBN)
-                        let ns = (((2.0 * vt_img.norm().max(vh_img.norm())).ceil() as usize) + 1).min(o.xb_n).max(2);
+                        let ns = (((2.0 * st_img.norm().max(si_img.norm())).ceil() as usize) + 1).min(o.xb_n).max(2);
                         let mut p2 = p;
                         XB_TRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if let Some(o2) = align_xblur(&self.curc(c)[0], self.pat, &pt.tm, self.pat.r + o.xb_m, &a, &mut p2, &vt_host, &vh_img, ns, o.floor) {
-                            XB_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            out = o2;
-                            p = p2;
+                        // (PHXBLUR=2 and 3, open) the trigger is mode 1's (the same alignments in every mode); when
+                        // both extra segments are below 0.05 px there is nothing to add and the plain alignment stays
+                        let skip = (o.xb_mode == 2 || o.xb_mode == 3) && st_img.norm() < 0.05 && si_img.norm() < 0.05;
+                        if skip {
+                            XB_SKIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            if o.xb_mode == 2 || o.xb_mode == 3 {
+                                xb_len_add(&[st_img.norm(), si_img.norm(), vh_img.norm(), vt_img.norm()]);
+                            }
+                            if let Some(o2) = align_xblur(&self.curc(c)[0], self.pat, &pt.tm, self.pat.r + o.xb_m, &a, &mut p2, &vt_host, &si_img, ns, o.floor) {
+                                XB_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                out = o2;
+                                p = p2;
+                            }
                         }
                     }
                 }
@@ -327,6 +432,8 @@ impl<'a> View<'a> {
                 id as f32,
                 c as f32,
                 pt.hc as f32,
+                // (PHRENEW, open) the frame of creation, which with PHRENEW is no longer the template's frame
+                // (`tpl_fr`); the record has no free field, so the log is left as it is
                 pt.born as f32,
                 code as f32,
                 cnt as i32 as f32,
@@ -358,9 +465,18 @@ impl<'a> View<'a> {
             Some(z) => z,
             None => lost!(1),
         };
+        // (PHW2) the direction weight of the patch
+        let wm = if o.w2 {
+            match self.w2(&out.h, &p, c) {
+                Ok(m) => m,
+                Err(()) => lost!(1),
+            }
+        } else {
+            None
+        };
         // (an observation of an auxiliary camera: its weight, the row of its pixel when it has a time model)
         let (wt, rf) = if c >= 2 { (o.w * o.aux[c].w, self.rv(c).map_or(crate::timing::NORS, |rv| rv.rf(p.y))) } else { (o.w, crate::timing::NORS) };
-        Ok((Ob { id, cam: c, z, w: wt, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: -1 }, p))
+        Ok((Ob { id, cam: c, z, w: wt, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: -1, wm }, p, out.zncc, (p - pred).norm()))
     }
     /// the other camera's observation of a new point, by search along its epipolar curve there (its depth then comes
     /// from the estimator's `init_depth` on the two observations): the observation (id -1) and the disparity
@@ -518,20 +634,30 @@ impl<'a> View<'a> {
             Some(z) => z,
             None => si!(3),
         };
+        // (PHW2) the direction weight of the patch
+        let wm = if o.w2 {
+            match self.w2(&out.h, &p, oc) {
+                Ok(m) => m,
+                Err(()) => si!(3),
+            }
+        } else {
+            None
+        };
         cn.si[0] += 1;
         let (pinf, ok) = self.kbc(oc).proj(&(r10 * pt.ray[0]));
         // (PLS: the point at infinity at the row time of the measured place)
         let (pinf, ok) = if ok && (sh.is_some() || rsx.is_some()) { shifted(0.0, &p) } else { (pinf, ok) };
         let disp = if ok { (p - pinf).norm() } else { 0.0 };
         let (wt, rf) = if oc >= 2 { (o.w * o.aux[oc].w, rsx.map_or(crate::timing::NORS, |rv| rv.rf(p.y))) } else { (o.w, crate::timing::NORS) };
-        Some((Ob { id: -1, cam: oc, z, w: wt, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: -1 }, disp))
+        Some((Ob { id: -1, cam: oc, z, w: wt, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: -1, wm }, disp))
     }
 }
 
 /// a live or kept point in the tracking of a frame
 pub(super) struct Tr {
     pub(super) id: i32,
-    /// 0 gone, 2 to align, 3 aligned, 4 lost, 5 dormant (to try), 6 dormant
+    /// 0 gone, 2 to align, 3 aligned, 4 lost, 5 dormant (to try), 6 dormant, 7 dormant in its retry window (PHRETRY,
+    /// to try)
     pub(super) st: u8,
     /// camera of px
     pub(super) pc: usize,
@@ -550,6 +676,113 @@ pub(super) struct Tr {
     /// (auxiliary cameras, by camera) observations in its image of a point of a primary camera; of a point of its
     /// image: there, in the primary cameras
     n2: [[i64; 3]; crate::MAXCAM],
+    /// (PHRENEW) correlation of the accepted alignment in the template's camera (NaN: none)
+    zh: Real,
+    /// (PHRETRY) found by the retry; its tries, alignments accepted, refused by the distance limit
+    rt: bool,
+    rtc: [i64; 3],
+    /// (HISTREHOST) a re-hosted kept point: the keyframe it was kept in (its group in the consensus); -1: not one
+    grp: i32,
+    /// (stereo) the pixel of its observation in the other camera (with `st1`)
+    px1: V2,
+    /// a dormant point hosted in a keyrig (not a re-hosted one); a point hosted in a keyrig or re-hosted (`kr`)
+    hh: bool,
+    kr: bool,
+    /// (HISTID) the identification of a dormant point of a keyrig with a live point (`Tr::id`): evaluated in this
+    /// frame, the pending state after it, the pair when it reached the persistence; found by it (`idf`); the live
+    /// point to be retired (`retire`); pairs considered, alignments, accepted by appearance, refused by the alignment's
+    /// tests (projection/warp, off image or failed, zncc, moved too far, no information), ended too far from the live
+    /// point's pixel
+    idu: bool,
+    idp: IdPend,
+    idr: Option<IdHit>,
+    idf: bool,
+    retire: bool,
+    idc: [i64; 9],
+}
+
+/// (HISTID) a live point that may identify a dormant point of a keyrig: camera, pixel, identifier, frame of creation
+#[derive(Clone, Copy, Debug)]
+pub(super) struct IdLive {
+    pub(super) c: usize,
+    pub(super) px: V2,
+    pub(super) id: i32,
+    pub(super) born: i32,
+}
+
+/// (HISTID) a pair that reached the persistence in this frame: the live point, camera, observation of the dormant
+/// point, its aligned pixel, correlation, offset from its prediction, distance from the live point's pixel, frames
+/// since the loss, consecutive frames
+#[derive(Clone, Debug)]
+pub(super) struct IdHit {
+    b: i32,
+    c: usize,
+    ob: Ob,
+    px: V2,
+    z: Real,
+    off: V2,
+    db: Real,
+    gap: i32,
+    n: i32,
+}
+
+/// (HISTID) the live points within `r` px of the predictions (`pred` by camera; None: not predicted there) of a dormant
+/// point lost in frame `lost`, born after that frame: (distance, index in `live`), nearest first (ties: camera, then
+/// the order of `live`)
+pub(super) fn id_cands(pred: &[Option<V2>], live: &[IdLive], lost: i32, r: Real) -> Vec<(Real, usize)> {
+    let mut v: Vec<(Real, usize)> = Vec::new();
+    for (k, b) in live.iter().enumerate() {
+        if b.born <= lost {
+            continue;
+        }
+        if let Some(Some(p)) = pred.get(b.c) {
+            let d = (b.px - p).norm();
+            if d <= r {
+                v.push((d, k));
+            }
+        }
+    }
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(live[a.1].c.cmp(&live[b.1].c)).then(a.1.cmp(&b.1)));
+    v
+}
+
+/// (HISTID) the persistence of a pair: `prev` the pending state, `pass` the live point, camera and offset (aligned -
+/// predicted pixel of the dormant point) of the pair that passed in frame `fid` (None: none passed). The pair counts
+/// on when it is the pending one, in the same camera, passed in the previous frame and its offset is within `s` px of
+/// the offset at its first frame; otherwise it starts again (count 1) from this frame. The new state and whether it
+/// has passed in `n` consecutive frames.
+pub(super) fn id_step(prev: &IdPend, fid: i32, pass: Option<(i32, usize, V2)>, n: i32, s: Real) -> (IdPend, bool) {
+    let (b, c, off) = match pass {
+        Some(x) => x,
+        None => return (IdPend::NONE, false),
+    };
+    let next = if prev.b == b && prev.c == c && prev.fr == fid - 1 && (off - prev.off0).norm() <= s {
+        IdPend { b, c, n: prev.n + 1, fr: fid, off0: prev.off0 }
+    } else {
+        IdPend { b, c, n: 1, fr: fid, off0: off }
+    };
+    (next, next.n >= n)
+}
+
+/// (HISTID) one live point for one dormant point: of the pairs that reached the persistence in a frame (index of the
+/// dormant point, live point, distance of the aligned pixel from the live point's), the one of each live point with
+/// the smallest distance (ties: the smaller index) wins; true for the winners, in the order given
+pub(super) fn id_resolve(hits: &[(usize, i32, Real)]) -> Vec<bool> {
+    hits.iter()
+        .map(|&(i, b, d)| !hits.iter().any(|&(j, b2, d2)| b2 == b && (d2 < d || (d2 == d && j < i))))
+        .collect()
+}
+
+/// (HIST) the bin of a find of a point of a keyrig by frames since its loss: < 10, 10-19, 20-49, 50-99, 100-299, >= 300
+pub(super) fn id_gap_bin(gap: i32) -> usize {
+    match gap {
+        i32::MIN..=9 => 0,
+        10..=19 => 1,
+        20..=49 => 2,
+        50..=99 => 3,
+        100..=299 => 4,
+        _ => 5,
+    }
 }
 
 /// the checks of a new-point candidate (template, corner test, stereo search)
@@ -562,6 +795,121 @@ pub(super) struct Nc {
     pub(super) cn: Cnt,
     /// (a point of an auxiliary camera) its observation in the partner camera (`so`: in the anchor camera)
     pub(super) so2: Option<Ob>,
+}
+
+/// the checks of a new-point candidate at pixel u of camera hc_n in frame `fid` (template, corner test, stereo
+/// search), and whether the corner test found it not corner-like; `corn` false (SEMSHORT successors): that test does
+/// not refuse it
+#[allow(clippy::too_many_arguments)]
+fn new_cand(v: &View, x: &Nav, w: &Win, fid: i32, hc_n: usize, rn_on: bool, u: V2, corn: bool) -> (Nc, bool) {
+    let o = *v.o;
+    let mut ncorn = false;
+    let mut nc = Nc { q: PPt::default(), st: 0, so: None, z: V2::zeros(), cn: Cnt::default(), so2: None };
+    let q = &mut nc.q;
+    q.u = u;
+    q.hc = hc_n;
+    match make_template(v.curc(hc_n), v.pat, &q.u) {
+        Some(t) => q.t = t,
+        None => return (nc, ncorn),
+    }
+    if o.xblur && hc_n < 2 {
+        // (PHXBLUR) the patch with margin and the host's smear (none at the border: plain alignment)
+        if let (Some(tm), Some(vh)) = (make_patch(&v.curc(hc_n)[0], &q.u, v.pat.r + o.xb_m), v.smear(hc_n, &q.u)) {
+            q.tm = tm;
+            q.vh = vh;
+        }
+    }
+    if rn_on && hc_n < 2 && q.tm.is_empty() {
+        // (PHRENEW) the smear of the template's frame, for the decision (NaN: unknown)
+        q.vh = v.smear(hc_n, &q.u).unwrap_or(V2::new(Real::NAN, Real::NAN));
+    }
+    if o.corn > 0.0 {
+        // corner-like points only: both directions of the patch gradient carry information
+        let li = match linearize_at(&v.curc(hc_n)[0], v.pat, &q.t[0], &M2::identity(), &q.u) {
+            Some(li) => li,
+            None => return (nc, ncorn),
+        };
+        let (lam, _) = eig2(&li.h);
+        if lam[0] < o.corn * lam[1] || lam[0] < o.floor * v.pat.off.len() as Real {
+            ncorn = true;
+            if corn {
+                nc.st = 1;
+                return (nc, ncorn);
+            }
+        }
+    }
+    q.ray[0] = v.kbc(hc_n).unproj(&q.u);
+    if o.hor_el > -90.0 {
+        let dw = x.r * (w.rc[hc_n] * q.ray[0]);
+        if dw.z > (o.hor_el * crate::consts::PI / 180.0).sin() * dw.norm() {
+            return (nc, ncorn);
+        }
+    }
+    match v.to_est(&q.u, hc_n) {
+        Some(z) => nc.z = z,
+        None => return (nc, ncorn),
+    }
+    q.ray[1] = v.kbc(hc_n).unproj(&(q.u + V2::new(PHD, 0.0)));
+    q.ray[2] = v.kbc(hc_n).unproj(&(q.u + V2::new(0.0, PHD)));
+    q.rh = x.r * w.rc[hc_n];
+    q.ph = x.p + x.r * w.tc[hc_n];
+    if hc_n >= 2 {
+        // (an auxiliary camera with a time model: at the row time of the host pixel)
+        if let Some(rv) = v.rv(hc_n) {
+            q.dh = rv.tau(q.u.y);
+            let xs = rv.nav(x, q.dh);
+            q.rh = xs.r * w.rc[hc_n];
+            q.ph = xs.p + xs.r * w.tc[hc_n];
+        }
+    } else if let Some(sh) = v.sh.as_ref() {
+        // (PLS) the host camera at the row time of the host pixel
+        q.dh = w.pls_d_px(sh, hc_n, &q.u, v.sh_speed(hc_n, &q.ray[0], &q.u));
+        let xs = sh.nav(x, q.dh);
+        q.rh = xs.r * w.rc[hc_n];
+        q.ph = xs.p + xs.r * w.tc[hc_n];
+    }
+    q.born = fid;
+    q.seen = fid;
+    let mut disp = 0.0;
+    if hc_n >= 2 {
+        // (its observations in the primary cameras: the anchor (RGB=1: the left SLAM camera, next to the RGB camera;
+        // the estimator hosts the point there) is required, the partner gives the distance)
+        let a = o.aux[hc_n];
+        let mut scr = Cnt::default();
+        match v.stereo_init_c(q, a.anchor, &mut scr) {
+            Some((ob, _)) => nc.so = Some(ob),
+            None => {
+                if a.host < 2 {
+                    nc.st = 2;
+                    return (nc, ncorn);
+                }
+            }
+        }
+        if a.partner >= 0 {
+            if let Some((ob, d)) = v.stereo_init_c(q, a.partner as usize, &mut scr) {
+                nc.so2 = Some(ob);
+                disp = d;
+                q.stereo = true;
+            }
+        }
+    } else if o.stereo != 0 {
+        if let Some((ob, d)) = v.stereo_init(q, &mut nc.cn) {
+            nc.so = Some(ob);
+            disp = d;
+            q.stereo = true;
+        }
+    }
+    q.cls = if q.stereo {
+        if disp >= o.near_d {
+            0
+        } else {
+            1
+        }
+    } else {
+        2
+    };
+    nc.st = 3;
+    (nc, ncorn)
 }
 
 fn is_far(pt: &BTreeMap<i32, Pt>, id: i32, q: &PPt, now: i32) -> bool {
@@ -586,12 +934,66 @@ fn cell_of(px: &V2, cell: i32, cw: i32, ch: i32) -> usize {
     (cy * cw + cx) as usize
 }
 
+/// (HISTREHOST) the consensus of the re-hosted kept points found in a frame, group by group (a group: the keyframe the
+/// points were kept in; `offs`: index, group, offset aligned - predicted): a group of at least `n_min` points keeps
+/// those within `cons` px of its median offset (the median as for the points of the keyrigs), a smaller group none.
+/// The indices kept, the number of groups with a consensus.
+pub(super) fn group_consensus(offs: &[(usize, i32, V2)], n_min: i32, cons: Real) -> (Vec<usize>, i64) {
+    let mut grp: BTreeMap<i32, Vec<(usize, V2)>> = BTreeMap::new();
+    for &(i, g, d) in offs {
+        grp.entry(g).or_default().push((i, d));
+    }
+    let (mut kept, mut ng) = (Vec::new(), 0i64);
+    for v in grp.values() {
+        if (v.len() as i32) < n_min || v.is_empty() {
+            continue;
+        }
+        let med = |k: usize| -> Real {
+            let mut s: Vec<Real> = v.iter().map(|o| o.1[k]).collect();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            s[s.len() / 2]
+        };
+        let m = V2::new(med(0), med(1));
+        kept.extend(v.iter().filter(|(_, d)| (d - m).norm() <= cons).map(|(i, _)| *i));
+        ng += 1;
+    }
+    (kept, ng)
+}
+
+/// `last_fr` of a point that becomes dormant (last seen in `seen`): with REACQ as without PHRETRY (HIST: `seen`, the
+/// estimator's keyrig logic decides; otherwise `seen` + GAPMAX); without REACQ (dormant only for the retry) `seen`,
+/// what dropping it would have set. PHRETRY does not change `last_fr`: it also decides when the estimator processes
+/// the point's old observations (slide.rs, EARLY) and when it may keep it for a keyrig (hist.rs `hist_mark`, which
+/// the anchoring and the adoption of keyrigs follow); the point is held through the retry window by the estimator's
+/// removal test alone (`Photo::is_rt`, slide.rs `gone_pt`)
+pub(super) fn rt_lost(o: &Opts, hist: bool, seen: i32) -> i32 {
+    if o.reacq == 0 {
+        seen
+    } else if hist {
+        seen
+    } else {
+        seen + o.gap_max
+    }
+}
+
+/// (PHRETRY) the bin of a find by frames since the loss: 1, 2, 3-4, 5-8, more
+pub(super) fn rt_age_bin(age: i32) -> usize {
+    match age {
+        i32::MIN..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
+}
+
 impl Photo {
     /// `photoTrack`: observations of the new frame f (state after the inertial prediction; not yet in the window),
     /// appended to obs
     pub(crate) fn track(&mut self, w: &Win, pt: &BTreeMap<i32, Pt>, dead: &BTreeSet<i32>, last_fr: &mut Vec<i32>, f: &Fr, obs: &mut Vec<Ob>) {
         let _tic = Tic::new("p:photo");
         self.re_now.clear();
+        self.rn.now.clear();
         self.have = false;
         if self.mode == 2 {
             obs.clear();
@@ -607,7 +1009,7 @@ impl Photo {
         let tp = Tic::new("p:photo:load");
         let mut have_best = false;
         let (mut cell_b, mut cell_b1): (Vec<Cand>, Vec<Cand>) = (Vec::new(), Vec::new());
-        let n_img: usize = if o.stereo != 0 || o.cams > 1 || o.xfollow || o.reacq != 0 { 2 } else { 1 };
+        let n_img: usize = if o.stereo != 0 || o.cams > 1 || o.xfollow || o.reacq != 0 || o.rt_n > 0 { 2 } else { 1 };
         let gpu = self.on_gpu();
         // (auxiliary cameras) the record of each one's stream that goes with this frame (-1: none), pyramids, cells
         let auxc: Vec<usize> = if gpu { Vec::new() } else { o.auxc[..o.naux].to_vec() };
@@ -717,6 +1119,9 @@ impl Photo {
             }
         }
         self.have = true;
+        for c in 0..n_img {
+            self.cur_fid[c] = f.id;
+        }
         let tp = Tic::new("p:photo:track");
         let x = &f.x;
         let dl = w.dense_delta();
@@ -763,14 +1168,26 @@ impl Photo {
             let mut tr: Vec<Tr> = Vec::with_capacity(self.pp.len());
             let mut qs: Vec<&PPt> = Vec::with_capacity(self.pp.len());
             for (&id, q) in &self.pp {
-                let mut t = Tr { id, st: 0, pc: 0, reacq: false, px: V2::zeros(), obs: Vec::new(), st1: false, known: false, has_rows: false, p: V3::zeros(), w: 0.0, cn: Cnt::default(), xcam: 0, tried2: 0, n2: [[0; 3]; crate::MAXCAM] };
+                let mut t = Tr { id, st: 0, pc: 0, reacq: false, px: V2::zeros(), obs: Vec::new(), st1: false, known: false, has_rows: false, p: V3::zeros(), w: 0.0, cn: Cnt::default(), xcam: 0, tried2: 0, n2: [[0; 3]; crate::MAXCAM], zh: Real::NAN, rt: false, rtc: [0; 3], grp: -1, px1: V2::zeros(), hh: false, kr: false, idu: false, idp: IdPend::NONE, idr: None, idf: false, retire: false, idc: [0; 9] };
                 match pt.get(&id) {
                     Some(p) if !dead.contains(&id) => {
-                        if q.dorm {
+                        t.kr = p.hh >= 0 || p.rk >= 0;
+                        if q.dorm && q.rt && o.rt_n > 0 && f.id - q.lost_fr >= 1 && f.id - q.lost_fr <= o.rt_n {
+                            // (PHRETRY) in its retry window: tried wherever the estimator puts it now
+                            let (pw, ww) = ph_world(w, p, &ph_value(w, p, &dl));
+                            t.p = pw;
+                            t.w = ww;
+                            t.st = if ww > 1e-4 { 7 } else { 6 };
+                        } else if q.dorm {
                             // (HIST) kept as long as the estimator keeps the point; looked for when a keyrig hosts it
                             let hk = w.hist.o.on && (p.keep || p.hh >= 0);
                             t.st = if !hk && f.id - q.seen > o.gap_max { 0 } else { 6 };
-                            let try2 = if w.hist.o.on { p.hh >= 0 && p.refs.is_empty() && f.id - q.lost_fr >= o.re_min_age2.max(w.hist.o.gap_min) } else { (o.reacq & 2) != 0 && f.id - q.lost_fr >= o.re_min_age2 };
+                            // (HISTREHOST: and the re-hosted kept points, `rk`)
+                            let try2 = if w.hist.o.on { (p.hh >= 0 || p.rk >= 0) && p.refs.is_empty() && f.id - q.lost_fr >= o.re_min_age2.max(w.hist.o.gap_min) } else { (o.reacq & 2) != 0 && f.id - q.lost_fr >= o.re_min_age2 };
+                            if p.hh < 0 {
+                                t.grp = p.rk;
+                            }
+                            t.hh = p.hh >= 0 && p.rk < 0;
                             if t.st == 6 && try2 {
                                 // REACQ=2: where the estimator puts it now, if it is seen from about the direction
                                 // and distance of its template
@@ -825,6 +1242,35 @@ impl Photo {
             }
             tr.par_iter_mut().zip(qs.par_iter()).with_min_len(8).for_each(|(t, &q)| {
                 if gpu {
+                    return;
+                }
+                if t.st == 7 {
+                    // (PHRETRY) lost a few frames ago: the plain alignment from its predicted place with the limits of
+                    // a tracked point, host camera first; accepted near the prediction
+                    t.st = 6;
+                    t.rtc[0] += 1;
+                    for a in 0..n_img {
+                        let c = if q.hc >= 2 {
+                            a
+                        } else if a == 1 {
+                            1 - q.hc
+                        } else {
+                            q.hc
+                        };
+                        if let Ok((ob, px, _, d)) = v.obs_zd(x, f.id, t.id, q, &t.p, t.w, c, false, &mut t.cn) {
+                            t.rtc[1] += 1;
+                            if d <= o.rt_d {
+                                t.obs.push(ob);
+                                t.px = px;
+                                t.st = 3;
+                                t.pc = c;
+                                t.reacq = true;
+                                t.rt = true;
+                                break;
+                            }
+                            t.rtc[2] += 1;
+                        }
+                    }
                     return;
                 }
                 if t.st == 5 {
@@ -886,7 +1332,7 @@ impl Photo {
                     }
                     return;
                 }
-                match v.obs(x, f.id, t.id, q, &t.p, t.w, hc, true, &mut t.cn) {
+                match v.obs_z(x, f.id, t.id, q, &t.p, t.w, hc, true, &mut t.cn) {
                     Err(_) => {
                         // out of its host camera's view: the other camera may see it now (only points whose depth
                         // is known)
@@ -901,14 +1347,16 @@ impl Photo {
                             }
                         }
                     }
-                    Ok((ob, px)) => {
+                    Ok((ob, px, zh)) => {
                         t.obs.push(ob);
                         t.px = px;
                         t.st = 3;
+                        t.zh = zh;
                         if o.stereo != 0 {
-                            if let Ok((ob, _)) = v.obs(x, f.id, t.id, q, &t.p, t.w, 1 - hc, true, &mut t.cn) {
+                            if let Ok((ob, p1)) = v.obs(x, f.id, t.id, q, &t.p, t.w, 1 - hc, true, &mut t.cn) {
                                 t.obs.push(ob);
                                 t.st1 = true;
+                                t.px1 = p1;
                             }
                         }
                         // (a point of a primary camera followed into the auxiliary cameras' images, once its
@@ -925,20 +1373,100 @@ impl Photo {
                     }
                 }
             });
+            if w.hist.o.id && !gpu {
+                // (HISTID) a dormant point of a keyrig that the plain alignment did not find in this frame: its
+                // alignment started at the pixel of a live point born after its loss and tracked in this frame near
+                // its prediction; a pair that passes in HISTIDN consecutive frames counts as a find (the consensus
+                // below decides)
+                let _ti = Tic::new("p:trk:histid");
+                let ho = w.hist.o;
+                // the live points of the frame (ordinary photometric points of the primary cameras), in id order
+                let mut live: Vec<IdLive> = Vec::new();
+                for (t, q) in tr.iter().zip(qs.iter()) {
+                    if t.st == 3 && !t.reacq && !t.rt && !t.kr && q.hc < 2 && t.pc < 2 {
+                        live.push(IdLive { c: t.pc, px: t.px, id: t.id, born: q.born });
+                        if t.st1 {
+                            live.push(IdLive { c: 1 - q.hc, px: t.px1, id: t.id, born: q.born });
+                        }
+                    }
+                }
+                tr.par_iter_mut().zip(qs.par_iter()).with_min_len(8).for_each(|(t, &q)| {
+                    if !(t.hh && t.tried2 > 0 && t.st == 6) {
+                        return;
+                    }
+                    let mut pred = [None; 2];
+                    for (c, pc) in pred.iter_mut().enumerate().take(n_img) {
+                        *pc = v.proj(x, c, &t.p, t.w);
+                    }
+                    let cands = id_cands(&pred, &live, q.lost_fr, ho.id_r);
+                    t.idc[0] += cands.len() as i64;
+                    let mut hit: Option<IdHit> = None;
+                    for &(_, k) in cands.iter().take(ho.id_k) {
+                        let b = &live[k];
+                        t.idc[1] += 1;
+                        let mut scr = Cnt::default();
+                        match v_re.obs_at(x, f.id, t.id, q, &t.p, t.w, b.c, false, &mut scr, Some(b.px)) {
+                            Ok((ob, pa, z, db)) => {
+                                if db <= ho.id_d {
+                                    t.idc[2] += 1;
+                                    let off = pa - pred[b.c].unwrap();
+                                    hit = Some(IdHit { b: b.id, c: b.c, ob, px: pa, z, off, db, gap: f.id - q.lost_fr, n: 0 });
+                                    break;
+                                }
+                                t.idc[8] += 1;
+                            }
+                            Err(k) => t.idc[3 + k.min(4)] += 1,
+                        }
+                    }
+                    let (np, reached) = id_step(&q.idp, f.id, hit.as_ref().map(|h| (h.b, h.c, h.off)), ho.id_n, ho.id_s);
+                    t.idu = true;
+                    t.idp = np;
+                    if reached {
+                        t.idr = hit.map(|h| IdHit { n: np.n, ..h });
+                    }
+                });
+                // one live point for one dormant point: the nearest aligned pixel wins
+                let hits: Vec<(usize, i32, Real)> = tr.iter().enumerate().filter_map(|(i, t)| t.idr.as_ref().map(|h| (i, h.b, h.db))).collect();
+                let win = id_resolve(&hits);
+                self.hi_stat[3] += hits.len() as i64;
+                for (k, &(i, _, _)) in hits.iter().enumerate() {
+                    if !win[k] {
+                        self.hi_stat[4] += 1;
+                        continue;
+                    }
+                    let t = &mut tr[i];
+                    let h = t.idr.as_ref().unwrap();
+                    t.obs = vec![h.ob.clone()];
+                    t.px = h.px;
+                    t.pc = h.c;
+                    t.st = 3;
+                    t.reacq = true;
+                    t.idf = true;
+                }
+            }
             drop(qs);
             if w.hist.o.on {
                 // (HIST) consensus of the points of keyrigs found in this frame: their offsets from the predictions
                 // agree (a heading error moves them together); too few, or off the median: not found
                 let mut offs: Vec<(usize, V2)> = Vec::new();
+                // (HISTREHOST: the re-hosted kept points by groups of their own, `group_consensus`)
+                let mut offr: Vec<(usize, i32, V2)> = Vec::new();
+                // (PHRETRY: the points found by the retry are not part of it)
                 for (i, t) in tr.iter().enumerate() {
-                    if t.reacq {
+                    if t.reacq && !t.rt {
                         if let Some(pr) = v.proj(x, t.pc, &t.p, t.w) {
-                            offs.push((i, t.px - pr));
+                            if t.grp >= 0 {
+                                offr.push((i, t.grp, t.px - pr));
+                            } else {
+                                offs.push((i, t.px - pr));
+                            }
                         }
                     }
                 }
-                let n_found = tr.iter().filter(|t| t.reacq).count();
+                // (HISTID: the finds by identification take part in the same consensus; counted apart)
+                let n_found = tr.iter().filter(|t| t.reacq && !t.rt && t.grp < 0 && !t.idf).count();
                 let mut ok = vec![false; tr.len()];
+                let mut m_off: Option<V2> = None;
                 if offs.len() as i32 >= w.hist.o.n_min {
                     let med = |k: usize| -> Real {
                         let mut s: Vec<Real> = offs.iter().map(|o| o.1[k]).collect();
@@ -946,46 +1474,146 @@ impl Photo {
                         s[s.len() / 2]
                     };
                     let m = V2::new(med(0), med(1));
+                    m_off = Some(m);
                     for (i, d) in &offs {
                         ok[*i] = (d - m).norm() <= w.hist.o.cons;
                     }
                     self.hk_stat[2] += 1;
                     self.hk_off += f64::from(m.norm());
                 }
-                let mut n_ok = 0;
+                if w.hist.o.rehost {
+                    let (kept, ng) = group_consensus(&offr, w.hist.o.n_min, w.hist.o.cons);
+                    for i in kept {
+                        ok[i] = true;
+                    }
+                    self.hr_stat[1] += tr.iter().filter(|t| t.reacq && !t.rt && t.grp >= 0).count() as i64;
+                    self.hr_stat[3] += ng;
+                }
+                let (mut n_ok, mut n_okr) = (0, 0);
                 for (i, t) in tr.iter_mut().enumerate() {
+                    if t.rt {
+                        continue;
+                    }
                     if t.reacq && !ok[i] {
                         t.reacq = false;
                         t.obs.clear();
                         t.st = 6;
                     }
-                    n_ok += t.reacq as i64;
+                    if t.grp >= 0 {
+                        n_okr += t.reacq as i64;
+                    } else {
+                        n_ok += (t.reacq && !t.idf) as i64;
+                    }
                 }
                 self.hk_stat[0] += n_found as i64;
                 self.hk_stat[1] += n_ok;
+                self.hr_stat[2] += n_okr;
+                if w.hist.o.id {
+                    // (HISTID) an identification accepted by the consensus: the live point is retired in this frame;
+                    // refused: too few finds in the frame for a consensus, or off its median
+                    let mut gone: Vec<i32> = Vec::new();
+                    for t in tr.iter().filter(|t| t.idf) {
+                        let h = t.idr.as_ref().unwrap();
+                        let res = if t.reacq {
+                            self.hi_stat[5] += 1;
+                            self.hi_off += f64::from(h.off.norm());
+                            gone.push(h.b);
+                            1
+                        } else if m_off.is_none() {
+                            self.hi_stat[7] += 1;
+                            0
+                        } else {
+                            self.hi_stat[8] += 1;
+                            2
+                        };
+                        if let Some(l) = self.hi_log.as_mut() {
+                            use std::io::Write;
+                            // frame, dormant point, live point, camera, frames since the loss, consecutive frames,
+                            // correlation, offset from the prediction (x y), distance from the live point's pixel,
+                            // outcome (1 identified, 0 too few finds for a consensus, 2 off the median), finds in the
+                            // consensus, its median offset (x y; 0 0 without one)
+                            let mo = m_off.unwrap_or(V2::zeros());
+                            let _ = writeln!(l, "{} {} {} {} {} {} {} {} {} {} {} {} {} {}", f.id, t.id, h.b, h.c, h.gap, h.n, g6(h.z), g6(h.off.x), g6(h.off.y), g6(h.db), res, offs.len(), g6(mo.x), g6(mo.y));
+                        }
+                    }
+                    for b in gone {
+                        if let Ok(j) = tr.binary_search_by_key(&b, |t| t.id) {
+                            tr[j].retire = true;
+                        }
+                    }
+                }
             }
             let _tm = Tic::new("p:trk:merge");
             for t in tr.iter_mut() {
                 self.add(&t.cn);
                 self.xcam += t.xcam;
                 self.re_stat2[0] += t.tried2;
+                if t.grp >= 0 {
+                    self.hr_stat[0] += t.tried2;
+                }
+                if o.rt_n > 0 {
+                    for k in 0..3 {
+                        self.rt_stat[2 + k] += t.rtc[k];
+                    }
+                    if t.st != 3 {
+                        if let Some(q) = self.pp.get_mut(&t.id) {
+                            if q.dorm && q.rt && f.id - q.lost_fr >= o.rt_n {
+                                // (PHRETRY) the window is over, not found: from here on as without the switch (the
+                                // estimator may let it go; without REACQ the template goes)
+                                q.rt = false;
+                                self.rt_stat[8] += 1;
+                                if o.reacq == 0 && t.st == 6 {
+                                    self.drop_pt(last_fr, t.id);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                if t.idu || t.retire {
+                    // (HISTID) the pending identification of a dormant point; a live point identified with one goes
+                    // as a lost point that is not kept goes (no observation in this frame, not kept for a keyrig)
+                    for k in 0..3 {
+                        self.hi_stat[k] += t.idc[k];
+                    }
+                    for k in 0..6 {
+                        self.hi_fail[k] += t.idc[3 + k];
+                    }
+                    if let Some(q) = self.pp.get_mut(&t.id) {
+                        q.idp = t.idp;
+                    }
+                    if t.retire {
+                        self.hi_stat[6] += 1;
+                        self.drop_pt(last_fr, t.id);
+                        continue;
+                    }
+                }
                 if t.st == 6 {
                     continue;
                 }
                 if t.st != 3 {
                     self.why[5] += (t.st == 0) as i64;
                     self.stat[1] += 1;
-                    if t.st == 4 && o.reacq != 0 && t.has_rows && t.w > 1e-4 {
+                    // (SEMSHORT) a labelled point is never made dormant: its template goes
+                    let short_lab = t.st == 4 && (o.reacq != 0 || o.rt_n > 0) && t.has_rows && t.w > 1e-4 && self.short_has(t.id);
+                    if short_lab {
+                        self.sem.as_mut().unwrap().short.n_nodorm += 1;
+                    }
+                    if t.st == 4 && (o.reacq != 0 || o.rt_n > 0) && t.has_rows && t.w > 1e-4 && !short_lab {
                         // the estimator knows where it is: kept, to be found again
                         let q = self.pp.get_mut(&t.id).unwrap();
                         q.dorm = true;
                         q.lost_fr = f.id;
                         q.hd = (t.p / t.w - q.ph).norm();
                         // (HIST: the estimator decides whether it keeps the point; the template stays while it does)
-                        last_fr[t.id as usize] = if w.hist.o.on { q.seen } else { q.seen + o.gap_max };
-                        self.re_stat[0] += 1;
+                        // (PHRETRY: the estimator holds it through the retry window, `is_rt`)
+                        last_fr[t.id as usize] = rt_lost(&o, w.hist.o.on, q.seen);
+                        q.rt = o.rt_n > 0;
+                        self.rt_stat[0] += q.rt as i64;
+                        self.re_stat[0] += (o.reacq != 0) as i64;
                         continue;
                     }
+                    self.rt_stat[1] += (o.rt_n > 0 && t.st == 4) as i64;
                     self.drop_pt(last_fr, t.id);
                     continue;
                 }
@@ -994,14 +1622,39 @@ impl Photo {
                     q.dorm = false;
                     last_fr[t.id as usize] = i32::MAX;
                     self.re_now.insert(t.id);
-                    self.re_stat2[1] += 1;
-                    self.re_stat2[2] += (t.pc != q.hc) as i64;
-                    for ob in t.obs.iter_mut() {
-                        ob.w = o.re_w;
+                    if t.rt {
+                        // (PHRETRY) found by the retry: the normal weight (and the direction weight of PHW2)
+                        q.rt = false;
+                        q.nrt += 1;
+                        self.rt_stat[5] += 1;
+                        self.rt_stat[6] += (t.pc != q.hc) as i64;
+                        self.rt_stat[7] += (q.nrt == 2) as i64;
+                        self.rt_age[rt_age_bin(f.id - q.lost_fr)] += 1;
+                        for ob in t.obs.iter_mut() {
+                            ob.w = o.rt_w;
+                        }
+                    } else {
+                        if !t.idf {
+                            self.re_stat2[1] += 1;
+                            self.re_stat2[2] += (t.pc != q.hc) as i64;
+                        }
+                        for ob in t.obs.iter_mut() {
+                            ob.w = o.re_w;
+                        }
+                        if t.hh {
+                            // (HIST) a point of a keyrig found: by frames since its loss, by plain alignment or by
+                            // identification (HISTID)
+                            self.hi_gap[t.idf as usize][id_gap_bin(f.id - q.lost_fr)] += 1;
+                            q.idp = IdPend::NONE;
+                        }
                     }
                 }
                 obs.extend_from_slice(&t.obs);
                 q.seen = f.id;
+                if self.rn.on && !t.reacq && t.pc == q.hc && t.zh.is_finite() {
+                    // (PHRENEW) aligned in its template's camera: a candidate of renew::after once the frame is solved
+                    self.rn.now.push((t.id, t.px, t.zh));
+                }
                 for &c in &o.auxc[..o.naux] {
                     for k in 0..3 {
                         n2[c][k] += t.n2[c][k];
@@ -1089,6 +1742,53 @@ impl Photo {
                 hosts.push(c);
             }
         }
+        // (SEMSHORT, sem.rs) the labels of a map frame, the cuts of this frame, their successors: made before the new
+        // points, from this frame's image at the cut point's pixel; a successor takes its cut point's place, so it is not
+        // counted against the number wanted nor the far / mono caps, and no occupancy or corner test refuses it
+        let nobs0 = obs.len();
+        let short = self.short_on();
+        if short {
+            let sp = self.short_cuts(w, pt, dead, last_fr, f.id, f.t, obs);
+            if !sp.is_empty() {
+                let rn_on = self.rn.on;
+                let res: Vec<(i32, usize, V2, Option<(Nc, bool)>)> = {
+                    let v = View { o: &self.o, kb: &self.kb, pat: &self.pat, cur: &self.cur, w, sh: w.pls_frsh(f), xs: if self.o.xblur || rn_on { w.xb_frsh(f) } else { None }, kba: &self.kba, cura: &self.cura, ha: havea, rsv: rsv.clone() };
+                    sp.iter().map(|&(old, c, u)| (old, c, u, if c < n_img { Some(new_cand(&v, x, w, f.id, c, rn_on, u, false)) } else { None })).collect()
+                };
+                for (old, c, u, r) in res {
+                    if let Some((nc, _)) = r.as_ref() {
+                        for k in 0..5 {
+                            self.si[k] += nc.cn.si[k];
+                        }
+                    }
+                    match r {
+                        Some((nc, nk)) if nc.st == 3 => {
+                            let q = nc.q;
+                            let id = last_fr.len() as i32;
+                            last_fr.push(i32::MAX);
+                            obs.push(Ob { id, cam: c, z: nc.z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None });
+                            if let Some(mut ob) = nc.so {
+                                ob.id = id;
+                                obs.push(ob);
+                            }
+                            if c == 0 || o.cams > 1 {
+                                let ci = cell_of(&q.u, o.cell, cw, ch);
+                                if c == 1 {
+                                    occ1[ci] = 1;
+                                } else {
+                                    occ[ci] = 1;
+                                }
+                            }
+                            self.stat[3] += q.stereo as i64;
+                            self.stat[2] += 1;
+                            self.pp.insert(id, q);
+                            self.short_succ(Some(id), old, f.id, c, &u, nk);
+                        }
+                        _ => self.short_succ(None, old, f.id, c, &u, false),
+                    }
+                }
+            }
+        }
         for hc_n in hosts {
             // host camera of the new points
             let mut want = if hc_n >= 2 {
@@ -1115,7 +1815,7 @@ impl Photo {
                 // GPU path: the cells computed on the device at load
                 cand_g = Some(candidates(&g.cells(hc_n), occ_h));
             }
-            let cand = if hc_n >= 2 {
+            let mut cand = if hc_n >= 2 {
                 let a = o.aux[hc_n];
                 let mut cd = if !cell_ba[hc_n].is_empty() {
                     candidates(&cell_ba[hc_n], occ_h)
@@ -1140,6 +1840,24 @@ impl Photo {
             } else {
                 candidates(&cell_best(&self.cur[hc_n][0], o.cell, o.grad, self.kb[hc_n].cx, self.kb[hc_n].cy, o.max_r, 14, o.block_thr), occ_h)
             };
+            if hc_n < 2 {
+                // (SEMMASK, sem.rs) a frame with a label map of this camera: no new point in a cell of a killed class
+                // (SEMDELAY, SEMLIVE: none refused; the map arrives later)
+                if let Some(s) = self.sem.as_mut().filter(|s| s.delay.n == 0 && s.live.is_none()) {
+                    if let Some(r) = s.find(f.t, hc_n) {
+                        let (n0, mut nin) = (cand.len(), 0i64);
+                        cand.retain(|c| match s.refusal(r, f64::from(c.x), f64::from(c.y)) {
+                            0 => true,
+                            k => {
+                                nin += (k == 2) as i64;
+                                false
+                            }
+                        });
+                        s.cand_refused += (n0 - cand.len()) as i64;
+                        s.sky.cand_in += nin;
+                    }
+                }
+            }
             // even spread: round robin over coarse blocks, strongest candidate of each block first
             let b = 4 * o.cell;
             let (bw, bh) = if hc_n >= 2 { (geo[hc_n].0 / b + 1, geo[hc_n].1 / b + 1) } else { (wi / b + 1, hi / b + 1) };
@@ -1165,7 +1883,9 @@ impl Photo {
             // The checks of a candidate (template, corner test, stereo search) do not depend on the other candidates:
             // they are evaluated in parallel for a batch, then the batch is consumed in order exactly as a serial
             // loop would.
-            let v = View { o: &self.o, kb: &self.kb, pat: &self.pat, cur: &self.cur, w, sh: w.pls_frsh(f), xs: if self.o.xblur { w.xb_frsh(f) } else { None }, kba: &self.kba, cura: &self.cura, ha: havea, rsv: rsv.clone() };
+            // (PHRENEW: the smear of the template's frame is needed also without PHXBLUR)
+            let rn_on = self.rn.on;
+            let v = View { o: &self.o, kb: &self.kb, pat: &self.pat, cur: &self.cur, w, sh: w.pls_frsh(f), xs: if self.o.xblur || rn_on { w.xb_frsh(f) } else { None }, kba: &self.kba, cura: &self.cura, ha: havea, rsv: rsv.clone() };
             let mut pos = 0usize;
             // (CAM<k>_TRY, RGBTRY: the candidates of an auxiliary camera tried in a frame are limited)
             let pos_max = if hc_n >= 2 && o.aux[hc_n].try_ > 0 { seq.len().min(o.aux[hc_n].try_ as usize) } else { seq.len() };
@@ -1184,108 +1904,7 @@ impl Photo {
                     seq[pos..pos + nb]
                     .par_iter()
                     .with_min_len(2)
-                    .map(|c| {
-                        let mut nc = Nc { q: PPt::default(), st: 0, so: None, z: V2::zeros(), cn: Cnt::default(), so2: None };
-                        let q = &mut nc.q;
-                        q.u = V2::new(c.x as Real, c.y as Real);
-                        q.hc = hc_n;
-                        match make_template(v.curc(hc_n), v.pat, &q.u) {
-                            Some(t) => q.t = t,
-                            None => return nc,
-                        }
-                        if o.xblur && hc_n < 2 {
-                            // (PHXBLUR) the patch with margin and the host's smear (none at the border: plain alignment)
-                            if let (Some(tm), Some(vh)) = (make_patch(&v.curc(hc_n)[0], &q.u, v.pat.r + o.xb_m), v.smear(hc_n, &q.u)) {
-                                q.tm = tm;
-                                q.vh = vh;
-                            }
-                        }
-                        if o.corn > 0.0 {
-                            // corner-like points only: both directions of the patch gradient carry information
-                            let li = match linearize_at(&v.curc(hc_n)[0], v.pat, &q.t[0], &M2::identity(), &q.u) {
-                                Some(li) => li,
-                                None => return nc,
-                            };
-                            let (lam, _) = eig2(&li.h);
-                            if lam[0] < o.corn * lam[1] || lam[0] < o.floor * v.pat.off.len() as Real {
-                                nc.st = 1;
-                                return nc;
-                            }
-                        }
-                        q.ray[0] = v.kbc(hc_n).unproj(&q.u);
-                        if o.hor_el > -90.0 {
-                            let dw = x.r * (w.rc[hc_n] * q.ray[0]);
-                            if dw.z > (o.hor_el * crate::consts::PI / 180.0).sin() * dw.norm() {
-                                return nc;
-                            }
-                        }
-                        match v.to_est(&q.u, hc_n) {
-                            Some(z) => nc.z = z,
-                            None => return nc,
-                        }
-                        q.ray[1] = v.kbc(hc_n).unproj(&(q.u + V2::new(PHD, 0.0)));
-                        q.ray[2] = v.kbc(hc_n).unproj(&(q.u + V2::new(0.0, PHD)));
-                        q.rh = x.r * w.rc[hc_n];
-                        q.ph = x.p + x.r * w.tc[hc_n];
-                        if hc_n >= 2 {
-                            // (an auxiliary camera with a time model: at the row time of the host pixel)
-                            if let Some(rv) = v.rv(hc_n) {
-                                q.dh = rv.tau(q.u.y);
-                                let xs = rv.nav(x, q.dh);
-                                q.rh = xs.r * w.rc[hc_n];
-                                q.ph = xs.p + xs.r * w.tc[hc_n];
-                            }
-                        } else if let Some(sh) = v.sh.as_ref() {
-                            // (PLS) the host camera at the row time of the host pixel
-                            q.dh = w.pls_d_px(sh, hc_n, &q.u, v.sh_speed(hc_n, &q.ray[0], &q.u));
-                            let xs = sh.nav(x, q.dh);
-                            q.rh = xs.r * w.rc[hc_n];
-                            q.ph = xs.p + xs.r * w.tc[hc_n];
-                        }
-                        q.born = f.id;
-                        q.seen = f.id;
-                        let mut disp = 0.0;
-                        if hc_n >= 2 {
-                            // (its observations in the primary cameras: the anchor (RGB=1: the left SLAM camera,
-                            // next to the RGB camera; the estimator hosts the point there) is required, the partner
-                            // gives the distance)
-                            let a = o.aux[hc_n];
-                            let mut scr = Cnt::default();
-                            match v.stereo_init_c(q, a.anchor, &mut scr) {
-                                Some((ob, _)) => nc.so = Some(ob),
-                                None => {
-                                    if a.host < 2 {
-                                        nc.st = 2;
-                                        return nc;
-                                    }
-                                }
-                            }
-                            if a.partner >= 0 {
-                                if let Some((ob, d)) = v.stereo_init_c(q, a.partner as usize, &mut scr) {
-                                    nc.so2 = Some(ob);
-                                    disp = d;
-                                    q.stereo = true;
-                                }
-                            }
-                        } else if o.stereo != 0 {
-                            if let Some((ob, d)) = v.stereo_init(q, &mut nc.cn) {
-                                nc.so = Some(ob);
-                                disp = d;
-                                q.stereo = true;
-                            }
-                        }
-                        q.cls = if q.stereo {
-                            if disp >= o.near_d {
-                                0
-                            } else {
-                                1
-                            }
-                        } else {
-                            2
-                        };
-                        nc.st = 3;
-                        nc
-                    })
+                    .map(|c| new_cand(&v, x, w, f.id, hc_n, rn_on, V2::new(c.x as Real, c.y as Real), true).0)
                     .collect()
                 };
                 pos += nb;
@@ -1331,7 +1950,7 @@ impl Photo {
                         // the auxiliary camera's observation first: a rolling-shutter host when it has a time model)
                         let a = o.aux[hc_n];
                         let rf = rsv[hc_n].as_ref().map_or(crate::timing::NORS, |rv| rv.rf(q.u.y));
-                        let ob2 = Ob { id, cam: hc_n, z: nc.z, w: o.w * a.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: -1 };
+                        let ob2 = Ob { id, cam: hc_n, z: nc.z, w: o.w * a.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: -1, wm: None };
                         if a.host >= 1 {
                             obs.push(ob2);
                         }
@@ -1348,7 +1967,7 @@ impl Photo {
                         }
                         n_newa[hc_n] += 1;
                     } else {
-                        obs.push(Ob { id, cam: hc_n, z: nc.z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 });
+                        obs.push(Ob { id, cam: hc_n, z: nc.z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None });
                         if let Some(mut ob) = nc.so {
                             ob.id = id;
                             obs.push(ob);
@@ -1372,6 +1991,10 @@ impl Photo {
             }
         }
         drop(tp);
+        if short {
+            // (SEMSHORT) the new points of a map frame are labelled as the live ones
+            self.short_label_new(w, dead, f.id, f.t, &obs[nobs0..]);
+        }
         for &c in &o.auxc[..o.naux] {
             // (auxiliary cameras) statistics
             let r = &mut self.stata[c];
@@ -1448,6 +2071,27 @@ impl Photo {
                     self.hk_stat[2],
                     g6(self.hk_off / self.hk_stat[2].max(1) as f64)
                 ));
+            }
+            if w.hist.o.on {
+                let hs = |b: &[i64; 6]| format!("<10 {}, 10-19 {}, 20-49 {}, 50-99 {}, 100-299 {}, >=300 {}", b[0], b[1], b[2], b[3], b[4], b[5]);
+                line.push_str(&format!(" | finds of points of keyrigs by frames since the loss: plain alignment {}", hs(&self.hi_gap[0])));
+                if w.hist.o.id {
+                    let r = &self.hi_stat;
+                    line.push_str(&format!(
+                        "; identification {} | HISTID: pairs {} alignments {} by appearance {} persistent {} (taken by another {}) identified {} (mean offset {} px; refused: too few {}, off the median {}) retired {}",
+                        hs(&self.hi_gap[1]),
+                        r[0],
+                        r[1],
+                        r[2],
+                        r[3],
+                        r[4],
+                        r[5],
+                        g6(self.hi_off / r[5].max(1) as f64),
+                        r[7],
+                        r[8],
+                        r[6]
+                    ));
+                }
             }
             eprintln!("{}", line);
         }
@@ -1676,7 +2320,16 @@ impl Photo {
                     Some(z) => z,
                     None => continue,
                 };
-                obs.push(Ob { id: q.id, cam: c, z, w: o.re_w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 });
+                // (PHW2) the direction weight of the patch
+                let wm = if o.w2 {
+                    match v.w2(&out.h, &p, c) {
+                        Ok(m) => m,
+                        Err(()) => continue,
+                    }
+                } else {
+                    None
+                };
+                obs.push(Ob { id: q.id, cam: c, z, w: o.re_w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm });
                 t.dorm = false;
                 t.seen = f.id;
                 last_fr[q.id as usize] = i32::MAX;
@@ -1702,7 +2355,8 @@ impl Photo {
 /// from the updated prediction; true if any changed
 pub(crate) fn realign(e: &mut Brk) -> bool {
     let _tic = Tic::new("p:photo:realign");
-    let res: Vec<(Option<V2>, Cnt)> = {
+    // (per observation: the new measurement, the pixel and the correlation (PHRENEW), the counts)
+    let res: Vec<(Option<(V2, V2, Real, Option<M2>)>, Cnt)> = {
         let (w, ph, pt) = (&e.w, &e.ph, &e.pt);
         let h = w.fr.back().unwrap();
         let rsv: Vec<Option<crate::timing::RsView>> = (0..crate::MAXCAM).map(|c| if c >= 2 && ph.havea[c] { w.rs_view(h, c, ph.o.aux[c].lev) } else { None }).collect();
@@ -1715,12 +2369,13 @@ pub(crate) fn realign(e: &mut Brk) -> bool {
                 if ob.id < ph.id0 || ph.re_now.contains(&ob.id) {
                     return (None, cn);
                 }
+                // (not the points whose template was taken in this frame)
                 let (q, p) = match (ph.pp.get(&ob.id), pt.get(&ob.id)) {
-                    (Some(q), Some(p)) if q.born != h.id => (q, p),
+                    (Some(q), Some(p)) if q.tpl_fr() != h.id => (q, p),
                     _ => return (None, cn),
                 };
                 let (pw, ww) = ph_world(w, p, &p.f);
-                let z = v.obs(&h.x, h.id, ob.id, q, &pw, ww, ob.cam, true, &mut cn).ok().map(|r| r.0.z);
+                let z = v.obs_z(&h.x, h.id, ob.id, q, &pw, ww, ob.cam, true, &mut cn).ok().map(|r| (r.0.z, r.1, r.2, r.0.wm));
                 (z, cn)
             })
             .collect()
@@ -1732,8 +2387,21 @@ pub(crate) fn realign(e: &mut Brk) -> bool {
     let h = fr.back_mut().unwrap();
     for (k, (z, cn)) in res.iter().enumerate() {
         e.ph.add(cn);
-        if let Some(z) = z {
+        if let Some((z, px, zc, wm)) = z {
+            if e.ph.rn.on {
+                // (PHRENEW) the alignment in the template's camera made again: its pixel and correlation
+                let (id, cam) = (h.obs[k].id, h.obs[k].cam);
+                if e.ph.pp.get(&id).map_or(false, |q| q.hc == cam) {
+                    if let Ok(i) = e.ph.rn.now.binary_search_by_key(&id, |r| r.0) {
+                        e.ph.rn.now[i] = (id, *px, *zc);
+                    }
+                }
+            }
             h.obs[k].z = *z;
+            if e.ph.o.w2 {
+                // (PHW2) the direction weight of the new alignment
+                h.obs[k].wm = *wm;
+            }
             // (camera intrinsics as states: a new measurement made with the factory model)
             xk.intr_set(&ideal, h, k);
             n += 1;
@@ -1750,4 +2418,179 @@ pub(crate) fn realign(e: &mut Brk) -> bool {
     }
     e.ph.realigned += n;
     n > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (HISTREHOST) the consensus by groups: a group below the minimum keeps none; in a group the points within the
+    /// limit of its own median offset stay, whatever the other groups' offsets
+    #[test]
+    fn rehost_group_consensus() {
+        let d = |x: Real, y: Real| V2::new(x, y);
+        let offs = vec![
+            // group 5: five points near (2, -1), one far off
+            (0, 5, d(2.0, -1.0)),
+            (1, 5, d(2.5, -1.2)),
+            (2, 5, d(1.8, -0.7)),
+            (3, 5, d(2.1, -1.1)),
+            (4, 5, d(9.0, 4.0)),
+            (5, 5, d(2.2, -0.9)),
+            // group 9: four points (below the minimum)
+            (6, 9, d(0.0, 0.0)),
+            (7, 9, d(0.1, 0.0)),
+            (8, 9, d(0.0, 0.1)),
+            (9, 9, d(0.1, 0.1)),
+            // group 2: five points near (-6, 3), another median
+            (10, 2, d(-6.0, 3.0)),
+            (11, 2, d(-6.2, 3.1)),
+            (12, 2, d(-5.9, 2.8)),
+            (13, 2, d(-6.1, 3.3)),
+            (14, 2, d(-6.0, 2.9)),
+        ];
+        let (mut kept, ng) = group_consensus(&offs, 5, 3.0);
+        kept.sort();
+        assert_eq!(ng, 2);
+        assert_eq!(kept, vec![0, 1, 2, 3, 5, 10, 11, 12, 13, 14]);
+        // one group of all: the median moves, the far group goes
+        let one: Vec<(usize, i32, V2)> = offs.iter().map(|&(i, _, o)| (i, 0, o)).collect();
+        let (kept, ng) = group_consensus(&one, 5, 3.0);
+        assert_eq!(ng, 1);
+        assert!(!kept.contains(&10) && !kept.contains(&4) && kept.contains(&0) && kept.contains(&6));
+        assert_eq!(group_consensus(&[], 5, 3.0), (Vec::new(), 0));
+        assert_eq!(group_consensus(&offs[..4], 5, 3.0).1, 0);
+    }
+
+    /// (PHRETRY) the life of a point with rows and no raw observation left, lost in frame `lost` (last seen in
+    /// `lost` - 1), not found again: `last_fr` is at every frame what it is without the switch (REACQ: the dormant
+    /// value; without REACQ: last seen, as when the template is dropped); the estimator's removal test (slide.rs
+    /// `gone_pt` and `Photo::is_rt`) spares it at every slide of the window (frames `lost` .. `lost` + n - 1) and
+    /// after the window (the front end clears `rt` at frame `lost` + n) decides exactly as without the switch
+    #[test]
+    fn retry_window_life() {
+        let (seen, lost, id) = (99, 100, 7i32);
+        let mut p = crate::points::Pt::default();
+        p.a = M::zeros(3, 4);
+        for &(reacq, hist) in &[(0, false), (2, false), (2, true), (1, false)] {
+            for &gap in &[30, 3] {
+                let o0 = Opts { reacq, gap_max: gap, ..Opts::default() };
+                // without the switch: REACQ makes it dormant with this `last_fr`; without REACQ it is dropped
+                let today = if reacq != 0 { if hist { seen } else { seen + gap } } else { seen };
+                if reacq != 0 {
+                    assert_eq!(rt_lost(&o0, hist, seen), today);
+                }
+                for &n in &[0, 1, 2, 8, 40] {
+                    let o = Opts { rt_n: n, ..o0 };
+                    let mut ph = Photo { o, ..Photo::default() };
+                    let mut lf = vec![i32::MAX; 10];
+                    // the loss (as in the merge of `track`)
+                    lf[id as usize] = if reacq != 0 || n > 0 { rt_lost(&o, hist, seen) } else { seen };
+                    assert_eq!(lf[id as usize], today);
+                    ph.pp.insert(id, PPt { dorm: true, rt: n > 0, lost_fr: lost, seen, ..PPt::default() });
+                    for back in lost..lost + n + 40 {
+                        if n > 0 && back == lost + n {
+                            // the window's last try failed
+                            ph.pp.get_mut(&id).unwrap().rt = false;
+                        }
+                        let gone = crate::slide::gone_pt(&p, &lf, id, back) && !ph.is_rt(id);
+                        let gone_today = crate::slide::gone_pt(&p, &lf, id, back);
+                        if back < lost + n {
+                            assert!(!gone, "reacq {} hist {} gap {} n {}: let go at {}", reacq, hist, gap, n, back);
+                        } else {
+                            assert_eq!(gone, gone_today, "reacq {} hist {} gap {} n {}: frame {}", reacq, hist, gap, n, back);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retry_age_bins() {
+        let want = [(1, 0), (2, 1), (3, 2), (4, 2), (5, 3), (8, 3), (9, 4), (40, 4)];
+        for &(a, b) in &want {
+            assert_eq!(rt_age_bin(a), b, "age {}", a);
+        }
+    }
+
+    /// (HISTID) candidates: born after the loss, in a camera where the point is predicted, within the radius;
+    /// nearest first, ties by camera and then by the order of the live points
+    #[test]
+    fn histid_candidates() {
+        let l = |c: usize, x: Real, y: Real, id: i32, born: i32| IdLive { c, px: V2::new(x, y), id, born };
+        let live = vec![
+            l(0, 105.0, 100.0, 10, 50), // 5 px, born after the loss
+            l(0, 101.0, 100.0, 11, 40), // 1 px, born before the loss: not a candidate
+            l(0, 100.0, 103.0, 12, 46), // 3 px
+            l(1, 200.0, 203.0, 12, 46), // camera 1, 3 px: tie with the one above, camera 0 first
+            l(0, 125.0, 100.0, 13, 60), // 25 px: outside
+            l(1, 220.0, 200.0, 14, 60), // camera 1, 20 px: on the limit, inside
+            l(0, 100.0, 100.0, 15, 45), // born in the frame of the loss: not a candidate
+        ];
+        let pred = [Some(V2::new(100.0, 100.0)), Some(V2::new(200.0, 200.0))];
+        let c = id_cands(&pred, &live, 45, 20.0);
+        let ks: Vec<usize> = c.iter().map(|x| x.1).collect();
+        assert_eq!(ks, vec![2, 3, 0, 5]);
+        assert!((c[0].0 - 3.0).abs() < 1e-9 && (c[2].0 - 5.0).abs() < 1e-9);
+        // not predicted in camera 1: only camera 0's
+        let c1 = id_cands(&[pred[0], None], &live, 45, 20.0);
+        assert_eq!(c1.iter().map(|x| x.1).collect::<Vec<_>>(), vec![2, 0]);
+        // a single camera (no entry for camera 1)
+        assert_eq!(id_cands(&pred[..1], &live, 45, 20.0).len(), 2);
+        assert!(id_cands(&pred, &[], 45, 20.0).is_empty());
+    }
+
+    /// (HISTID) the persistence: n consecutive frames with the same live point, camera and an offset within s of the
+    /// first frame's; a failed frame, a gap, another live point, another camera or a drifting offset start again
+    #[test]
+    fn histid_persistence() {
+        let o = |x: Real, y: Real| V2::new(x, y);
+        let (n, s) = (3, 2.0);
+        let mut p = IdPend::NONE;
+        let mut r;
+        // three frames with B = 7 in camera 0, offsets within 2 px of the first one's
+        for (k, off) in [o(4.0, 1.0), o(5.0, 2.0), o(5.5, 0.0)].iter().enumerate() {
+            (p, r) = id_step(&p, 10 + k as i32, Some((7, 0, *off)), n, s);
+            assert_eq!(p.n, k as i32 + 1);
+            assert_eq!(r, k == 2);
+            assert_eq!(p.off0, o(4.0, 1.0));
+        }
+        // a fourth frame: still reached (the consensus may have refused the third)
+        (p, r) = id_step(&p, 13, Some((7, 0, o(4.0, 2.5))), n, s);
+        assert!(r && p.n == 4);
+        // offset drifted beyond s from the first one's: starts again from this frame
+        let (q, r2) = id_step(&p, 14, Some((7, 0, o(7.0, 1.0))), n, s);
+        assert!(!r2 && q.n == 1 && q.off0 == o(7.0, 1.0) && q.fr == 14);
+        // another live point (nearer and passing): starts again
+        let (q, r2) = id_step(&p, 14, Some((8, 0, o(4.0, 1.0))), n, s);
+        assert!(!r2 && q.n == 1 && q.b == 8);
+        // another camera
+        let (q, _) = id_step(&p, 14, Some((7, 1, o(4.0, 1.0))), n, s);
+        assert!(q.n == 1 && q.c == 1);
+        // a frame skipped
+        let (q, _) = id_step(&p, 15, Some((7, 0, o(4.0, 1.0))), n, s);
+        assert_eq!(q.n, 1);
+        // nothing passed: reset
+        let (q, r2) = id_step(&p, 14, None, n, s);
+        assert!(!r2 && q == IdPend::NONE);
+        // HISTIDN=1: the first frame suffices
+        assert!(id_step(&IdPend::NONE, 3, Some((1, 0, o(0.0, 0.0))), 1, s).1);
+    }
+
+    /// (HISTID) one live point for one dormant point: the nearest aligned pixel, ties by the smaller index
+    #[test]
+    fn histid_resolve() {
+        let hits = vec![(3, 7, 0.8), (5, 7, 0.4), (6, 9, 1.0), (8, 7, 0.4), (9, 11, 0.2)];
+        assert_eq!(id_resolve(&hits), vec![false, true, true, false, true]);
+        assert!(id_resolve(&[]).is_empty());
+    }
+
+    #[test]
+    fn histid_gap_bins() {
+        let want = [(0, 0), (9, 0), (10, 1), (19, 1), (20, 2), (49, 2), (50, 3), (99, 3), (100, 4), (299, 4), (300, 5), (5000, 5)];
+        for &(g, b) in &want {
+            assert_eq!(id_gap_bin(g), b, "gap {}", g);
+        }
+    }
 }

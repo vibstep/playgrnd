@@ -80,6 +80,9 @@ impl PhGpu {
         if o.reacq != 0 || o.relin > 0 {
             return Err("REACQ and PHRELIN are not on the GPU path of the front end (run without GPU=1 or with GPUSTAGES without photo)".into());
         }
+        if o.rt_n > 0 {
+            return Err("PHRETRY is not on the GPU path of the front end (run without GPU=1 or with GPUSTAGES without photo)".into());
+        }
         let opts = gp::Opts { simd: crate::mat::simd(), sml: o.sml, floor_g: o.floor, su: o.su, sz: o.sz, corn: o.corn };
         let fr = gp::Front::new(o.lev as usize + 1, ph.pat.r, opts).map_err(|e| e.to_string())?;
         let ev = (0..4).map(|_| gp_rt::Event::new()).collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
@@ -299,7 +302,7 @@ impl<'a> View<'a> {
             Some(z) => z,
             None => lost!(1),
         };
-        Ok((Ob { id, cam: c, z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 }, p))
+        Ok((Ob { id, cam: c, z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None }, p))
     }
 
     /// `stereo_init` up to the search: the warp of the patch in the other camera and the places of the search; Err:
@@ -382,7 +385,7 @@ impl<'a> View<'a> {
         cn.si[0] += 1;
         let (pinf, ok) = self.kb[oc].proj(&(r10 * pt.ray[0]));
         let disp = if ok { (p - pinf).norm() } else { 0.0 };
-        Some((Ob { id: -1, cam: oc, z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 }, disp))
+        Some((Ob { id: -1, cam: oc, z, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None }, disp))
     }
 }
 

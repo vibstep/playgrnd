@@ -189,6 +189,59 @@ pub fn align_xblur(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut 
     Some(AlignOut { h, zncc: li.zncc, rms: li.rms })
 }
 
+/// (PHXBLUR=2) the smallest common blur of the host's smear segment `vh` and the target's `vt`, both in target pixels:
+/// with A = vh vh^T / 12 (the template's blur) and B = vt vt^T / 12 (the image's), the least-trace symmetric matrix
+/// dominating both is D = A + (B - A)_+ = B + (A - B)_+. Returned: the extra segment of the template `et`
+/// (et et^T / 12 = (B - A)_+) and of the image `ei` (ei ei^T / 12 = (A - B)_+), in target pixels (signs arbitrary).
+/// S = vt vt^T - vh vh^T (12 (B - A)) has det -(vt x vh)^2 <= 0: one eigenvalue >= 0 and one <= 0; the smaller in
+/// magnitude is taken from the determinant (no cancellation). Equal segments (or opposite ones): both zero.
+pub fn xblur_extra(vh: &V2, vt: &V2) -> (V2, V2) {
+    let p = vt.x * vt.x - vh.x * vh.x;
+    let q = vt.x * vt.y - vh.x * vh.y;
+    let r = vt.y * vt.y - vh.y * vh.y;
+    let (m, h) = (0.5 * (p + r), 0.5 * (p - r));
+    let d = h.hypot(q);
+    if !(d > 0.0) {
+        return (V2::zeros(), V2::zeros());
+    }
+    let cr = vt.x * vh.y - vt.y * vh.x;
+    let det = -cr * cr;
+    let (lp, ln) = if m >= 0.0 {
+        let lp = m + d;
+        (lp, det / lp)
+    } else {
+        let ln = m - d;
+        (det / ln, ln)
+    };
+    // eigenvector of the larger eigenvalue m + d at angle th, tan(2 th) = q / h; the other one perpendicular
+    let th = 0.5 * q.atan2(h);
+    let (sn, cs) = th.sin_cos();
+    let (ep, en) = (V2::new(cs, sn), V2::new(-sn, cs));
+    (lp.max(0.0).sqrt() * ep, (-ln).max(0.0).sqrt() * en)
+}
+
+/// (PHXBLUR=3) the linear common blur of the host's smear segment `vh` (h, the template's blur) and the target's `vt`
+/// (t, the image's), both in target pixels, segment lengths adding rather than their squares. A segment and its
+/// negative are the same blur: when t . h < 0, t is replaced by -t (at most 90 degrees between them). Bisector
+/// b = normalize(h / |h| + t / |t|); common part c = (s . b) b with s the shorter of h and t (c = 0 when either is
+/// shorter than 1e-6 px). Returned: the extra segment of the template `et` = k (t - c) and of the image
+/// `ei` = k (h - c), with 0 < k <= 1 (`PHXBK`); with k = 1, h + et = t + ei = h + t - c. Parallel segments of 3 px
+/// (template) and 4 px (image) give et of 1 px along them and ei = 0; equal segments nothing; one segment zero: the
+/// other patch takes the whole non-zero one.
+pub fn xblur_linear(vh: &V2, vt: &V2, k: Real) -> (V2, V2) {
+    let h = *vh;
+    let t = if vt.dot(&h) < 0.0 { -*vt } else { *vt };
+    let (nh, nt) = (h.norm(), t.norm());
+    let c = if nh < 1e-6 || nt < 1e-6 {
+        V2::zeros()
+    } else {
+        let b = (h / nh + t / nt).normalize();
+        let s = if nh <= nt { h } else { t };
+        s.dot(&b) * b
+    };
+    (k * (t - c), k * (h - c))
+}
+
 /// `SelfAdjointEigenSolver<Matrix2d>(h)`: eigenvalues in increasing order and the eigenvectors in the columns. Reads
 /// the lower triangle. (Eigen 3.4: scaling by the largest coefficient, implicit symmetric QR steps with Wilkinson
 /// shift on the 2x2 tridiagonal matrix, sort.)
@@ -774,6 +827,31 @@ pub fn sqrt_info(h: &M2, sig_i: Real, min_sig: Real) -> M2 {
     w
 }
 
+/// (PHW2) The relative square-root information of an alignment: with `sqrt_info` = V diag(s_j) V' (s_j <= 1 /
+/// min_sig), rho_j = min(1, s_j min_sig) and F = V diag(rho_j) V' (symmetric, eigenvalues in [0, 1]); returned with
+/// (rho of the weak direction, rho of the strong one). A patch at the floor in both directions has F = the identity
+/// (returned exactly as such); an edge has rho = 0 along itself.
+pub fn w2_rel(h: &M2, sig_i: Real, min_sig: Real) -> (M2, [Real; 2]) {
+    let (lam, v) = eig2(h); // ascending
+    let mut rho = [0.0 as Real; 2];
+    for j in 0..2 {
+        let s = (lam[j].max(0.0).sqrt() / sig_i).min(1.0 / min_sig);
+        rho[j] = (s * min_sig).min(1.0);
+    }
+    if rho[0] >= 1.0 && rho[1] >= 1.0 {
+        return (M2::identity(), rho);
+    }
+    let mut f = M2::zeros();
+    for j in 0..2 {
+        let (sv0, sv1) = (rho[j] * v[(0, j)], rho[j] * v[(1, j)]);
+        f[(0, 0)] += sv0 * v[(0, j)];
+        f[(1, 0)] += sv1 * v[(0, j)];
+        f[(0, 1)] += sv0 * v[(1, j)];
+        f[(1, 1)] += sv1 * v[(1, j)];
+    }
+    (f, [rho[0].min(rho[1]), rho[0].max(rho[1])])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +940,61 @@ mod tests {
             }
         }
     }
+    /// (PHW2) a patch well conditioned in both directions: F is the identity, exactly, and an observation weighted
+    /// with M = A F A^-1 (any A) has the residual of the scalar weight; the observation without a matrix (what the
+    /// front end gives it, track.rs `w2`) has it to the bit
+    #[test]
+    fn w2_identity_when_well_conditioned() {
+        let h = M2::new(5.0e4, 1.0e3, 1.0e3, 3.0e4);
+        let (f, rho) = w2_rel(&h, 10.0, 0.3);
+        assert_eq!(rho, [1.0, 1.0]);
+        assert!(f == M2::identity());
+        let a = M2::new(1.7, 0.2, -0.3, 1.4);
+        let m = a * f * a.try_inverse().unwrap();
+        let d = crate::mat::V2::new(0.37, -1.21);
+        let mut o = crate::points::Ob { id: 1, cam: 0, z: d, w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None };
+        assert!(o.wres(d) == 1.3 * d);
+        o.wm = Some(m);
+        assert!((o.wres(d) - 1.3 * d).norm() < crate::tol(1e-14));
+        // one direction just below the floor: rho = s min there, 1 across
+        let (f, rho) = w2_rel(&M2::new(4.0e4, 0.0, 0.0, 400.0), 10.0, 0.3);
+        assert!((rho[0] - 0.6).abs() < crate::tol(1e-14) && rho[1] == 1.0);
+        assert!((f - M2::new(1.0, 0.0, 0.0, 0.6)).norm() < crate::tol(1e-14));
+    }
+    /// (PHW2) a straight edge: after the alignment the patch has no information along the edge (the gradient noise
+    /// floor removes it), so rho is about 0 along it and 1 across, and F is the projector across the edge
+    #[test]
+    fn w2_edge_weak_along_the_edge() {
+        let ang: Real = 0.5; // the edge's normal at 0.5 rad from the x axis
+        let nrm = crate::mat::V2::new(ang.cos(), ang.sin());
+        let mk = |s: Real| {
+            let (w, h) = (64usize, 48usize);
+            let mut d = vec![0f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let t = (x as Real - 31.0) * nrm.x + (y as Real - 23.0) * nrm.y - s;
+                    d[y * w + x] = (60.0 + 50.0 * (t / 1.5).tanh()) as f32;
+                }
+            }
+            super::super::img::pyramid(Img { w, h, d }, 2)
+        };
+        // the second image: the edge moved by 0.4 px across itself
+        let (a, b) = (mk(0.0), mk(0.4));
+        let mut pat = Pattern::default();
+        pat.set(2);
+        let u = crate::mat::V2::new(31.0, 23.0);
+        let t = make_template(&a, &pat, &u).unwrap();
+        let mut p = u;
+        let out = align(&b, &pat, &t, &M2::identity(), &mut p, 0, 4.0).unwrap();
+        assert!(out.zncc > 0.99);
+        // moved across the edge by 0.4 (along it: no information, anywhere on the line)
+        assert!(((p - u).dot(&nrm) - 0.4).abs() < 0.05, "{:?}", p - u);
+        let (f, rho) = w2_rel(&out.h, 10.0, 0.3);
+        assert!(rho[0] < 0.05 && rho[1] == 1.0, "rho {:?}, H {}", rho, out.h);
+        let along = crate::mat::V2::new(-nrm.y, nrm.x);
+        // (the eigenvector of the sampled patch is within a degree or two of the edge's normal)
+        assert!((f * along).norm() < 0.05 && (f * nrm - nrm).norm() < 0.05, "F {}", f);
+    }
     #[test]
     fn aligns_a_shifted_blob() {
         // a smooth blob, the second image shifted by (0.6, -0.4)
@@ -941,5 +1074,128 @@ mod tests {
         eprintln!("xblur test: plain error {:?} (zncc {:?}), cross-blurred error {} (zncc {})", plain.map(|_| (p0 - u - shift).norm()), plain.map(|o| o.zncc), (p1 - u - shift).norm(), out.zncc);
         assert!(out.zncc > 0.99, "zncc {}", out.zncc);
         assert!((p1 - u - shift).norm() < 0.02, "cross-blurred error {:?}", p1 - u - shift);
+        // (PHXBLUR=2) the same pair with the extra segments of the smallest common blur: matched in the second
+        // moments only (a segment kernel is not Gaussian), so a small bias is allowed
+        let (et, ei) = xblur_extra(&kh, &kt);
+        let mut p2 = start;
+        let out2 = align_xblur(&b, &pat, &tm, 2 + 5, &M2::identity(), &mut p2, &et, &ei, 17, 0.0).expect("aligned (mode 2)");
+        eprintln!("xblur test: mode 2: extras template {} image {} px, error {} (zncc {})", et.norm(), ei.norm(), (p2 - u - shift).norm(), out2.zncc);
+        assert!(out2.zncc > 0.98, "zncc {}", out2.zncc);
+        assert!((p2 - u - shift).norm() < 0.1, "mode-2 error {:?}", p2 - u - shift);
+        // (PHXBLUR=3) the same pair with the extra segments of the linear common blur
+        let (et, ei) = xblur_linear(&kh, &kt, 1.0);
+        let mut p3 = start;
+        let out3 = align_xblur(&b, &pat, &tm, 2 + 5, &M2::identity(), &mut p3, &et, &ei, 17, 0.0).expect("aligned (mode 3)");
+        eprintln!("xblur test: mode 3: extras template {} image {} px, error {} (zncc {})", et.norm(), ei.norm(), (p3 - u - shift).norm(), out3.zncc);
+        assert!(out3.zncc > 0.98, "zncc {}", out3.zncc);
+        assert!((p3 - u - shift).norm() < 0.1, "mode-3 error {:?}", p3 - u - shift);
+    }
+    /// (PHXBLUR=2) the extra segments: the brief's examples, and for random pairs A + et et^T/12 = B + ei ei^T/12,
+    /// that common matrix dominates A and B with trace at most tr(A + B), and swapping host and target swaps them
+    #[test]
+    fn xblur_extra_smallest_common_blur() {
+        let oo = |v: &V2| v * v.transpose() / 12.0;
+        let close = |x: &V2, y: &V2| (oo(x) - oo(y)).norm() < crate::tol(1e-12) * (1.0 + oo(y).norm());
+        // parallel 3 (host) and 4 (target), along a direction
+        let u = V2::new(0.6, 0.8);
+        let (et, ei) = xblur_extra(&(3.0 * u), &(4.0 * u));
+        assert!((et.norm() - (7.0 as Real).sqrt()).abs() < crate::tol(1e-12) && et.dot(&u).abs() > et.norm() * (1.0 - crate::tol(1e-12)), "{:?}", et);
+        assert!(ei.norm() < crate::tol(1e-7), "{:?}", ei);
+        let (et, ei) = xblur_extra(&(4.0 * u), &(3.0 * u));
+        assert!((ei.norm() - (7.0 as Real).sqrt()).abs() < crate::tol(1e-12) && ei.dot(&u).abs() > ei.norm() * (1.0 - crate::tol(1e-12)), "{:?}", ei);
+        assert!(et.norm() < crate::tol(1e-7), "{:?}", et);
+        // perpendicular: the template takes the target's segment, the image the host's
+        let (vh, vt) = (V2::new(3.0, -1.0), V2::new(0.5, 1.5));
+        let (et, ei) = xblur_extra(&vh, &vt);
+        assert!(close(&et, &vt) && close(&ei, &vh), "{:?} {:?}", et, ei);
+        // equal and opposite segments: nothing to add
+        for vt in [vh, -vh] {
+            let (et, ei) = xblur_extra(&vh, &vt);
+            assert!(et.norm() == 0.0 && ei.norm() == 0.0, "{:?} {:?}", et, ei);
+        }
+        let mut s = 11u64;
+        let mut rnd = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as Real) / ((1u64 << 53) as Real) * 2.0 - 1.0
+        };
+        for k in 0..2000 {
+            let sc = if k % 3 == 0 { 0.3 } else { 6.0 };
+            let (vh, vt) = (V2::new(sc * rnd(), sc * rnd()), V2::new(6.0 * rnd(), 6.0 * rnd()));
+            let (a, b) = (oo(&vh), oo(&vt));
+            let (et, ei) = xblur_extra(&vh, &vt);
+            let (d1, d2) = (a + oo(&et), b + oo(&ei));
+            let sz = 1.0 + a.norm() + b.norm();
+            assert!((d1 - d2).norm() < crate::tol(1e-12) * sz, "{:?} {:?}: {} {}", vh, vt, d1, d2);
+            let d = 0.5 * (d1 + d2);
+            for e in [d - a, d - b] {
+                let (lam, _) = eig2(&e);
+                assert!(lam[0] > -crate::tol(1e-12) * sz, "not dominating: {:?} {:?} {:?}", vh, vt, lam);
+            }
+            assert!(d.trace() <= (a + b).trace() + crate::tol(1e-12) * sz);
+            // least trace: tr D = tr B + tr (A - B)_+ = (tr A + tr B + the nuclear norm of A - B) / 2
+            let (lam, _) = eig2(&(a - b));
+            assert!((d.trace() - 0.5 * (a.trace() + b.trace() + lam[0].abs() + lam[1].abs())).abs() < crate::tol(1e-12) * sz);
+            let (et2, ei2) = xblur_extra(&vt, &vh);
+            assert!(close(&et2, &ei) && close(&ei2, &et), "swap: {:?} {:?}", vh, vt);
+        }
+    }
+    /// (PHXBLUR=3) the extra segments of the linear common blur: parallel 3 and 4, equal, one zero, perpendicular of
+    /// equal length; t and -t give the same extras up to sign; with k = 1, h + et = t' + ei (t' the flipped t)
+    #[test]
+    fn xblur_linear_common_blur() {
+        let tl = crate::tol(1e-12);
+        let u = V2::new(0.6, 0.8);
+        // parallel 3 (template) and 4 (image): 1 px along u on the template, nothing on the image
+        for sg in [1.0, -1.0] {
+            let (et, ei) = xblur_linear(&(3.0 * u), &(sg * 4.0 * u), 1.0);
+            assert!((et.norm() - 1.0).abs() < tl && et.dot(&u).abs() > et.norm() * (1.0 - tl), "{:?}", et);
+            assert!(ei.norm() < tl, "{:?}", ei);
+            let (et, ei) = xblur_linear(&(4.0 * u), &(sg * 3.0 * u), 1.0);
+            assert!((ei.norm() - 1.0).abs() < tl && ei.dot(&u).abs() > ei.norm() * (1.0 - tl), "{:?}", ei);
+            assert!(et.norm() < tl, "{:?}", et);
+        }
+        // equal (and opposite) segments: nothing to add
+        let vh = V2::new(3.0, -1.0);
+        for vt in [vh, -vh] {
+            let (et, ei) = xblur_linear(&vh, &vt, 1.0);
+            assert!(et.norm() < tl && ei.norm() < tl, "{:?} {:?}", et, ei);
+        }
+        // one segment zero: the other patch takes the whole non-zero one (as mode 1)
+        let (et, ei) = xblur_linear(&V2::zeros(), &vh, 1.0);
+        assert!((et - vh).norm() == 0.0 && ei.norm() == 0.0, "{:?} {:?}", et, ei);
+        let (et, ei) = xblur_linear(&vh, &V2::zeros(), 1.0);
+        assert!(et.norm() == 0.0 && (ei - vh).norm() == 0.0, "{:?} {:?}", et, ei);
+        // perpendicular, equal length L: both extras L / sqrt(2), perpendicular to the bisector at 45 degrees
+        let (l, w) = (2.5 as Real, V2::new(-0.8, 0.6));
+        let (et, ei) = xblur_linear(&(l * u), &(l * w), 1.0);
+        let b = (u + w).normalize();
+        for e in [et, ei] {
+            assert!((e.norm() - l / (2.0 as Real).sqrt()).abs() < tl && e.dot(&b).abs() < tl, "{:?}", e);
+        }
+        // k scales both extras
+        let (et5, ei5) = xblur_linear(&(l * u), &(l * w), 0.5);
+        assert!((et5 - 0.5 * et).norm() < tl && (ei5 - 0.5 * ei).norm() < tl);
+        let mut s = 7u64;
+        let mut rnd = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as Real) / ((1u64 << 53) as Real) * 2.0 - 1.0
+        };
+        for k in 0..2000 {
+            let sc = if k % 3 == 0 { 0.3 } else { 6.0 };
+            let (vh, vt) = (V2::new(sc * rnd(), sc * rnd()), V2::new(6.0 * rnd(), 6.0 * rnd()));
+            if vh.dot(&vt) == 0.0 {
+                continue;
+            }
+            let sz = 1.0 + vh.norm() + vt.norm();
+            let (et, ei) = xblur_linear(&vh, &vt, 1.0);
+            // sign flip: t and -t give the same extras up to sign
+            let (et2, ei2) = xblur_linear(&vh, &(-vt), 1.0);
+            assert!((et2 - et).norm().min((et2 + et).norm()) < tl * sz && (ei2 - ei).norm().min((ei2 + ei).norm()) < tl * sz, "flip: {:?} {:?}", vh, vt);
+            // both sides reach the same end-to-end displacement
+            let tf = if vt.dot(&vh) < 0.0 { -vt } else { vt };
+            assert!((vh + et - (tf + ei)).norm() < tl * sz, "{:?} {:?}: {:?} {:?}", vh, vt, et, ei);
+            // the extras are never longer than mode 1's segments
+            assert!(et.norm() <= vt.norm() * (1.0 + tl) + tl && ei.norm() <= vh.norm() * (1.0 + tl) + tl, "{:?} {:?}: {:?} {:?}", vh, vt, et, ei);
+        }
     }
 }

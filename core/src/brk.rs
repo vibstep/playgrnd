@@ -55,6 +55,8 @@ pub struct Brk {
     pub lc: LiftCache,
     /// (GATEMODE=1) number of times each track was gated; tracks dropped
     pub strikes: BTreeMap<i32, i32>,
+    /// (STRIKEHEAL) of a point with strikes: the frames in a row in which the newest-frame gate judged and kept it
+    pub heal: BTreeMap<i32, i32>,
     pub dead: BTreeSet<i32>,
     /// (during a solve) Rx' Rx, and the Rx it was made from
     pub hpri: M,
@@ -74,6 +76,13 @@ pub struct Brk {
     pub ph: Photo,
     /// (MR=1) matcher rigs and matcher observations (mr.rs)
     pub mr: crate::mr::Mr,
+    /// (KFSHARP) keyframes at sharp frames (kfsharp.rs)
+    pub kfs: crate::kfsharp::KfSharp,
+    /// (CONS) consider states: the considered calibration columns and the counts of the bracket around a slide
+    /// (cons.rs)
+    pub cons: crate::cons::Cons,
+    /// (RTS) backward smoothing: the record file and the normal equations of the last solve (rts.rs)
+    pub rts: crate::rts::Rts,
     /// (VINIT) the initial velocity was estimated
     pub vinit_done: bool,
     /// (VIA) 0: not yet (no solve before it), 1: done or given up at this frame (the first one solved),
@@ -132,6 +141,7 @@ impl Brk {
             st: Stats::default(),
             lc: LiftCache::default(),
             strikes: BTreeMap::new(),
+            heal: BTreeMap::new(),
             dead: BTreeSet::new(),
             hpri: M::zeros(0, 0),
             hpri_of: M::zeros(0, 0),
@@ -144,6 +154,9 @@ impl Brk {
             rc: crate::calx::ResCorr { on: crate::config::env("RESCORR", 0.0) > 0.0, ..Default::default() },
             ph: Photo::default(),
             mr: Default::default(),
+            kfs: Default::default(),
+            cons: Default::default(),
+            rts: Default::default(),
             vinit_done: false,
             via_state: if cfg.via > 0 { 0 } else { 2 },
             via_next: cfg.via + 1,

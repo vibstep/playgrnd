@@ -217,7 +217,7 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
                 d.cam.sigma = 300.0 * sigpx / focal;
                 let mut ob = Vec::with_capacity(no);
                 for _ in 0..no {
-                    let mut o = Ob { id: 0, cam: 0, z: V2::zeros(), w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 };
+                    let mut o = Ob { id: 0, cam: 0, z: V2::zeros(), w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None };
                     o.id = t.i();
                     if ncam > 1 {
                         o.cam = t.i().max(0) as usize;
@@ -249,6 +249,11 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
     if own {
         raw_obs = file_obs;
     } else {
+        if env("PHW2", 0.0) > 0.0 {
+            // (PHW2) the log holds pixels, not the alignments' Hessians: its observations could only get the scalar
+            eprintln!("PHW2=1: an observation file holds no alignment Hessians (the 2x2 weights of photo/align.rs w2_rel); not supported with a replay");
+            return Err(1);
+        }
         let kb = match read_kb(env_str("PHCAL")) {
             Some(k) => k,
             None => {
@@ -297,7 +302,7 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
             }
             let z = d.cam.project(&V3::new(ray.x / ray.z, ray.y / ray.z, 1.0), None);
             let wc = if cam < 2 { 1.0 } else { kbx[cam as usize].map_or(1.0, |x| x.1) };
-            raw_obs[fi as usize].push(Ob { id, cam: cam as usize, z, w: if cam < 2 { wk[kind as usize] } else { wk[kind as usize] * wc }, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 });
+            raw_obs[fi as usize].push(Ob { id, cam: cam as usize, z, w: if cam < 2 { wk[kind as usize] } else { wk[kind as usize] * wc }, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None });
         }
     }
     if env("ONECAM", 0.0) > 0.0 {

@@ -109,7 +109,8 @@ impl CalSet {
 pub fn setup(e: &mut Brk, d: &Data, cal_set: &CalSet, sim: bool) -> Result<(), i32> {
     let s = match env_str("CAL") {
         Some(s) => s,
-        None => return Ok(()),
+        // (CONS without CAL is refused there)
+        None => return crate::cons::setup(e),
     };
     let (mut sg, mut rw) = (Vec::new(), Vec::new());
     // the extrinsics of every camera of the rig (r<k> t<k>; with RGB=1: r2 t2 of its RGB camera). Priors: cameras
@@ -209,6 +210,8 @@ pub fn setup(e: &mut Brk, d: &Data, cal_set: &CalSet, sim: bool) -> Result<(), i
     if !cal_set.is_empty() {
         CalSet::apply(e, d, &cal_set.rows[0].iter().map(|&x| x as Real).collect::<Vec<Real>>(), true);
     }
+    // (CONS, cons.rs) which of these columns are considered states
+    crate::cons::setup(e)?;
     Ok(())
 }
 
@@ -236,6 +239,10 @@ impl Brk {
                 s[(k + i, j)] = -v / sq;
                 s[(k + i, nc + j)] = v / sq;
             }
+        }
+        // (RTS, rts.rs) the calibration record of this step: the old copy given the new one and the rest
+        if self.rts.on {
+            self.rts_cal(&s, crate::rts::SUB_WALK);
         }
         let piv = partial_qr(&mut s, nc, crate::prec!(1e-11, 1e-5));
         let r = tri_qr(&blk(&s, piv, nc, k + nc - piv, k + 1));

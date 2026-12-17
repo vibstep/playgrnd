@@ -96,7 +96,9 @@ the weak collective directions such as scale).
 - **Gate**: `GATEMODE=1 GATE=3.5` (S; C off). After the solve the newest frame's observations with a whitened
   residual above `GATE` are removed and the solve is repeated (`GATEMIN`: only if more than n). A track gated
   `STRIKES` (3) times is dropped for good (`Brk::dead`). The same threshold refuses an observation that would
-  become rows (`ingest_ob`).
+  become rows (`ingest_ob`). `GATE2`, `PHW2GATE` (off) change the threshold for old points and the residual judged
+  (section 4); `STRIKEYOUNG`, `STRIKEHEAL`, `SIGSTRIKE` (off) change what a strike does (section 4); `GATELOG` logs
+  every judgment of the newest-frame gate.
 - **Probation**: `PROB=3` (S; C 0). A point with no rows takes part in the solve only once its raw observations span
   3 frames, or two cameras saw it in one frame (`PROBST`, C 1). Until then its observations stay on their frames and
   leave with them, and its depth is triangulated every frame for the front end's prediction.
@@ -191,6 +193,14 @@ linearization points, and a new chart is taken if the point is far off the old c
 | maturity (`MATSIG`) | decides when observations become rows; immature ones on a leaving non-keyframe are dropped | `points.rs` `mature`, `slide.rs` `elim_frame` |
 | elimination weights (`POL`) | each coupled point gets the share `w_k` of an eliminated dense scalar's information | `elim.rs` |
 | observation weight `Ob::w` | `WCORN WPH WMAP` (replayed log), `PHW` (front end), `REW` (found again), `CAM<k>_W` (auxiliary camera), `MRSIG` (matcher), `PLSW` (off) | `io.rs`, `photo/`, `mr.rs`, `pls.rs` |
+| direction weight `Ob::wm` (`PHW2`, off) | a photometric observation from a patch alignment is weighted by w M instead of w: M = A F A^-1 from the patch's Gauss-Newton Hessian (F relative to the floor `PHW2MIN`, eigenvalues in [0, 1]), so an edge is down-weighted along itself only; gate and Huber see the weighted residual | `photo/align.rs` `w2_rel`, `photo/track.rs` `View::w2`, `points.rs` `Ob::wres` |
+| gate without the direction weight (`PHW2GATE`, off) | with `PHW2=1`, the gates judge an observation that carries a matrix by w (project - z), the residual it would have without `PHW2`; the rows, the Huber weight and the solve keep the weighted residual | `optimize.rs` `add_frame`, `slide.rs` `ingest_ob` |
+| gate by age (`GATE2`, `GATE2AGE`, off) | an observation of a point whose age (frames since the estimator created it, `Pt::born`) is at least `GATE2AGE` is gated at `GATE2` instead of `GATE`, in the newest-frame gate (outside the `INITGATE` seconds) and in the gate of the linearization | `config.rs` `gate_at`, `optimize.rs`, `slide.rs` |
+| weight by age (`SIG2`, `SIG2AGE`, off) | an observation of a photometric point that is at least `SIG2AGE` frames old when it is made gets its weight `Ob::w` divided by `SIG2` as it joins its frame; gate, Huber, rows and solve all see the changed weight; corner tracks, matcher points and the creating observation keep theirs | `config.rs` `sig2_at`, `optimize.rs` `add_frame` |
+| young points at a strike (`STRIKEYOUNG`, off) | a point younger than `STRIKEYOUNG` frames (`Pt::born`) when the newest-frame gate gives it a strike is dropped at that strike; older points follow `STRIKES` | `config.rs` `strike_out`, `optimize.rs` `add_frame` |
+| strikes forgiven (`STRIKEHEAL`, off) | a point with strikes judged and kept by the newest-frame gate in `STRIKEHEAL` consecutive judged frames has its strike count set back to 0 (`Brk::heal` holds the run; a strike starts it again) | `optimize.rs` `add_frame` |
+| weight after a strike (`SIGSTRIKE`, off) | an observation of a photometric point that has a strike when it is made gets its weight `Ob::w` divided by `SIGSTRIKE` as it joins its frame (with `SIG2` both factors apply) | `config.rs` `sig_strike_at`, `optimize.rs` `add_frame` |
+| gate log (`GATELOG=<file>`) | 12 f32 per observation the newest-frame gate judges: frame, point, camera, age, raw observations, rows, residual judged, residual without the matrix, outcome, kind (`core/README.md`); diagnostic only | `gatelog.rs` |
 | `REKNOWN` (off) | points kept to be found again take an eliminated scalar as known | `elim.rs`, `photo/mod.rs` |
 
 **Lifted points** (`LIFT=1, 2`; parked, off). With `LIFT=1` a point with rows that is still observed when its host
@@ -364,10 +374,62 @@ are the estimator's. Per frame, from the inertially predicted state (`Photo::tra
    LaMAria). A stereo search along the epipolar curve of the other camera gives the depth (`stereo_init_c`; match
    correlation `PHSZ` 0.9, ambiguity margin `PHSU`); without a match the point is searched along its epipolar curve in
    later frames for `PHTRACE` (5) frames. Caps: far points `PHFAR` (S 0.2), corner-like only `PHCORN` (S 0.1).
-5. **After the solve** (`photo_after`): far points above `SKYEL` deg of elevation are dropped (S 3; clouds move), the
+5. **After the solve** (`photo_after`): far points above `SKYEL` deg of elevation are dropped (S 3; P -100, which
+   switches it off: in the Aria profile the sky is left to the label maps when they are given; clouds move), the
    host pose of new points is set at the solved state, and the observation log is written (`OBSLOG`).
 
-**Cross-blurred alignment** (`PHXBLUR=1`, off). In low light the image of a point is smeared by the rotation during
+**Semantic masks** (`SEMMASK=<file>`, off by default; `photo/sem.rs`). A separate tool writes, for some frames and per
+camera, a low-resolution map of class ids of the raw image (other, sky, person, animal, vehicle, vegetation, water).
+At a frame with a map of camera c (time within 5 ms), every point that camera c observes in a cell of a killed class
+(`SEMKILL`, default sky, person, animal) is dropped, whatever its state, with the sky rule's mechanism without its
+conditions: the identifier goes to `dead`, its observations leave every frame of the window and the front end forgets
+its track; a point kept for re-acquisition or held by a keyrig is removed. Unlike the sky rule this happens before the
+frame's solve (`sem_frame`, called by `add_frame` after step 4), so the dropped observations never enter it; the
+candidates of new points of that frame in killed cells are refused in step 4. Refused with the front end on the GPU.
+
+`SEMSHORT=<list>` (off; needs `SEMMASK`) keeps tracks short on the classes listed instead of dropping them: a point
+that drifts slowly (a cloud) must not be held as one landmark for long, but over a few frames its observations are a
+good reference for the rotation. In step 4, at a frame with a map, a point observed in a cell of a listed class is
+labelled (and loses the label when all its observations there are in other classes). A labelled point whose track
+spans `SEMSHORTAGE` frames (default 10, from the frame of its first observation by the front end, probation
+included) is cut: its observation of this frame is its last, and at the start of the next frame it ends as a lost track
+ends (template dropped, `last_fr` the cut frame, identifier dead), so its observations in the window are used as those
+of any ended track. In the same frame a successor with a new identifier is made at the cut point's pixel by the checks
+of a new-point candidate, without the occupancy, corner and cap rules, and labelled in turn: a chain of short
+landmarks, each sharing its first frame with the previous one's last. Labelled points are never made dormant, so they
+never become kept, keyrig or re-hosted points. The listed classes are not killed and their candidates not refused.
+
+`SEMSKYRHO=<rho>` (off; needs `SEMMASK`, not with `SEMSHORT` on the sky) narrows the kill of the sky class to far
+points: many points labelled sky are corners of buildings or lamps seen against it and give good parallax. A point in
+a sky cell is dropped only if the estimator already has it, its track is at least `SEMSKYAGE` frames old (default 20)
+and the absolute value of its inverse distance (the inverse depth along the optical axis of the camera its chart is
+anchored to) is at most `rho`; otherwise it stays an ordinary point. Candidates in sky cells are then not refused.
+`SEMSKYIN=<px>` (off; with `SEMSKYRHO`) splits the sky of every map when the file is read: a sky cell with only sky
+within px raw pixels (the grid's border and the image's dark rim do not count) is the inside of the sky, and points
+there are dropped and candidates refused outright; the rest of the sky, its edge against roofs, wires and lamps, is
+judged as `SEMSKYRHO` has it. `SEMDELAY=<n>` (off) models a labelling network that runs beside the estimator and
+needs n frames per image: the map of the k-th camera of a map frame F arrives at frame F + (k + 1) n; the raw pixels
+of F's observations are kept until then, judged with the points' state of the arrival frame, and the points to drop
+are dropped then; no candidate is refused in this mode.
+`SEMLOG=<file>` (diagnostic, no effect on the estimate) writes one line per observation of each map frame before any
+drop, with its class, the point's inverse distance and age, and the measured parallax and baseline to its host view.
+`SEMLIVE=<command>` (off; `photo/sem_live.rs`) computes the maps while the estimator runs, with the same mechanism as
+`SEMDELAY`: one child process (the label-map server, started as `sh -c <command>`), owned by one worker thread that
+writes requests to its stdin and reads records from its stdout, and two channels between the worker and the
+estimator's thread, which never touches the pipes. At a map frame (every `SEMEVERY`-th frame by index, default 20) the
+raw pixels of the frame's observations are remembered as `SEMDELAY` remembers them, and the frame's two 8-bit images
+are sent to the worker (taken from the front end's images of the frame). A record is applied, to the remembered
+observations of its map frame with the points' state of the frame it is applied at, either exactly at F + (k + 1) n
+with `SEMDELAY=n` (the estimator blocks there if the record is late; the outcome equals that of the same maps read
+from a file with `SEMDELAY`), or, without it, at the first frame after it arrives (a map frame is skipped while the
+worker is busy; the outcome depends on the timing). `SEMSAVE` writes the records received to a file for later
+`SEMMASK` runs.
+The Aria profile (P) sets `SEMKILL=1,2,3,6 SEMSKYRHO=0.005 SEMSKYAGE=10 SEMSKYIN=10`; without `SEMMASK` (given by
+`run_profile.sh` from `SRIF_SEM=<dir>` when `<dir>/<seq>.sem` exists) or `SEMLIVE` (from `SRIF_SEMLIVE`) these have
+no effect.
+
+**Cross-blurred alignment** (`PHXBLUR=1`, C off; P `PHXBLUR=3`, the linear common blur, where the recording has
+exposures: `RP_NEEDS_EXPO`). In low light the image of a point is smeared by the rotation during
 the exposure, differently in the host image (where the template was taken) and in the target image. When the two
 smear segments differ by more than `PHXBMIN` (0.75 px), the level-0 alignment compares the template (from a stored
 patch with margin `PHXBM`) averaged along the target's smear segment against the image averaged along the host's,
@@ -375,7 +437,11 @@ so both sides carry both blurs (`PHXBN` samples per segment). The segments are t
 gyroscope rotation over the exposure (`pls.rs` `XbSh`, `smear_seg`): from the row-time model's data when it is on,
 else from the exposures and gyroscope rates loaded for `PHXBLUR` alone (`xb_setup`; without exposures, `cam<k>/expo.csv`,
 the run stops at start); only in the SLAM cameras. Measured: night +3.4 points of official score, the size of the run-to-run spread
-([low_light_execution.md](reports/low_light_execution.md)).
+([low_light_execution.md](reports/low_light_execution.md)). `PHXBLUR=2` smears each side only with what it lacks of
+the smallest common blur in the second moments (`xblur_extra`); `PHXBLUR=3` with what it lacks of the linear common
+blur, segment lengths adding (`xblur_linear`: h the host's segment, t the target's with the sign that makes t . h >= 0, the common part c the projection
+of the shorter one onto the bisector of the two, extras k (t - c) on the template and k (h - c) on the image,
+k = `PHXBK` in (0, 1], default 1).
 
 **Alignment log** (`LPALOG=<file>`, `LPALOGN` 5): 20 f32 per alignment of every n-th frame (outcome, correlation,
 gradient matrix, pixel, Jacobian to estimator coordinates). Diagnostic only.
@@ -385,7 +451,9 @@ Where: `srif/core/src/photo/mod.rs`: `Opts` (every switch with its C default), `
 `reacquire`, `realign`; `srif/core/src/photo/align.rs`: `make_template`, `align`, `align_xblur`, `sqrt_info`;
 `photo/img.rs`, `photo/cand.rs`, `photo/lplog.rs` (same directory).
 Switches: `PHOTO`, `PHN`, `PHCAMS`, `PHSTEREO`, `PHXFOLLOW`, `PHLEV`, `PHZ`, `PHMAXD`, `PHMAXR`, `PHFAR`, `PHCORN`,
-`PHSML`, `PHMIN`, `SKYEL`, `PHRELIN` (realign after the solve, off), `PHXBLUR`, `LPALOG`, `OBSLOG`, `PHVRS`.
+`PHSML`, `PHMIN`, `SKYEL`, `PHRELIN` (realign after the solve, off), `PHXBLUR`, `LPALOG`, `OBSLOG`, `PHVRS`, `SEMMASK`,
+`SEMKILL`, `SEMSHORT`, `SEMSHORTAGE`, `SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`, `SEMLIVE`, `SEMEVERY`, `SEMSAVE`,
+`SEMLOG`.
 More: [frontend.md](reports/frontend.md), [low_light_execution.md](reports/low_light_execution.md), `srif/vrs/README.md`.
 
 ## 9. Re-acquisition: historical keyrigs
@@ -421,6 +489,36 @@ keyrig before it.
 6. **Gate**: a keyrig point is exempt from the gate for `HISTGATE` frames after it is found again (`HISTGATE=0`:
    never gated); the disagreement after a turn is the information.
 
+**Kept points of keyframes that are not adopted** (`HISTREHOST=1`, off by default). Without it they are removed
+with their keyframe. With it they stay with their own block `[R | C | d]` and change host with the other points
+(`rehost_all_h`), as the kept points of `REACQ=2` without keyrigs do, while they wait to be found again. Since a
+replaced block cannot be given back, the anchoring of step 2 is moved to the moment the keyframe leaves
+(`hist_wants_rh`): the cell rule first, then `hist_anchor_k` on copies of its kept points; the copies are taken only
+when at least `HISTMINP` succeed and the keyframe is adopted. The front end tries a waiting point like a keyrig's
+point; the consensus of step 5 is taken per group of points kept in the same keyframe (`group_consensus`). A point
+found again is an ordinary point (no gate exemption) and may be kept, anchored and adopted again later. Limits
+(`hist_rk_limits`, every slide): `HISTREAGE` seconds without an observation, `HISTFAR` from the keyframe it was kept
+in, the keep test on its present rows, its template; at most `HISTREMAX` (the longest unseen go). Such a point is
+touched by every approximate elimination and change of host that touches its columns, like any point with a block.
+
+**Identification with a live point** (`HISTID=1`, off by default). The plain alignment of step 5 starts at the
+prediction and so finds a keyrig's point only while the drift since its loss is small. Meanwhile the front end often
+makes a new point on the same patch. With the switch, a dormant point of a keyrig that the plain alignment did not
+find in a frame (same eligibility: age since the loss, viewing direction and distance) is tried at the pixels of live
+points of the same camera that were born after its loss and lie within `HISTIDR` (20 px) of its prediction, nearest
+first, at most `HISTIDK` (2) per point and frame: its own template and warp, aligned from the live point's pixel, must
+pass the usual tests and end within `HISTIDD` (1.5 px) of that pixel. The pair must pass in `HISTIDN` (3) consecutive
+frames with its offset from the prediction within `HISTIDS` (2 px) of the offset at its first frame (the live point's
+motion over these frames tests the 3D place); the pending pair is kept in the front end's state of the dormant point
+(`PPt::idp`, `id_step`) and starts again when a frame fails, the live point is lost, or another live point passes
+first. Then the dormant point counts as found at the aligned pixel and enters the consensus of step 5 with the plain
+finds; a live point that reached two dormant points in one frame goes to the one aligned nearest to it
+(`id_resolve`). When the consensus accepts it, the dormant point gets its observation as any found keyrig point, and
+the live point is retired in the same frame as a lost point that is not kept (`Photo::drop_pt`: no observation in
+this frame, not kept for a keyrig; its earlier rows stay until their frames leave). The live point's earlier
+observations are not moved onto the old point. Points of `HISTREHOST` take no part. The alignments run on the CPU;
+refused with the front end on the GPU. `HISTIDLOG=<file>`: one line per pair that reached the persistence, with the consensus's outcome.
+
 Measured: turn test 0.184 -> 0.085 / 0.070 deg, +22 % time per frame ([reacquisition.md](reports/reacquisition.md); tried.md item 6).
 `srif spin` simulates it (section 15). Refused with lifted points and on the GPU (`hist_setup`). The front-end side
 is in `photo/track.rs` (`Photo::track`, `reacquire`).
@@ -429,7 +527,8 @@ Where: `srif/core/src/hist.rs`: `hist_setup`, `hist_mark`, `hist_anchor_all`, `h
 `hist_wants`, `hist_adopt`, `hist_manage`, `hist_seen_again`; `srif/core/src/optimize.rs` `add_frame` (points seen again, gate
 exemption); `srif/core/src/photo/track.rs` `Photo::track` (the consensus).
 Switches: `HIST`, `HISTN`, `HISTCELL`, `HISTRAD`, `HISTGATE`, `HISTAGE`, `HISTFAR`, `HISTMINP`, `HISTPMAX`,
-`HISTANCH`, `HISTRHOSD`, `HISTSIGB`, `HISTSIGR`, `HISTGAPMIN`, `HISTMAXD`; `REACQ=2` alone: kept points re-hosted without keyrigs.
+`HISTANCH`, `HISTRHOSD`, `HISTSIGB`, `HISTSIGR`, `HISTGAPMIN`, `HISTMAXD`, `HISTREHOST`, `HISTREAGE`, `HISTREMAX`,
+`HISTID`, `HISTIDR`, `HISTIDK`, `HISTIDD`, `HISTIDN`, `HISTIDS`, `HISTIDLOG`; `REACQ=2` alone: kept points re-hosted without keyrigs.
 More: [reacquisition.md](reports/reacquisition.md).
 
 ## 10. Sensor timing
@@ -630,7 +729,8 @@ More: `srif/core/README.md` ("How the work is done", "Single precision"); `srif/
   use run.sh's settings **without** the start alignment and without the Aria profile (`ref`) and variations of them
   (`nolat7`, `fej0`, `lift*`, `onecam`, `cal`, `calfg`, `fixed`: the estimator on `ref`'s observation log with
   `PHOTO=0`; full mode adds TUM-VI `room1`). Two runs go through `srif/run.sh` itself and test the default: `default`
-  (R_01_easy with the Aria profile: start alignment, calibration start, row time, Earth's rotation, keyrigs) and
+  (R_01_easy with the Aria profile `aria_v2`, pinned so that its reference stays valid: start alignment, calibration
+  start, row time, Earth's rotation, keyrigs) and
   `default_room1` (TUM-VI room1). Without the recordings R_01_easy and room1 the runs on them
   are skipped and the suite ends with `REGRESS INCOMPLETE`. The tracks of all these runs are stored in
   `srif/regress/tracks/` (the first 300 frames of the files the references were recorded with).
@@ -644,7 +744,7 @@ More: [one_crate.md](reports/one_crate.md) (how this crate was checked bit for b
 | topic | what to know | where |
 |---|---|---|
 | Running | `srif/run.sh <tag> <seq> [ENV=val ...]`: estimator and evaluation on a tracks file made by `srif/tracks.sh`; outputs `<work>/out/<seq>_<tag>.{txt,log,sum,rpe,obs}`. A LaMAria recording is one with a folder `<data>/lamaria/<seq>/raw`, anything else a TUM-VI sequence. Later `ENV=val` override everything (`BIN=`, `MAXF=`, `PROFILE=`). Data root, work root, binaries: `srif/tools/paths.sh` and [srif/README.md](../README.md) "Settings"; download and evaluation helpers `get_tumvi.sh`, `get_lamaria.sh`, `eval_tumvi.sh`, `eval_lamaria.sh` | `srif/run.sh`, `srif/README.md` |
-| Profiles | `KEY=value` lines added after run.sh's settings; `RP_*` keys resolved per recording (`RP_LAMARIA_ONLY`, `RP_NEEDS_EXPO`, `RP_LATTAB`, `RP_CALMEANDIR`); `aria` (default on LaMAria), `aria_rgb`, `tumvi` (empty), `aria_v1` (the previous default); `PROFILE=none` | `srif/run_profile.sh`, `srif/profiles/` |
+| Profiles | `KEY=value` lines added after run.sh's settings; `RP_*` keys resolved per recording (`RP_LAMARIA_ONLY`, `RP_NEEDS_EXPO`, `RP_LATTAB`, `RP_CALMEANDIR`); `aria` (default on LaMAria), `aria_rgb` (the RGB camera, on demand), `tumvi` (empty), `aria_v2`, `aria_v1` (earlier Aria profiles); `PROFILE=none`; label maps from `SRIF_SEM`, `SRIF_SEMDELAY`, `SRIF_SEMLIVE` | `srif/run_profile.sh`, `srif/profiles/` |
 | Batch, score | `batch.sh <jobs file>` runs run.sh lines in parallel; `score.sh <tag>` computes LaMAria's official score with the benchmark's code | `srif/batch.sh`, `srif/score.sh` |
 | Building | `TARGET=vrs srif/build.sh build --release -p srif -p srif-track -p srif-vrs -p srif-eval --features srif/vrs,srif-track/vrs`: the binaries the run scripts take (`srif/target/vrs/release/`); cargo inside the memory guard (`srif/tools/memguard.sh`), `TARGET=<name>` per builder (default `target/main`); features `vrs`, `f32`, `cuda`. run.sh also caps virtual memory (`MEMCAP`, 6000 MB) | `srif/build.sh`, `srif/core/Cargo.toml` |
 | Tracks file | from `srif-track` (via `srif/tracks.sh`): header `S` focal, `E`/`E1` extrinsics, `C` cameras, `I` initial state, `N` noise densities; per frame `F t ni no`, segments `dt w a`, corners `id cam x y` (normalized) | `srif/track/README.md`, `srif/core/src/io.rs` |
@@ -670,6 +770,7 @@ Every source file of `srif/core/src` (paths relative to it), and one line per si
 | `nav.rs` | navigation state, inertial prediction and transition, rotations, the Earth's rotation | 5, 11 |
 | `io.rs` | tracks file, observation log, first-frame prior, Earth setup, trajectory lines, `dump` | 1, 3, 16 |
 | `optimize.rs` | `add_frame` (prediction, observations, new points, gate), `solve`, `init_depth` | 2 |
+| `gatelog.rs` | log of the newest-frame gate (`GATELOG`) | 4 |
 | `linearize.rs` | cost and normal equations: `layout`, `reduce`, the three products | 2, 14 |
 | `obs4.rs` | the observation model on four observations at a time | 14 |
 | `slide.rs` | the slide: classification, observations to rows, re-hosting, frame elimination | 3, 4 |
@@ -686,6 +787,8 @@ Every source file of `srif/core/src` (paths relative to it), and one line per si
 | `photo/img.rs` | images: PNG, `.vrs`, JPEG of the RGB stream, pyramid | 8, 12 |
 | `photo/cand.rs` | candidate pixels for new points | 8 |
 | `photo/lplog.rs` | alignment log (`LPALOG`) | 8 |
+| `photo/sem.rs` | semantic masks (`SEMMASK`): file, matching, points dropped; far-only sky (`SEMSKYRHO`), its inside split off (`SEMSKYIN`); delayed maps (`SEMDELAY`); live maps (`SEMLIVE`: requests, records applied); short tracks (`SEMSHORT`) | 8 |
+| `photo/sem_live.rs` | (`SEMLIVE`) the label-map server's child process, its worker thread, the protocol, the map frames | 8 |
 | `photo/fe_gpu.rs` | the front end on the GPU (feature `cuda`) | 14 |
 | `hist.rs` | historical keyrigs: keep, anchor, adopt, thin; points from a rig's pixels | 9, 13 |
 | `histsim.rs` | simulation of turns in place (`spin`) | 15 |

@@ -6,7 +6,8 @@
 #         in double and in single precision, models, eval, track; the GPU crate where a GPU is present), selftest
 #         (both precisions), 300-frame runs of
 #         LaMAria R_01_easy (complete pipeline: front end + estimator) compared with stored references, among them
-#         the default itself (run.sh with the Aria profile: `default`; TUM-VI room1 with run.sh: `default_room1`), the
+#         the default itself (run.sh with the Aria profile aria_v2, pinned so that its reference holds: `default`;
+#         TUM-VI room1 with run.sh: `default_room1`), the
 #         simulation, thread-count independence, the GPU paths against the CPU (where a GPU is present).
 #   full: quick + more configurations (TUM-VI room1 in the reference configuration, a second set of calibration
 #         blocks, single precision on the GPU, all GPU stages in the loop, the tracker on the GPU against the CPU).
@@ -56,6 +57,8 @@ case $MODE in quick|full) ;; *) echo "usage: regress.sh [quick|full]"; exit 2;; 
 cd "$(dirname "$0")"; S=$PWD
 . $S/tools/paths.sh
 TH=${THREADS:-4}; REF=$S/regress; O=$S/target/regress_out
+# (the references hold no label maps: run_profile.sh must not add them from the caller's environment)
+unset SRIF_SEM SRIF_SEMDELAY
 mkdir -p $O $REF $WROOT; rm -f $O/*
 FAILS=""; NPASS=0; MISSING=""
 pass() { echo "  PASS  $1${2:+  ($2)}"; NPASS=$((NPASS + 1)); }
@@ -213,9 +216,10 @@ if [ $MODE = full ]; then
   if [ $HAVET = 1 ]; then CONF="tum room1"; run room1 $B64 300 $TRKT -; check room1 2e-2; CONF=lam; else noT room1; fi
 fi
 
-# the default: run.sh itself, with the start alignment and (on LaMAria) the Aria profile it picks
+# the default: run.sh itself, with the start alignment and (on LaMAria) the Aria profile aria_v2 (the profile the
+# reference regress/default.ref was recorded with)
 sec "the default (run.sh, 300 frames, $TH threads)"
-if [ $HAVEL = 1 ]; then runsh default R_01_easy 300 TRACKS=$TRK; check default 2e-2; else noL default; fi
+if [ $HAVEL = 1 ]; then runsh default R_01_easy 300 TRACKS=$TRK PROFILE=aria_v2; check default 2e-2; else noL default; fi
 if [ $HAVET = 1 ]; then runsh default_room1 room1 300 TRACKS=$TRKT; check default_room1 2e-2; else noT default_room1; fi
 
 sec "thread-count independence"

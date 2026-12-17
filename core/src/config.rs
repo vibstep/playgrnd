@@ -59,6 +59,30 @@ pub struct Config {
     pub gate_mode: i32,
     /// STRIKES (3)
     pub max_strikes: i32,
+    /// GATE2=x (0: off), GATE2AGE=n (20): an observation of a point whose age (the observation's frame id minus the
+    /// frame id in which the estimator created the point, `Pt::born`) is at least n is judged by the gate x instead
+    /// of GATE (the newest-frame gate of GATEMODE=1 outside the INITGATE seconds, the gate of GATEMODE=0 and the gate
+    /// of the linearization, `ingest_ob`)
+    pub gate2: Real,
+    pub gate2_age: i32,
+    /// PHW2GATE=1 (with PHW2=1): the gates judge an observation that carries a direction weight by its residual
+    /// without the matrix, w (project(q) - z); the rows, the Huber weight and the solve keep w M (project(q) - z)
+    pub w2_gate: bool,
+    /// SIG2=f (0: off), SIG2AGE=n (20): an observation of a photometric point (not a corner track of the tracks file,
+    /// not a matcher point) whose age when it is made (as GATE2) is at least n has its weight `w` divided by f when it
+    /// joins its frame (sigma times f); the observation that creates the point and those of younger points keep theirs
+    pub sig2: Real,
+    pub sig2_age: i32,
+    /// STRIKEYOUNG=n (0: off; GATEMODE=1): a point whose age (as GATE2) is below n frames when the newest-frame gate
+    /// gives it a strike is dropped at that strike (`Brk::dead`), whatever STRIKES is
+    pub strike_young: i32,
+    /// STRIKEHEAL=k (0: off; GATEMODE=1): a point with strikes that the newest-frame gate judged and kept in k
+    /// consecutive frames in which it judged it has its strike count set back to 0 (a strike starts the run again;
+    /// frames in which it is not judged do not count)
+    pub strike_heal: i32,
+    /// SIGSTRIKE=f (0: off; GATEMODE=1): an observation of a photometric point (as SIG2) whose point has at least one
+    /// strike when the observation joins its frame has its weight `w` divided by f (with SIG2 both factors apply)
+    pub sig_strike: Real,
     /// RHO0 (.1): inverse distance of a new point before its depth is initialized
     pub rho0: Real,
     /// bounds of the inverse distance (not switches)
@@ -263,6 +287,14 @@ impl Config {
             cal_walk_sig: 1e-3 * env("CALROTRW", 3.16e-3),
             gate_mode: env("GATEMODE", 0.0) as i32,
             max_strikes: env("STRIKES", 3.0) as i32,
+            gate2: env("GATE2", 0.0),
+            gate2_age: env("GATE2AGE", 20.0) as i32,
+            w2_gate: env("PHW2GATE", 0.0) > 0.0,
+            sig2: env("SIG2", 0.0),
+            sig2_age: env("SIG2AGE", 20.0) as i32,
+            strike_young: env("STRIKEYOUNG", 0.0) as i32,
+            strike_heal: env("STRIKEHEAL", 0.0) as i32,
+            sig_strike: env("SIGSTRIKE", 0.0),
             rmax: env("LAT", 0.0) as i32 as usize,
             sel: env("SEL", 0.0) as i32,
             sel_base: env("SELBASE", 0.2),
@@ -309,6 +341,40 @@ impl Config {
             via_base: (env("VIABASE", 10.0) as i32).max(1) as usize,
         }
     }
+    /// (GATE2) the gate of an observation of age `age` (frames since its point was created) where the gate is `g`
+    #[inline]
+    pub fn gate_at(&self, g: Real, age: i32) -> Real {
+        if self.gate2 > 0.0 && age >= self.gate2_age {
+            self.gate2
+        } else {
+            g
+        }
+    }
+    /// (SIG2) the divisor of the weight of an observation of a photometric point of age `age` (None: unchanged)
+    #[inline]
+    pub fn sig2_at(&self, age: i32) -> Option<Real> {
+        if self.sig2 > 0.0 && age >= self.sig2_age {
+            Some(self.sig2)
+        } else {
+            None
+        }
+    }
+    /// (GATEMODE=1) a point with `s` strikes (this one included) and of age `age` at this strike is dropped: STRIKES,
+    /// and (STRIKEYOUNG) a young point at its strike
+    #[inline]
+    pub fn strike_out(&self, s: i32, age: i32) -> bool {
+        s >= self.max_strikes || (self.strike_young > 0 && age < self.strike_young)
+    }
+    /// (SIGSTRIKE) the divisor of the weight of an observation of a photometric point with `s` strikes (None:
+    /// unchanged)
+    #[inline]
+    pub fn sig_strike_at(&self, s: i32) -> Option<Real> {
+        if self.sig_strike > 0.0 && s > 0 {
+            Some(self.sig_strike)
+        } else {
+            None
+        }
+    }
     /// the values the members of `Brk` have before `main` sets them from the environment (what the self-test runs with)
     pub fn defaults() -> Config {
         Config {
@@ -347,6 +413,14 @@ impl Config {
             cal_walk_sig: 0.0,
             gate_mode: 0,
             max_strikes: 3,
+            gate2: 0.0,
+            gate2_age: 20,
+            w2_gate: false,
+            sig2: 0.0,
+            sig2_age: 20,
+            strike_young: 0,
+            strike_heal: 0,
+            sig_strike: 0.0,
             rmax: 0,
             sel: 0,
             sel_base: 0.2,
@@ -392,5 +466,44 @@ impl Config {
             via_t: 0.0,
             via_base: 10,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// (GATE2, SIG2) off by default; at and above the age the second value, below it the first
+    #[test]
+    fn gate2_sig2_by_age() {
+        let mut c = Config::defaults();
+        assert_eq!(c.gate_at(3.5, 1000), 3.5);
+        assert_eq!(c.sig2_at(1000), None);
+        c.gate2 = 5.0;
+        c.gate2_age = 20;
+        c.sig2 = 1.5;
+        c.sig2_age = 10;
+        assert_eq!(c.gate_at(3.5, 19), 3.5);
+        assert_eq!(c.gate_at(3.5, 20), 5.0);
+        assert_eq!(c.gate_at(3.5, 0), 3.5);
+        assert_eq!(c.sig2_at(9), None);
+        assert_eq!(c.sig2_at(10), Some(1.5));
+    }
+    /// (STRIKES, STRIKEYOUNG, SIGSTRIKE) off: STRIKES alone; on: a young point goes at its strike, the factor from
+    /// one strike on
+    #[test]
+    fn strikes_young_sig() {
+        let mut c = Config::defaults();
+        assert!(!c.strike_out(1, 0));
+        assert!(!c.strike_out(2, 1000));
+        assert!(c.strike_out(3, 0));
+        assert_eq!(c.sig_strike_at(5), None);
+        c.strike_young = 10;
+        c.sig_strike = 1.5;
+        assert!(c.strike_out(1, 9));
+        assert!(!c.strike_out(1, 10));
+        assert!(!c.strike_out(2, 50));
+        assert!(c.strike_out(3, 50));
+        assert_eq!(c.sig_strike_at(0), None);
+        assert_eq!(c.sig_strike_at(1), Some(1.5));
     }
 }

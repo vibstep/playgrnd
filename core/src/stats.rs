@@ -3,6 +3,22 @@
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub n_gate: i64,
+    /// (GATEMODE=1) of `n_gate`: the points the newest-frame gate removed, and their observations
+    pub n_gate_new: i64,
+    pub n_gate_new_obs: i64,
+    /// (PHW2GATE) newest-frame gate: observations with a direction weight judged, gated by the isotropic residual,
+    /// of those passed by the weighted one, passed by the isotropic residual and gated by the weighted one
+    pub w2g: [i64; 4],
+    /// (GATE2) observations judged by GATE2 and gated: the newest-frame gate, the gate of the linearization
+    pub g2: [i64; 2],
+    pub g2i: [i64; 2],
+    /// (SIG2) observations whose weight was divided by SIG2
+    pub n_sig2: i64,
+    /// (STRIKEYOUNG) points dropped young at a strike that STRIKES would have kept; (STRIKEHEAL) strike counts set
+    /// back to 0; (SIGSTRIKE) observations whose weight was divided by SIGSTRIKE
+    pub n_young: i64,
+    pub n_heal: i64,
+    pub n_sigs: i64,
     pub n_behind: i64,
     pub n_kf: i64,
     pub n_non_kf: i64,

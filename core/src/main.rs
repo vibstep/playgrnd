@@ -5,6 +5,7 @@
 //!   srif dump <tracks.txt> <observations> <out tracks.txt>  the same observations as a tracks file for fast.cpp
 //!   srif sim <seed> <T> <N> <L> [near|mid|far]              simulated data (sliding.cpp), errors and NEES
 //!   srif selftest                                           the elimination against dense algebra
+//!   srif smooth <records> <causal trajectory> <out>         backward smoothing of a run made with RTS=<records>
 use srif::Real;
 use srif::brk::Brk;
 use srif::cal::{self, CalSet};
@@ -65,6 +66,10 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
     let mode = if spin { "sim" } else { mode };
     if mode == "selftest" {
         return selftest::selftest();
+    }
+    // (smooth.rs) the backward pass over the records of a run made with RTS=<file>
+    if mode == "smooth" {
+        return srif::smooth::main(&args);
     }
     // (rig.rs) the cameras of the rig: from the CAM<k>_* keys, else from today's switches; the states a rig file
     // asks for (CAM<k>_STATES) go into CAL as tokens
@@ -150,7 +155,7 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         stamp_f = r.stamp_f;
         out = std::fs::File::create(&args[4]).ok().map(std::io::BufWriter::new);
     } else {
-        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest");
+        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest | srif smooth <records> <causal trajectory> <out>");
         return 2;
     }
     let d = Arc::new(d);
@@ -162,6 +167,52 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
     if cfg.log_rho && cfg.lift {
         eprintln!("LOGRHO is for non-lifted points");
         return 1;
+    }
+    // (PHW2GATE, GATE2, SIG2) the gates and the weights by the age of the point
+    if cfg.w2_gate && !(env("PHW2", 0.0) > 0.0) {
+        eprintln!("PHW2GATE=1: only with PHW2=1 (it judges the observations that carry a direction weight)");
+        return 1;
+    }
+    if (cfg.w2_gate || cfg.gate2 > 0.0 || cfg.sig2 > 0.0) && srif::gpu::on() {
+        eprintln!("PHW2GATE, GATE2, SIG2: not with GPU=1 (the GPU paths gate and weight the observations by GATE and the scalar weight)");
+        return 1;
+    }
+    if cfg.sig2 < 0.0 || cfg.gate2 < 0.0 {
+        eprintln!("SIG2, GATE2: positive (0: off)");
+        return 1;
+    }
+    // (STRIKEYOUNG, STRIKEHEAL, SIGSTRIKE) the strikes of the newest-frame gate
+    if cfg.strike_young < 0 || cfg.strike_heal < 0 || cfg.sig_strike < 0.0 {
+        eprintln!("STRIKEYOUNG, STRIKEHEAL, SIGSTRIKE: positive (0: off)");
+        return 1;
+    }
+    if (cfg.strike_young > 0 || cfg.strike_heal > 0 || cfg.sig_strike > 0.0) && cfg.gate_mode != 1 {
+        eprintln!("STRIKEYOUNG, STRIKEHEAL, SIGSTRIKE: only with GATEMODE=1 (the strikes of the newest-frame gate)");
+        return 1;
+    }
+    if cfg.sig_strike > 0.0 && srif::gpu::on() {
+        eprintln!("SIGSTRIKE: not with GPU=1 (as SIG2)");
+        return 1;
+    }
+    if attempt == 0 {
+        if cfg.w2_gate {
+            eprintln!("PHW2GATE: the gates judge an observation with a direction weight by its residual without the matrix, w (project(q) - z); the rows, the Huber weight and the solve keep w M (project(q) - z)");
+        }
+        if cfg.gate2 > 0.0 {
+            eprintln!("GATE2: an observation of a point of age {} frames or more is gated at {} instead of GATE {} (newest-frame gate outside the INITGATE seconds, gate of the linearization)", cfg.gate2_age, g6(cfg.gate2), g6(cfg.gate));
+        }
+        if cfg.sig2 > 0.0 {
+            eprintln!("SIG2: an observation of a photometric point of age {} frames or more when it is made has its sigma multiplied by {} (its weight divided)", cfg.sig2_age, g6(cfg.sig2));
+        }
+        if cfg.strike_young > 0 {
+            eprintln!("STRIKEYOUNG: a point younger than {} frames at a strike of the newest-frame gate is dropped at that strike (STRIKES {} for the others)", cfg.strike_young, cfg.max_strikes);
+        }
+        if cfg.strike_heal > 0 {
+            eprintln!("STRIKEHEAL: a point judged and kept by the newest-frame gate in {} consecutive frames in which it is judged has its strike count set back to 0", cfg.strike_heal);
+        }
+        if cfg.sig_strike > 0.0 {
+            eprintln!("SIGSTRIKE: an observation of a photometric point with a strike when it is made has its sigma multiplied by {} (its weight divided)", g6(cfg.sig_strike));
+        }
     }
     if mode == "sim" && cfg.scale_diag {
         e.w.truth = Some(d.clone());
@@ -195,6 +246,11 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
     if let Err(c) = e.mr_setup() {
         return c;
     }
+    // (RTS=<file>, rts.rs) the records of the backward smoothing (the file is made again at every restart of the
+    // start, VIAT / VIASN)
+    if let Err(c) = e.rts_setup() {
+        return c;
+    }
     let mut spin_log = srif::histsim::SpinLog::new(spin_truth.as_ref());
     // the states of calx.rs: their standard deviations are computed every CALCOVN-th frame (default 100) and at the
     // last one
@@ -220,6 +276,10 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         if let Err(c) = srif::pls::setup(&mut e, &d, &stamp) {
             return c;
         }
+    }
+    // (KFSHARP, kfsharp.rs) keyframes at sharp frames: the smear's inputs were loaded by pls.rs
+    if let Err(c) = e.kfs_setup(mode == "real", stamp.len()) {
+        return c;
     }
     // (timing.rs) the residual statistics are those of the front end's points
     e.w.tm.id0 = if mode == "real" { e.ph.id0 } else { 0 };
@@ -471,6 +531,9 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         }
         let _ = o.flush();
     }
+    // (RTS) the final record: the frames and keyrigs still present, the calibration (the file is flushed here: the
+    // process ends with `exit`, which runs no destructor)
+    e.rts_final();
     if let Some(sl) = state_log.as_mut() {
         let _ = sl.flush();
     }
@@ -524,6 +587,31 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         st.n_drop_imm,
         g6(100.0 * st.n_drop_imm as f64 / na)
     );
+    if c.gate2 > 0.0 {
+        eprintln!(
+            "  GATE2: gate {} from age {}: newest-frame gate: judged {} gated {} ({} %); gate of the linearization: judged {} gated {} ({} %)",
+            g6(c.gate2),
+            c.gate2_age,
+            st.g2[0],
+            st.g2[1],
+            g6(100.0 * st.g2[1] as f64 / st.g2[0].max(1) as f64),
+            st.g2i[0],
+            st.g2i[1],
+            g6(100.0 * st.g2i[1] as f64 / st.g2i[0].max(1) as f64)
+        );
+    }
+    if c.sig2 > 0.0 {
+        eprintln!("  SIG2: sigma times {} from age {}: observations given the factor {} ({} % of the observations given)", g6(c.sig2), c.sig2_age, st.n_sig2, g6(100.0 * st.n_sig2 as f64 / na));
+    }
+    if c.strike_young > 0 {
+        eprintln!("  STRIKEYOUNG: below age {}: points dropped at a strike that STRIKES would have kept {}", c.strike_young, st.n_young);
+    }
+    if c.strike_heal > 0 {
+        eprintln!("  STRIKEHEAL: after {} frames judged and kept: strike counts set back to 0 {}", c.strike_heal, st.n_heal);
+    }
+    if c.sig_strike > 0.0 {
+        eprintln!("  SIGSTRIKE: sigma times {}: observations given the factor {} ({} % of the observations given)", g6(c.sig_strike), st.n_sigs, g6(100.0 * st.n_sigs as f64 / na));
+    }
     if c.lift {
         eprintln!(
             "  lifted points: transports {}, points finished {}, taken back to the non-lifted form {}, lifted in place {} (CHK: transport map against geometry {}, its derivative on the point against finite differences {}, observation rows against the model (FEJ=0) {}, residual kept on the way back {}, time spanned by the inertial samples between hosts off by {} s, residual of a row through the inertial link against the geometric one {})",
@@ -550,6 +638,7 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
     }
     e.hist_report();
     e.mr_report();
+    e.kfs_report();
     let c = &e.w.cfg;
     let st = &e.st;
     if c.rmax > 0 {
@@ -575,6 +664,7 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         // ---- hook of the photometric front end
         photo::photo_done(&mut e);
         srif::photo::lplog::done();
+        srif::gatelog::done(e.st.n_gate_new, e.st.n_gate_new_obs);
         e.pls_done();
     }
     // (timing.rs) the cameras at the moved pose

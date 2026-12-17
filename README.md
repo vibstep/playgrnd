@@ -6,6 +6,24 @@ are eliminated into a dense block, and points are never coupled to each other. A
 a corner tracker. It runs on TUM-VI and on LaMAria (Aria glasses) recordings, reading LaMAria's `.vrs` files directly.
 This folder holds everything needed to build it, fetch a recording, run it and evaluate the result.
 
+## Baselines
+
+This is baseline **n.2** (2026-12-05), the consolidation of the Aria profile. Over n.1 the profile `aria` adds the
+linear cross-blurred alignment (`PHXBLUR=3`, where the recording has exposures), switches the elevation sky rule off
+(`SKYEL=-100`) and carries the label-map rule (people, animals and water dropped; the inside of the sky dropped, its
+edge only for far points), which acts when label maps are given, from a file (`SEMMASK`, `SRIF_SEM`) or computed
+during the run (`SEMLIVE`, `tools/sem_server.py`; section "Settings"). The profile of n.1 is kept as `aria_v2`. New
+switches, off by default: consider states (`CONS`), backward smoothing (`RTS`, `srif smooth`), and several of the
+front end, the gate and the keyrigs.
+
+Earlier baselines:
+
+- n.1 (2026-11-28): the first version; its Aria profile (calibration states with their safe start, parasitic-light
+  row time, the Earth's vertical rate, historical keyrigs) is now `aria_v2`.
+
+The measurements further down this page were made with n.1 (runs of 2026-11-27). Changes per baseline:
+[CHANGELOG.md](CHANGELOG.md).
+
 ## Prerequisites
 
 - Linux on x86-64 (developed on Ubuntu 26.04; the build uses `-C target-cpu=native`, `.cargo/config.toml`).
@@ -183,7 +201,8 @@ Environment variables; the scripts read them through `tools/paths.sh`.
 | `JOBS` | 4 | compiler jobs of `build.sh` (`vrs/build_vrs.sh`: 2) |
 | `MEMMAX` | half of the RAM | memory guard: limit (MB) of all guarded commands together |
 | `MEMCAP` | 6000 | virtual memory cap (MB) of one estimator run |
-| `PROFILE` | `aria` on LaMAria, none on TUM-VI | device profile (`run.sh ... PROFILE=<name>`): `aria`, `aria_rgb` (+ the RGB camera, about 80 % more time per frame), `tumvi` (empty), `none` (run.sh's settings alone), or a `.env` file |
+| `PROFILE` | `aria` on LaMAria, none on TUM-VI | device profile (`run.sh ... PROFILE=<name>`): `aria`, `aria_rgb` (+ the RGB camera, about 80 % more time per frame), `aria_v2`, `aria_v1` (earlier Aria profiles), `tumvi` (empty), `none` (run.sh's settings alone), or a `.env` file |
+| `SRIF_SEM`, `SRIF_SEMDELAY`, `SRIF_SEMLIVE` | - | label maps of the profile runs: `SEMMASK=<SRIF_SEM>/<seq>.sem` when that file exists, `SEMDELAY=<SRIF_SEMDELAY>`, `SEMLIVE=<SRIF_SEMLIVE>` when no label-map file is given (section "Label maps" below) |
 | `VRS_PREFIX` | `~/vio_ref/vrs_src` | the VRS library (build and `vrs/build_vrs.sh`) |
 | `LAMARIA_SRC`, `LAMARIA_PY` | `~/vio_ref/lamaria_official/{src,venv/bin/python}` | the official scorer |
 | `CARGO_HOME` | `~/.cargo` | the Rust toolchain |
@@ -194,9 +213,36 @@ gone wrong is killed instead of the machine. Without a systemd user session only
 and a warning is printed; everything else works the same.
 
 **Profiles** (`profiles/*.env`, applied by `run_profile.sh`): `KEY=value` lines added after `run.sh`'s settings.
-`aria`: calibration states with their safe start, the parasitic-light row time (where the recording has exposures),
-the Earth's vertical rate, historical keyrigs. All switches: [core/README.md](core/README.md); design:
-[docs/DESIGN.md](docs/DESIGN.md).
+`aria`: calibration states with their safe start, the parasitic-light row time and the linear cross-blurred alignment
+(both where the recording has exposures), the Earth's vertical rate, historical keyrigs, the elevation sky rule off,
+and the parameters of the label-map rule (people, animals and water dropped; the inside of the sky dropped, its edge
+only for far points), which act only when a label map is given. `aria_v2` and `aria_v1` are earlier versions of the
+Aria profile, kept so that their runs stay reproducible. The RGB camera profile (`PROFILE=aria_rgb`) remains an option
+to enable on demand. All switches: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
+
+**Label maps** (`SEMMASK`; format in [core/README.md](core/README.md)) are written by a separate tool, one file per
+recording. `run_profile.sh` takes them from the environment: with `SRIF_SEM=<dir>`, a run on `<seq>` gets
+`SEMMASK=<dir>/<seq>.sem` when that file exists and the caller gives no `SEMMASK`; without the file the run goes on
+without label maps (the profile's rule is then inactive, one log line says so). `SRIF_SEMDELAY=<n>` adds
+`SEMDELAY=<n>` (label maps applied n frames per map late, as from a labelling network running beside the estimator)
+unless the caller gives `SEMDELAY`.
+
+The maps can also be computed while the estimator runs (`SEMLIVE=<command>`, core/README.md "Live label maps"): the
+estimator starts the label-map server `tools/sem_server.py` as a child process, sends it the two camera images of every
+20th frame (`SEMEVERY`) and applies the maps it returns. The server needs Python with numpy, onnxruntime (the GPU
+build for CUDA; `SEM_PROVIDER=cpu` forces the CPU) and Pillow, and two model files named by the environment:
+`SEM_MODEL`, the public DINOv2 ViT-L/14 backbone exported to ONNX (input 1 x 3 x 784 x 784, float16 weights, output
+the normalized patch tokens), and `SEM_HEAD`, the public DINOv2 linear ADE20K segmentation head with its batch
+normalization folded in, saved as `.npz` (the head comment of `tools/sem_server.py` gives the details). A small
+wrapper script that sets the interpreter, its library path and the two variables and ends with
+`exec python -I tools/sem_server.py` is the usual command. Computing a recording's maps once and reusing them:
+`run.sh <tag> <seq> SEMLIVE=<wrapper> SEMDELAY=<n> SEMSAVE=<dir>/<seq>.sem` writes every map received to a file of the
+`SEMMASK` format; later runs read it with `SRIF_SEM=<dir>` (or `SEMMASK=<dir>/<seq>.sem`) and `SEMDELAY=<n>`, and with
+the same `SEMDELAY` give the same output as the live run. Live runs: `SEMLIVE=<wrapper> SEMDELAY=<n>` applies each map
+at a fixed frame and waits for a late one (reproducible); without `SEMDELAY` each map is applied when it arrives (not
+reproducible run to run). `SRIF_SEMLIVE=<wrapper>` in the environment makes `run_profile.sh` add
+`SEMLIVE=<wrapper>` when the caller gives neither `SEMMASK` nor `SEMLIVE` and `SRIF_SEM` gave no file. A server on
+the GPU needs a larger virtual-memory cap than `run.sh`'s default (`MEMCAP=16000`).
 
 **Rig files** (`core/rigs/*.rig`: `aria`, `aria_rgb`, `tumvi`, `sim_c4`) are built into the binary: `RIG=<name>`
 needs no source tree; `RIGDIR=<dir>` reads `<dir>/<name>.rig` instead, `RIG=<path>` a file. The default uses none.
@@ -211,7 +257,7 @@ needs no source tree; `RIGDIR=<dir>` reads `<dir>/<name>.rig` instead, `RIG=<pat
 | `eval_tumvi.sh`, `eval_lamaria.sh` | the evaluations end to end |
 | `batch.sh`, `score.sh` | many runs from a jobs file; the official score |
 | `build.sh`, `regress.sh`, `regress/` | build; the regression suite and its stored references |
-| `tools/` | `paths.sh` (settings), `memguard.sh`, `lamaria_score.py` (the scorer's wrapper) |
+| `tools/` | `paths.sh` (settings), `memguard.sh`, `lamaria_score.py` (the scorer's wrapper), `sem_server.py` (the label-map server of `SEMLIVE`) |
 | `calib/tumvi_kb.txt` | TUM-VI camera calibration (Kannala-Brandt, both cameras; the dataset's 512 x 512 calibration) |
 | `profiles/` | device profiles, latitudes of the LaMAria recordings |
 | `core/` | the estimator (`srif`), rig files |

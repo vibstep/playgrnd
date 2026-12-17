@@ -1281,6 +1281,12 @@ impl crate::brk::Brk {
                 s[(k + j, nc + j)] = v;
             }
         }
+        // (RTS, rts.rs) the release of the safe start is a step of the calibration as well (the variance it adds is
+        // the filter's model): its record, as for the walk. (RTS, open) a second hook beside `cal_walk`'s: without
+        // it RTSCAL=3 would tie the calibration before and after the release by the walk alone
+        if self.rts.on {
+            self.rts_cal(&s, crate::rts::SUB_RELEASE);
+        }
         let piv = partial_qr(&mut s, nc, crate::prec!(1e-11, 1e-5));
         let r = tri_qr(&blk(&s, piv, nc, k + nc - piv, k + 1));
         self.rx = M::zeros(k, k);

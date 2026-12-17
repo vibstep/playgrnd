@@ -1,9 +1,9 @@
 #!/bin/bash
 # run_profile.sh <profile> <tag> <seq> [ENV=val ...] : srif/run.sh with the default of a device family.
 # A profile holds what is ADDED to run.sh's own defaults (which hold the start alignment).
-#   <profile>  aria | aria_rgb | tumvi | aria_v1 (srif/profiles/<profile>.env) or a path to a .env file: plain
-#              KEY=value lines, given to run.sh as ENV=val after its own settings; keys starting with RP_ are resolved
-#              here per recording:
+#   <profile>  aria | aria_rgb | tumvi | aria_v2 | aria_v1 (srif/profiles/<profile>.env) or a path to a .env file:
+#              plain KEY=value lines, given to run.sh as ENV=val after its own settings; keys starting with RP_ are
+#              resolved here per recording:
 #                RP_LAMARIA_ONLY=<p1,p2,..> keys starting with one of these prefixes are dropped unless the recording
 #                                      is a LaMAria one (a folder <data>/lamaria/<seq>/raw); e.g. CAL: no
 #                                      calibration states on TUM-VI (run.sh's CAL=r0t0r1t1 stays)
@@ -11,16 +11,22 @@
 #                                      relative to the work root, or absolute); otherwise the keys starting with
 #                                      CALMEAN are dropped (the states start from the factory values; the rest of the
 #                                      calibration start stays)
-#                RP_NEEDS_EXPO=<prefix> keys starting with <prefix> are dropped unless <PHDIR>/cam0/expo.csv and
-#                                      cam1/expo.csv exist (PHDIR: the one of the command line, else run.sh's
-#                                      <data>/lamaria/<seq>/raw)
+#                RP_NEEDS_EXPO=<p1,p2,..> keys starting with one of these prefixes are dropped unless
+#                                      <PHDIR>/cam0/expo.csv and cam1/expo.csv exist (PHDIR: the one of the command
+#                                      line, else run.sh's <data>/lamaria/<seq>/raw)
 #                RP_LATTAB=<file>      (relative to srif/profiles) EARTHLAT=<latitude of the recording, else the '*'
 #                                      line> on a LaMAria recording; nothing elsewhere
 #   [ENV=val]  last, override everything (BIN=, MAXF=, OMP_NUM_THREADS=, OBSLOG=/dev/null, ...).
+# Label maps (core/README.md, SEMMASK) from the environment, for any profile:
+#   SRIF_SEM=<dir>       SEMMASK=<dir>/<seq>.sem when that file exists and SEMMASK is not given (command line or
+#                        environment); otherwise nothing (the profile's label-map rule stays inactive)
+#   SRIF_SEMDELAY=<n>    SEMDELAY=<n> unless SEMDELAY is given (command line or environment)
+#   SRIF_SEMLIVE=<cmd>   SEMLIVE=<cmd> (live label maps from a label-map server, tools/sem_server.py) when neither
+#                        SEMMASK nor SEMLIVE is given (command line or environment) and SRIF_SEM gave no file
 # Binary: BIN of the command line, else the default binary of run.sh (<bindir>/srif, tools/paths.sh).
 # The resolved switches are printed to stderr before run.sh starts.
 S=$(cd "$(dirname "$0")" && pwd); . $S/tools/paths.sh
-[ $# -ge 3 ] || { sed -n '2,21p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,27p' "$0"; exit 2; }
 prof=$1; tag=$2; seq=$3; shift 3
 case $prof in */*|*.env) pf=$prof;; *) pf=$S/profiles/$prof.env;; esac
 [ -s "$pf" ] || { echo "run_profile.sh: no profile $pf"; exit 2; }
@@ -39,7 +45,8 @@ while IFS= read -r ln || [ -n "$ln" ]; do
   esac
 done < "$pf"
 phdir=$LAMD/$seq/raw; bin=$SRIF_BINDIR/srif
-for a in "$@"; do case $a in PHDIR=*) phdir=${a#*=};; BIN=*) bin=${a#*=};; esac; done
+semgiven=${SEMMASK:+1}; delgiven=${SEMDELAY:+1}; livegiven=${SEMLIVE:+1}; semfile=
+for a in "$@"; do case $a in PHDIR=*) phdir=${a#*=};; BIN=*) bin=${a#*=};; SEMMASK=*) semgiven=1;; SEMDELAY=*) delgiven=1;; SEMLIVE=*) livegiven=1;; esac; done
 lam=0; lamaria $seq && lam=1
 drop() { local p=$1 out=() x; for x in "${kv[@]}"; do case $x in $p*) ;; *) out+=("$x");; esac; done; kv=("${out[@]}"); }
 note=()
@@ -52,8 +59,8 @@ if [ -n "$calmeandir" ]; then
   else drop CALMEAN; note+=("no thermal table: CALMEAN* dropped"); fi
 fi
 if [ -n "$needexpo" ]; then
-  if [ -s $phdir/cam0/expo.csv ] && [ -s $phdir/cam1/expo.csv ]; then note+=("exposures: $needexpo* on")
-  else drop $needexpo; note+=("no expo.csv: $needexpo* off"); fi
+  if [ -s $phdir/cam0/expo.csv ] && [ -s $phdir/cam1/expo.csv ]; then note+=("exposures: ${needexpo//,/* }* on")
+  else for p in ${needexpo//,/ }; do drop $p; done; note+=("no expo.csv: ${needexpo//,/* }* off"); fi
 fi
 if [ -n "$lattab" ]; then
   if [ $lam = 1 ]; then
@@ -61,5 +68,13 @@ if [ -n "$lattab" ]; then
     if [ -n "$lat" ]; then kv+=("EARTHLAT=$lat"); note+=("EARTHLAT=$lat"); else note+=("no latitude"); fi
   else note+=("not LaMAria: no latitude"); fi
 fi
+if [ -n "${SRIF_SEM:-}" ] && [ -z "$semgiven" ]; then
+  if [ -d "$SRIF_SEM" ] && [ -s "$SRIF_SEM/$seq.sem" ]; then kv+=("SEMMASK=$SRIF_SEM/$seq.sem"); note+=("label maps $SRIF_SEM/$seq.sem"); semfile=1
+  else note+=("no label maps $SRIF_SEM/$seq.sem"); fi
+fi
+if [ -n "${SRIF_SEMLIVE:-}" ] && [ -z "$semgiven" ] && [ -z "$livegiven" ] && [ -z "$semfile" ]; then
+  kv+=("SEMLIVE=$SRIF_SEMLIVE"); note+=("live label maps SEMLIVE=$SRIF_SEMLIVE")
+fi
+if [ -n "${SRIF_SEMDELAY:-}" ] && [ -z "$delgiven" ]; then kv+=("SEMDELAY=$SRIF_SEMDELAY"); note+=("SEMDELAY=$SRIF_SEMDELAY"); fi
 echo "run_profile.sh $prof $seq: ${note[*]}; BIN=$bin; ${kv[*]}" >&2
 exec $S/run.sh $tag $seq "${kv[@]}" BIN=$bin "$@"

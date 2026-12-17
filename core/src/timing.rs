@@ -400,11 +400,11 @@ impl Win {
         }
         let jac = match jac {
             Some(j) if want != 0 => j,
-            _ => return Some(o.w * (self.cam.project(&q, None) - o.z)),
+            _ => return Some(o.wres(self.cam.project(&q, None) - o.z)),
         };
         let mut pi = M23::zeros();
-        let r = o.w * (self.cam.project(&q, Some(&mut pi)) - o.z);
-        pi *= o.w;
+        let r = o.wres(self.cam.project(&q, Some(&mut pi)) - o.z);
+        o.wjac(&mut pi);
         jac.rs = true;
         if want & JF != 0 {
             let mut d = M3::zeros();
@@ -497,6 +497,8 @@ impl Brk {
             for o in &h.obs {
                 // (the residuals of the photometric observations, per camera)
                 if o.id >= w.tm.id0 && o.cam < n && o.w > 0.0 {
+                    // (PHW2: the residuals over w here are project(q) - z: the observation without its matrix)
+                    let o = &o.no_m();
                     if let Some(p) = self.pt.get(&o.id) {
                         if p.act && (w.cfg.prob == 0 || p.adm) {
                             if let Some(r) = w.obs_r(&h.x, o, p, &p.f) {
@@ -1234,7 +1236,7 @@ mod tests {
             p.hi = -1;
             let u = p.ra.transpose() * (pw - p.ca);
             let f = V3::new(u.x / u.z, u.y / u.z, 1.0 / u.z);
-            let o = Ob { id: 0, cam, z, w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: 7 };
+            let o = Ob { id: 0, cam, z, w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: 7, wm: None };
             let r = w.obs_res(&x, &o, &p, &f, false, 0, None).expect("in front");
             assert!(r.norm() < crate::tol(1e-9), "case {}: residual {} at tau {}", case, r.norm(), tau);
             // the global shutter: the row does not matter
@@ -1274,7 +1276,9 @@ mod tests {
             // (cases 12..: a row near an end of the image, the time at an end of the window, which is set around it;
             //  not on a sample boundary of the table, where the rate jumps and a difference quotient straddles it)
             let rf = if case >= 12 { if case % 4 < 2 { -0.4837 } else { 0.4837 } } else { 0.8 * v3(1.0).x };
-            let o = Ob { id: 0, cam, z: V2::new(3.0, -2.0), w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: 7 };
+            // (every third case with a direction weight, PHW2: the residual w M (project - z))
+            let wm = if case % 3 == 2 { Some(crate::points::Wm2::new(0.9, 0.35, -0.2, 0.15)) } else { None };
+            let o = Ob { id: 0, cam, z: V2::new(3.0, -2.0), w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf, fid: 7, wm };
             w.tm.c[cam].col = [40, 41];
             if case >= 12 {
                 let t = w.tm.tau(cam, &w.x.v.rs[cam], 7, rf) as f64;
@@ -1316,12 +1320,13 @@ mod tests {
                 }
             }
             // the measurement (what the intrinsics states act through: Ob::z holds z(K0) + Gz dK, calx.rs): -w I
+            // (-w M with a direction weight: the column `Ob::wcol_neg` gives the intrinsics)
             for c in 0..2 {
                 let mut e = V2::zeros();
                 e[c] = h;
                 let (op, om) = (Ob { z: o.z + e, ..o }, Ob { z: o.z - e, ..o });
-                let mut an = V2::zeros();
-                an[c] = -o.w;
+                let (a0, a1) = if c == 0 { o.wcol_neg(1.0, 0.0) } else { o.wcol_neg(0.0, 1.0) };
+                let an = V2::new(a0, a1);
                 chk("measurement", c, an, w.obs_res_at(&x, &op, &p, &f, xho, &w.tc, 0, None), w.obs_res_at(&x, &om, &p, &f, xho, &w.tc, 0, None));
             }
             // the two time states (a global shutter has no readout column); at a window end only the side inside
@@ -1392,7 +1397,7 @@ mod tests {
         let x = w.fr[0].x;
         let p = Pt { ra: exp_r(&V3::new(0.1, 0.2, -0.1)), ca: V3::new(0.2, 0.1, -0.3), hi: -1, ..Default::default() };
         let f = V3::new(0.1, -0.07, 0.35);
-        let o = Ob { id: 0, cam: 2, z: V2::new(3.0, -2.0), w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: 0.2, fid: 7 };
+        let o = Ob { id: 0, cam: 2, z: V2::new(3.0, -2.0), w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: 0.2, fid: 7, wm: None };
         let mut jac = ObsJac::zeros();
         let r0 = w.obs_res_at(&x, &o, &p, &f, None, &w.tc, JF | JX, Some(&mut jac)).unwrap();
         let tau = w.tm.tau(2, &w.x.v.rs[2], 7, 0.2);

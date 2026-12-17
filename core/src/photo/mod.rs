@@ -4,7 +4,8 @@
 //! A point is created on a gradient pixel of the newest image of a camera, keeps an intensity template from that
 //! image, and in every later frame its template is aligned on intensity starting from where the estimator predicts
 //! it (state of the new frame after the inertial prediction, current estimate of the point). The aligned position is
-//! an ordinary observation `Ob { id, cam, z, w }` of the estimator, with scalar weight PHW. The point itself is an
+//! an ordinary observation `Ob { id, cam, z, w }` of the estimator, with scalar weight PHW (PHW2=1: and the 2x2
+//! direction weight `Ob::wm` from the alignment's Hessian, track.rs `View::w2`). The point itself is an
 //! ordinary point of the estimator (created by `add_frame` at its first observation, depth by `init_depth` from its
 //! stereo pair or from its second frame); gating and strikes are the estimator's (GATEMODE=1): a track it drops
 //! (`dead`) or a point it erases ends here too.
@@ -20,11 +21,13 @@
 //!
 //! The estimator keeps a point that has rows as long as `last_fr[id]` says more observations may come: the front end
 //! owns that entry for its points (i32::MAX while the template is tracked, the last frame seen once it is dropped,
-//! last frame seen + GAPMAX for a point kept to be found again, REACQ).
+//! last frame seen + GAPMAX for a point kept to be found again, REACQ). PHRETRY leaves `last_fr` as it is; a point in
+//! its retry window is held by the estimator's removal test (`Photo::is_rt`, slide.rs `gone_pt`; track.rs `rt_lost`).
 //!
 //! Modules: `img` (images, PNG, pyramid), `align` (templates, alignment, 2x2 eigen-decomposition as Eigen), `cand`
 //! (candidate pixels), `track` (the per-frame work: `photoObs`, `phStereoInit`, `photoTrack`, `photoReacquire`,
-//! `photoRealign`), this file (state, options, hooks). What it uses of the estimator: `Brk::w` (frames `fr`,
+//! `photoRealign`), `sem` (SEMMASK: points on masked semantic classes dropped; its hook `sem_frame` is called by
+//! `add_frame` after `photo_track`), `sem_live` (SEMLIVE: the label-map server's child process and worker thread), this file (state, options, hooks). What it uses of the estimator: `Brk::w` (frames `fr`,
 //! extrinsics `rc`, `tc` at their current estimates, camera model `cam`, switches `cfg`, `k`, `ld`, `dense_delta`,
 //! `mature`), `Brk::pt` (`f`, `lin`, `a`, `d`, `refs`, `host`, `hi`, `hcam`, `ra`, `ca`, `moved`), `Brk::dead`,
 //! `Brk::last_fr`, `Brk::build_refs`, `Brk::optimize`. The intrinsics are the factory ones of PHCAL, fixed.
@@ -35,6 +38,9 @@ pub mod cand;
 mod fe_gpu;
 pub mod img;
 pub mod lplog;
+pub mod renew;
+pub mod sem;
+pub mod sem_live;
 mod track;
 
 use crate::brk::Brk;
@@ -58,8 +64,13 @@ pub(crate) const PHD: Real = 2.0;
 pub struct Opts {
     /// PHXBLUR (0): cross-blurred alignment at level 0 when the host's and the target's smear segments
     /// differ by more than PHXBMIN (0.75 px); PHXBM (5) margin of the stored patch (px), PHXBN (9) samples along a
-    /// segment at most (one every 0.5 px); the smear: the rotation of the frame over the exposure (pls.rs FrSh)
+    /// segment at most (one every 0.5 px); the smear: the rotation of the frame over the exposure (pls.rs FrSh).
+    /// `xblur`: on in any mode; `xb_mode` 1 (PHXBLUR=1): template x target segment against image x host segment;
+    /// 2 (PHXBLUR=2): only the extras of the smallest common blur (align.rs `xblur_extra`); 3 (PHXBLUR=3): only the
+    /// extras of the linear common blur (align.rs `xblur_linear`), scaled by `xb_k` (PHXBK, 1; in (0, 1]); 0: off
     pub xblur: bool,
+    pub xb_mode: u8,
+    pub xb_k: Real,
     pub xb_min: Real,
     pub xb_m: i32,
     pub xb_n: usize,
@@ -108,11 +119,20 @@ pub struct Opts {
     pub rho_max: Real,
     /// PHW (1): weight of a photometric observation
     pub w: Real,
+    /// PHW2 (0): every observation made by a patch alignment gets the direction weight M = A F A^-1 of its patch
+    /// (`Ob::wm`, align.rs `w2_rel`) on top of the scalar weight; PHW2SIG (PHSIG) intensity sigma and PHW2MIN (SIGPX)
+    /// floor of the position sigma (px) of F
+    pub w2: bool,
+    pub w2_sig: Real,
+    pub w2_min: Real,
     /// PHSZ (.9), PHSU (.1): correlation of a stereo match at creation; margin of an ambiguous one
     pub sz: Real,
     pub su: Real,
     /// PHCORN (0): corner-like points only (ratio of the eigenvalues of the patch Hessian)
     pub corn: Real,
+    /// PHCANDCORN (0): the candidate of a cell is the pixel of largest corner response (smaller eigenvalue of the
+    /// structure tensor over the template's window) among those above the gradient threshold (cand.rs)
+    pub cand_corn: bool,
     /// PHFAR (1), PHMONO (1): largest share of far points and of points of unknown depth
     pub far_frac: Real,
     pub mono_frac: Real,
@@ -140,6 +160,14 @@ pub struct Opts {
     pub re_ang: Real,
     /// REW (1): weight of the observation of a point found again
     pub re_w: Real,
+    /// PHRETRY (0: off): a point lost by the front end (with rows in the estimator) is tried again by the plain
+    /// alignment from its predicted place (host camera, then the other one; the normal limits of a tracked point) in
+    /// each of the next `rt_n` frames, whatever the keyrig conditions; accepted only within PHRETRYD (2.5) px of the
+    /// prediction, no consensus test; its observation has the weight PHRETRYW (PHW). The estimator keeps the point
+    /// through the window (`last_fr`); after it, if not found, all is as without the switch
+    pub rt_n: i32,
+    pub rt_d: Real,
+    pub rt_w: Real,
     /// (rig.rs) the auxiliary cameras (2 ..; `CAM<k>_FE=aux`; the RGB camera of RGB=1 is one): their options by camera
     /// index, and the list of them in order
     pub aux: [AuxO; crate::MAXCAM],
@@ -184,6 +212,8 @@ impl Default for Opts {
     fn default() -> Self {
         Opts {
             xblur: false,
+            xb_mode: 0,
+            xb_k: 1.0,
             xb_min: 0.75,
             xb_m: 5,
             xb_n: 9,
@@ -210,9 +240,13 @@ impl Default for Opts {
             max_r: 230.0,
             rho_max: 4.0,
             w: 1.0,
+            w2: false,
+            w2_sig: 10.0,
+            w2_min: 0.3,
             sz: 0.9,
             su: 0.1,
             corn: 0.0,
+            cand_corn: false,
             far_frac: 1.0,
             mono_frac: 1.0,
             near_d: 0.5,
@@ -229,6 +263,9 @@ impl Default for Opts {
             re_r: 24.0,
             re_ang: 35.0,
             re_w: 1.0,
+            rt_n: 0,
+            rt_d: 2.5,
+            rt_w: 1.0,
             aux: [AuxO::default(); crate::MAXCAM],
             naux: 0,
             auxc: [0; crate::MAXCAM],
@@ -236,7 +273,8 @@ impl Default for Opts {
     }
 }
 
-/// A point of the front end
+/// A point of the front end. "Host" below is the template's view: the frame of creation, or (PHRENEW, renew.rs) the
+/// frame its template was last taken in; the point of the estimator is not affected by either.
 #[derive(Clone, Debug)]
 pub struct PPt {
     /// host pixel
@@ -251,6 +289,9 @@ pub struct PPt {
     /// frame of creation, last frame with an observation
     pub born: i32,
     pub seen: i32,
+    /// (PHRENEW) frame the template was taken in (-1: `born`, never renewed; `tpl_fr`), renewals
+    pub tf: i32,
+    pub nr: i32,
     pub stereo: bool,
     /// at creation: 0 near (stereo disparity), 1 far (stereo, no disparity), 2 unknown (no stereo match)
     pub cls: usize,
@@ -266,9 +307,36 @@ pub struct PPt {
     /// (PLS, pls.rs) time of the host pixel's row against the stamp of its image (s; 0: model not used)
     pub dh: Real,
     /// (PHXBLUR) the level-0 patch with margin around the host pixel (align.rs `make_patch`; empty: none)
-    /// and the host image's smear segment there (pixels: the image motion over the exposure)
+    /// and the host image's smear segment there (pixels: the image motion over the exposure; PHRENEW: set also
+    /// without PHXBLUR, NaN where unknown)
     pub tm: Vec<f32>,
     pub vh: V2,
+    /// (PHRETRY) dormant in its retry window (the estimator's `last_fr` extended to `lost_fr` + PHRETRY); found by the
+    /// retry so far
+    pub rt: bool,
+    pub nrt: i32,
+    /// (HISTID) a dormant point of a keyrig: its pending identification with a live point (track.rs `id_step`)
+    pub idp: IdPend,
+}
+
+/// (HISTID) the pending identification of a dormant point of a keyrig (A) with a live point (B): B's identifier (-1:
+/// none), the camera, consecutive frames in which the pair passed, the last of them, the offset (aligned - predicted
+/// pixel of A, px) at the first of them
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdPend {
+    pub b: i32,
+    pub c: usize,
+    pub n: i32,
+    pub fr: i32,
+    pub off0: V2,
+}
+impl IdPend {
+    pub const NONE: IdPend = IdPend { b: -1, c: 0, n: 0, fr: -1, off0: V2::new(0.0, 0.0) };
+}
+impl Default for IdPend {
+    fn default() -> Self {
+        IdPend::NONE
+    }
 }
 impl Default for PPt {
     fn default() -> Self {
@@ -280,6 +348,8 @@ impl Default for PPt {
             t: Vec::new(),
             born: 0,
             seen: 0,
+            tf: -1,
+            nr: 0,
             stereo: false,
             cls: 2,
             hc: 0,
@@ -290,6 +360,20 @@ impl Default for PPt {
             dh: 0.0,
             tm: Vec::new(),
             vh: V2::zeros(),
+            rt: false,
+            nrt: 0,
+            idp: IdPend::NONE,
+        }
+    }
+}
+impl PPt {
+    /// the frame the template was taken in (the frame of creation unless PHRENEW renewed it)
+    #[inline]
+    pub fn tpl_fr(&self) -> i32 {
+        if self.tf >= 0 {
+            self.tf
+        } else {
+            self.born
         }
     }
 }
@@ -329,6 +413,24 @@ pub struct Photo {
     /// offsets from the prediction (px)
     pub hk_stat: [i64; 3],
     pub hk_off: f64,
+    /// (HISTREHOST) re-hosted kept points: tries (point-frames), aligned, accepted by the consensus of their group,
+    /// groups with a consensus
+    pub hr_stat: [i64; 4],
+    /// (HISTID) identification of dormant points of keyrigs with live points: pairs considered, alignments started at
+    /// a live point's pixel, accepted by appearance, pairs that reached the persistence, of those whose live point
+    /// went to another point of a keyrig in the same frame, identified (accepted by the consensus), live points
+    /// retired, refused by the consensus: too few finds in the frame, off the median; sum of the offsets of the
+    /// identified finds from the prediction (px). Pairs and alignments are counted per frame.
+    pub hi_stat: [i64; 9],
+    pub hi_off: f64,
+    /// (HISTID) alignments at a live point's pixel refused: by the alignment's tests (projection/warp, off image or
+    /// failed, zncc, moved too far, no information), ended farther than HISTIDD from the live point's pixel
+    pub hi_fail: [i64; 6],
+    /// (HIST) finds of points of keyrigs accepted by the consensus, by frames since the loss (track.rs `id_gap_bin`):
+    /// 0 by plain alignment, 1 by identification (HISTID)
+    pub hi_gap: [[i64; 6]; 2],
+    /// (HISTIDLOG) one line per identification
+    pub(crate) hi_log: Option<std::io::BufWriter<std::fs::File>>,
     /// PHOTO: 0 off, 1 in addition to the corner tracks of the tracks file, 2 instead of them
     pub mode: i32,
     /// REKNOWN=1: a point kept only to be found again takes no share of the row of an eliminated dense scalar (POL=0,
@@ -339,7 +441,14 @@ pub struct Photo {
     pub id0: i32,
     /// observations the frames ended with: corners, photometric, of points found again
     pub obs_out: [i64; 3],
+    /// (PHW2) of the photometric ones (and of points found again), those with a direction weight; the weak rho of
+    /// those (the smaller eigenvalue of M, which is similar to F): summed, and in the bins of track.rs `w2_bin`
+    pub w2e_n: i64,
+    pub w2e_sum: f64,
+    pub w2e_hist: Vec<i64>,
     pub o: Opts,
+    /// (PHRENEW, renew.rs) renewing the templates: switches, the frame's alignments, counts
+    pub rn: renew::Renew,
     pub(crate) dir: String,
     /// image file of each frame ("" none)
     pub(crate) file: Vec<String>,
@@ -355,6 +464,8 @@ pub struct Photo {
     pub(crate) pat: Pattern,
     /// pyramids of the newest frame
     pub(crate) cur: [Vec<Img>; 2],
+    /// (SEMLIVE, sem.rs) the frame whose image each of `cur` holds (valid while `have`)
+    pub(crate) cur_fid: [i32; 2],
     pub(crate) pre: Option<std::thread::JoinHandle<PhPre>>,
     pub(crate) pre_id: i32,
     /// the newest frame has images
@@ -398,6 +509,14 @@ pub struct Photo {
     /// made dormant, candidates, with a peak, frames with consensus, found again, frames, dormant dropped (cap), in
     /// the other camera
     pub re_stat: [i64; 8],
+    /// (PHRETRY) lost points entering the retry window, lost points that do not qualify (no rows in the estimator, or
+    /// no position), tries (point-frames), alignments accepted (the normal tests), refused by the distance limit, found,
+    /// found in the other camera, points found more than once, windows ended without a find; found by frames since the
+    /// loss: 1, 2, 3-4, 5-8, more
+    pub rt_stat: [i64; 9],
+    pub rt_age: [i64; 5],
+    /// (SEMMASK, sem.rs) the semantic label maps: points on killed classes are dropped
+    pub sem: Option<Box<sem::Sem>>,
 }
 
 impl Photo {
@@ -434,6 +553,10 @@ impl Photo {
     pub fn is_dorm(&self, id: i32) -> bool {
         self.pp.get(&id).map_or(false, |q| q.dorm)
     }
+    /// (PHRETRY) lost, in its retry window: the estimator does not let it go (slide.rs `gone_pt`)
+    pub fn is_rt(&self, id: i32) -> bool {
+        self.o.rt_n > 0 && self.pp.get(&id).map_or(false, |q| q.dorm && q.rt)
+    }
     pub(crate) fn add(&mut self, c: &Cnt) {
         for k in 0..6 {
             self.why[k] += c.why[k];
@@ -448,6 +571,9 @@ impl Photo {
         if let Some(q) = self.pp.remove(&id) {
             if (id as usize) < last_fr.len() {
                 last_fr[id as usize] = q.seen;
+            }
+            if self.rn.on {
+                self.rn.end(&q);
             }
             self.free_slot(q.slot);
         }
@@ -555,7 +681,26 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
             ph.kb_ok = true;
         }
     }
+    // (PHW2) the direction weights of the alignments
+    o.w2 = env("PHW2", 0.0) > 0.0;
+    if o.w2 && ph.mode == 0 {
+        eprintln!("PHW2=1: the direction weights come from the patch alignments of the photometric front end (PHOTO=1, 2)");
+        return false;
+    }
     if ph.mode == 0 {
+        for n in ["SEMMASK", "SEMLIVE"] {
+            if env_str(n).map_or(false, |p| !p.is_empty()) {
+                eprintln!("{}: needs the photometric front end (PHOTO=1, 2)", n);
+                return false;
+            }
+        }
+        for n in ["SEMSHORT", "SEMLOG", "SEMEVERY", "SEMSAVE"] {
+            if env_str(n).map_or(false, |p| !p.is_empty()) {
+                eprintln!("{}: needs label maps (SEMMASK or SEMLIVE) and the photometric front end (PHOTO=1, 2)", n);
+                return false;
+            }
+        }
+        sem::inactive_note();
         return true;
     }
     let dir = env_str("PHDIR");
@@ -584,6 +729,9 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     o.trace = env("PHTRACE", 5.0) as i32;
     o.sml = env("PHSML", 0.0) as i32;
     o.corn = env("PHCORN", 0.0);
+    o.cand_corn = env("PHCANDCORN", 0.0) > 0.0;
+    // (PHCANDCORN, cand.rs) the window of the corner response: the template's (PHR)
+    cand::set_cand_corn(if o.cand_corn { ph.pat.r.max(1) } else { 0 });
     o.far_frac = env("PHFAR", 1.0);
     o.mono_frac = env("PHMONO", 1.0);
     o.near_d = env("PHNEARD", 0.5);
@@ -592,12 +740,48 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     o.block_thr = env("PHBLOCK", 0.0) as i32;
     o.hor_el = env("HOREL", -100.0);
     o.w = env("PHW", 1.0);
-    o.xblur = env("PHXBLUR", 0.0) > 0.0;
+    o.w2_sig = env("PHW2SIG", o.sig);
+    o.w2_min = env("PHW2MIN", env("SIGPX", 0.3));
+    if o.w2 {
+        if crate::gpu::on() {
+            // (the GPU front end makes its observations with the scalar weight, and the GPU solve and residual store
+            // carry (z, w) per observation: neither knows the matrix)
+            eprintln!("PHW2=1: not with GPU=1 (the GPU front end, solve and residual store carry the scalar weight only)");
+            return false;
+        }
+        track::w2_reset();
+        if !(o.w2_sig > 0.0 && o.w2_min > 0.0) {
+            eprintln!("PHW2=1: PHW2SIG and PHW2MIN must be positive");
+            return false;
+        }
+        eprintln!(
+            "PHW2: the observations made by patch alignments weighted by M = A F A^-1 (F: square-root information of the patch relative to its floor, intensity sigma {}, floor {} px; A = dz / dpixel); the observation where a template is cut keeps the scalar weight",
+            g6(o.w2_sig),
+            g6(o.w2_min)
+        );
+    }
+    let xbv = env("PHXBLUR", 0.0);
+    o.xblur = xbv > 0.0;
+    // (PHXBLUR=2, open) 2 is the smallest common blur; (PHXBLUR=3, open) 3 the linear common blur; any other positive
+    // value is mode 1, as before modes 2 and 3 existed
+    o.xb_mode = if !o.xblur { 0 } else if xbv == 2.0 { 2 } else if xbv == 3.0 { 3 } else { 1 };
+    o.xb_k = env("PHXBK", 1.0);
+    if !(o.xb_k > 0.0 && o.xb_k <= 1.0) {
+        eprintln!("PHXBK={}: must be in (0, 1]", o.xb_k);
+        return false;
+    }
     o.xb_min = env("PHXBMIN", 0.75);
     o.xb_m = env("PHXBM", 5.0) as i32;
     o.xb_n = (env("PHXBN", 9.0) as usize).max(1);
     if o.xblur {
-        eprintln!("PHXBLUR: cross-blurred alignment at level 0 when the two smear segments differ by more than {} px (patch margin {} px, at most {} samples per segment)", o.xb_min, o.xb_m, o.xb_n);
+        let what = if o.xb_mode == 2 {
+            "mode 2: the template and the image smeared only with the extras of the smallest common blur".to_string()
+        } else if o.xb_mode == 3 {
+            format!("mode 3: the template and the image smeared only with the extras of the linear common blur, scaled by PHXBK {}", g6(o.xb_k))
+        } else {
+            "mode 1: the template smeared with the target's segment, the image with the host's".to_string()
+        };
+        eprintln!("PHXBLUR: cross-blurred alignment at level 0 ({}) when the two smear segments differ by more than {} px (patch margin {} px, at most {} samples per segment)", what, o.xb_min, o.xb_m, o.xb_n);
     }
     o.prefetch = env("PHPRE", if threads > 1 { 1.0 } else { 0.0 }) > 0.0;
     o.reacq = env("REACQ", 0.0) as i32;
@@ -722,6 +906,21 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     o.re_r = env("RER", 24.0);
     o.re_ang = env("REANG", 35.0);
     o.re_w = env("REW", 1.0);
+    o.rt_n = env("PHRETRY", 0.0) as i32;
+    o.rt_d = env("PHRETRYD", 2.5);
+    o.rt_w = env("PHRETRYW", o.w);
+    if o.rt_n < 0 {
+        eprintln!("PHRETRY: the number of frames must be 0 (off) or positive");
+        return false;
+    }
+    if o.rt_n > 0 {
+        eprintln!(
+            "PHRETRY: a lost point with rows in the estimator is tried again by plain alignment from its prediction (host camera, then the other one; normal limits, within {} px of the prediction, no consensus test) in each of the next {} frames, weight {}; kept by the estimator through the window",
+            g6(o.rt_d),
+            o.rt_n,
+            g6(o.rt_w)
+        );
+    }
     o.re_max = env("REMAX", 3000.0) as i32;
     o.re_min_votes = env("REVOTES", 6.0) as i32;
     ph.known_pol = env("REKNOWN", 0.0) > 0.0;
@@ -745,6 +944,46 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
             }
         }
         eprintln!("photo: front end on the GPU (sums of the linearizations as {})", if crate::mat::simd() { "lin_sums_avx2" } else { "the scalar form" });
+    }
+    // (PHCANDCORN, cand.rs) the GPU path computes the cells on the device with the strongest gradient
+    if ph.o.cand_corn {
+        if ph.on_gpu() {
+            eprintln!("PHCANDCORN: not with the front end on the GPU (its cell candidates are computed on the device with the strongest gradient)");
+            return false;
+        }
+        eprintln!("PHCANDCORN: the candidate of a cell is its pixel of largest corner response (smaller eigenvalue of the structure tensor over {} x {} pixels) above the gradient threshold", 2 * ph.pat.r + 1, 2 * ph.pat.r + 1);
+    }
+    // (SEMMASK, sem.rs) points on masked semantic classes dropped; the candidates are refused on the CPU path only
+    for n in ["SEMMASK", "SEMLIVE"] {
+        if env_str(n).map_or(false, |p| !p.is_empty()) && ph.on_gpu() {
+            eprintln!("{}: not with the front end on the GPU (its new-point candidates and images are on the device)", n);
+            return false;
+        }
+    }
+    if let Err(m) = sem::setup(ph) {
+        eprintln!("{}", m);
+        return false;
+    }
+    // (PHRENEW, renew.rs) renewing the templates; the exposures and gyroscope rates are loaded by pls::setup
+    ph.rn = renew::Renew::setup();
+    if ph.rn.on {
+        if ph.on_gpu() {
+            eprintln!("PHRENEW: not with the front end on the GPU (its templates live on the device)");
+            return false;
+        }
+        let r = &ph.rn;
+        eprintln!(
+            "PHRENEW: templates renewed after the solve: correlation at least {}, at least {} frames old, and smear shorter by {} px (0: off), or older than {} frames (0: off), or a singular value of the warp outside 1/{} .. {} (0: off), without a longer smear; log every {} frames (0: none)",
+            g6(r.z), r.min, g6(r.sm), r.age, g6(r.warp), g6(r.warp), r.log
+        );
+    }
+    // (HISTID, hist.rs) the identification of points of keyrigs with live points: alignments on the CPU only
+    if e.w.hist.o.id {
+        if ph.on_gpu() {
+            eprintln!("HISTID: not with the front end on the GPU (its alignments of points of keyrigs are not done there)");
+            return false;
+        }
+        ph.hi_log = env_str("HISTIDLOG").and_then(|v| std::fs::File::create(v).ok()).map(std::io::BufWriter::new);
     }
     // the image of each frame: the nearest time stamp of cam0/data.csv, within 2 ms
     let mut files: Vec<(f64, String)> = Vec::new();
@@ -809,7 +1048,9 @@ pub fn photo_after(e: &mut Brk) {
         // (PLS) the frame's motion around its stamp at the solved state
         let sh = w.pls_frsh(h);
         for q in e.ph.pp.values_mut() {
-            if q.born == h.id {
+            // (the template's view: the frame of creation here; a template renewed in this frame (PHRENEW) is renewed
+            // below, at the solved state)
+            if q.tpl_fr() == h.id {
                 q.rh = h.x.r * w.rc[q.hc];
                 q.ph = h.x.p + h.x.r * w.tc[q.hc];
                 if q.hc >= 2 {
@@ -886,6 +1127,10 @@ pub fn photo_after(e: &mut Brk) {
             e.build_refs();
         }
     }
+    if e.ph.rn.on && e.ph.mode != 0 && e.ph.have {
+        // (PHRENEW) templates taken again from this frame, at the solved state (renew.rs)
+        renew::after(e);
+    }
     let Brk { w, ph, .. } = e;
     let h = w.fr.back().unwrap();
     if ph.kb_ok && ph.obs_thr.is_none() {
@@ -905,6 +1150,17 @@ pub fn photo_after(e: &mut Brk) {
             1
         };
         ph.obs_out[kind] += 1;
+        if let Some(m) = &ob.wm {
+            // (PHW2) the weak rho: the smaller eigenvalue of M = A F A^-1 (real: M is similar to the symmetric F)
+            let (tr, det) = (m[(0, 0)] + m[(1, 1)], m[(0, 0)] * m[(1, 1)] - m[(0, 1)] * m[(1, 0)]);
+            let r = 0.5 * tr - (0.25 * tr * tr - det).max(0.0).sqrt();
+            if ph.w2e_hist.is_empty() {
+                ph.w2e_hist = vec![0; 1001];
+            }
+            ph.w2e_n += 1;
+            ph.w2e_sum += f64::from(r);
+            ph.w2e_hist[track::w2_bin(r)] += 1;
+        }
         // one line per observation the frame ends with: frame id camera pixel kind (as OBSLOG of fast.cpp)
         // (the pixel that was measured: with the camera intrinsics as states `ob.z` is shifted)
         lines.push((ob.id, ob.cam, w.x.z0(h, ob), kind as u8));
@@ -969,12 +1225,97 @@ pub fn photo_done(e: &mut Brk) {
         let _ = h.join();
     }
     eprintln!("  observations the frames ended with: corners {}, photometric {}, of points found again {}", ph.obs_out[0], ph.obs_out[1], ph.obs_out[2]);
+    sem::finish(ph);
+    sem::report(ph);
     if ph.mode != 0 && ph.o.xblur {
         let (t, k) = (track::XB_TRY.load(std::sync::atomic::Ordering::Relaxed), track::XB_OK.load(std::sync::atomic::Ordering::Relaxed));
-        eprintln!("  PHXBLUR: cross-blurred alignments {} (tried {}: the two smears differed by more than PHXBMIN)", k, t);
+        if ph.o.xb_mode == 2 || ph.o.xb_mode == 3 {
+            let sk = track::XB_SKIP.load(std::sync::atomic::Ordering::Relaxed);
+            let run = t - sk;
+            let ml = |i: usize| if run > 0 { track::XB_LEN[i].load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-6 / run as f64 } else { 0.0 };
+            let md = if ph.o.xb_mode == 3 { format!("mode 3, PHXBK {}", g6(ph.o.xb_k)) } else { "mode 2".to_string() };
+            eprintln!(
+                "  PHXBLUR ({}): cross-blurred alignments {} (tried {}: the two smears differed by more than PHXBMIN; skipped {}: both extras below 0.05 px); over the {} run, mean extra segment of the template {} px and of the image {} px (target pixels), against the host's segment {} px and the target's {} px (mode 1's)",
+                md, k, t, sk, run, g6(ml(0)), g6(ml(1)), g6(ml(2)), g6(ml(3))
+            );
+        } else {
+            eprintln!("  PHXBLUR: cross-blurred alignments {} (tried {}: the two smears differed by more than PHXBMIN)", k, t);
+        }
     }
     if ph.mode == 0 {
         return;
+    }
+    if ph.o.w2 {
+        // (PHW2) the direction weights: of the alignments made, and of the observations the frames ended with
+        use std::sync::atomic::Ordering::Relaxed;
+        let med = |h: &[i64], n: i64| -> f64 {
+            // (the bin of the middle one, at its centre; bin 1000 is rho = 1)
+            let mut c = 0i64;
+            for (b, &k) in h.iter().enumerate() {
+                c += k;
+                if 2 * c >= n {
+                    return if b == 1000 { 1.0 } else { (b as f64 + 0.5) * 1e-3 };
+                }
+            }
+            f64::NAN
+        };
+        let below = |h: &[i64], b: usize| -> i64 { h[..b].iter().sum() };
+        let hm: Vec<i64> = track::W2_HIST.iter().map(|x| x.load(Relaxed) as i64).collect();
+        let (n, nm, nerr) = (track::W2_N[0].load(Relaxed) as i64, track::W2_N[1].load(Relaxed) as i64, track::W2_N[2].load(Relaxed) as i64);
+        let pc = |a: i64, b: i64| g6((100.0 * a as f64 / b.max(1) as f64) as Real);
+        eprintln!(
+            "  PHW2: alignments weighted {} (lost, dz/dpixel not available: {}), given a matrix {} ({} %); weak-direction rho over all: mean {}, median {}, below 0.5 {} %, below 0.1 {} %",
+            n,
+            nerr,
+            nm,
+            pc(nm, n),
+            g6((track::W2_SUM.load(Relaxed) as f64 * 1e-9 / n.max(1) as f64) as Real),
+            g6(med(&hm, n) as Real),
+            pc(below(&hm, 500), n),
+            pc(below(&hm, 100), n)
+        );
+        let he = if ph.w2e_hist.is_empty() { vec![0i64; 1001] } else { ph.w2e_hist.clone() };
+        let ne = ph.w2e_n;
+        let nph = ph.obs_out[1] + ph.obs_out[2];
+        eprintln!(
+            "  PHW2: observations the frames ended with given a matrix {} of {} photometric ({} %); their weak-direction rho: mean {}, median {}, below 0.5 {} %, below 0.1 {} % (of those with a matrix)",
+            ne,
+            nph,
+            pc(ne, nph),
+            g6((ph.w2e_sum / ne.max(1) as f64) as Real),
+            g6(med(&he, ne) as Real),
+            pc(below(&he, 500), ne),
+            pc(below(&he, 100), ne)
+        );
+        if e.w.cfg.w2_gate {
+            let g = &e.st.w2g;
+            eprintln!(
+                "  PHW2: newest-frame gate on the residual without the matrix (PHW2GATE): observations with a matrix judged {}, gated {} ({} %), of those passed by the weighted residual {}; passed, gated by the weighted residual {}",
+                g[0],
+                g[1],
+                pc(g[1], g[0]),
+                g[2],
+                g[3]
+            );
+        }
+    }
+    if ph.rn.on {
+        // (PHRENEW) the points still held count as ended here
+        let mut rn = std::mem::take(&mut ph.rn);
+        for q in ph.pp.values() {
+            rn.end(q);
+        }
+        eprintln!(
+            "  PHRENEW: templates renewed {} (smear shorter {}, old {}, warped {}); points renewed at least once {}; renewals per point that lived more than 10 frames {} ({} points)",
+            rn.n[0] + rn.n[1] + rn.n[2],
+            rn.n[0],
+            rn.n[1],
+            rn.n[2],
+            rn.ended[2],
+            g6(rn.ended[1] as Real / rn.ended[0].max(1) as Real),
+            rn.ended[0]
+        );
+        ph.rn = rn;
     }
     for &c in &ph.o.auxc[..ph.o.naux] {
         let r = &ph.stata[c];
@@ -1013,4 +1354,12 @@ pub fn photo_done(e: &mut Brk) {
         ph.re_stat[4],
         ph.re_stat2[1]
     );
+    if ph.o.rt_n > 0 {
+        let r = &ph.rt_stat;
+        let a = &ph.rt_age;
+        eprintln!(
+            "  photo: PHRETRY={}: lost points entering the retry window {} (lost without rows or position, not qualifying {}), tries {}, alignments accepted {}, refused by the distance limit {}, found {} (after 1 frame {}, 2 {}, 3-4 {}, 5-8 {}, more {}; in the other camera {}), points found more than once {}, windows ended without a find {}",
+            ph.o.rt_n, r[0], r[1], r[2], r[3], r[4], r[5], a[0], a[1], a[2], a[3], a[4], r[6], r[7], r[8]
+        );
+    }
 }

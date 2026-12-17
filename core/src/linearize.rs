@@ -29,7 +29,7 @@ use crate::Real;
 use crate::brk::Brk;
 use crate::kern::{gemm_nt, gemv_add, gemv_t, lower_rows_nt};
 use crate::mat::*;
-use crate::obs4::{model4, set_m4, set_v4, In4, Out4, Pt4, F4, V4};
+use crate::obs4::{model4, set_m4, set_v4, In4, Out4, Pt4, F4, V4, Z4};
 use crate::points::*;
 use crate::prof::Tic;
 use crate::qr::Ldlt3;
@@ -505,7 +505,7 @@ impl Win {
         if !(q.z > 1e-4 * q.norm()) {
             return None;
         }
-        Some(o.w * (self.cam.project(&q, None) - o.z))
+        Some(o.wres(self.cam.project(&q, None) - o.z))
     }
     /// One raw observation of a point whose chart is fixed in the world, for `reduce`: the residual, the Jacobian on
     /// the point, and the blocks on the local columns (pose of the observer at `lo`, of the host at `lh`, rotation and
@@ -526,8 +526,8 @@ impl Win {
             return None;
         }
         let mut pi = M23::zeros();
-        let mut r = o.w * (self.cam.project(&q, Some(&mut pi)) - o.z);
-        pi *= o.w;
+        let mut r = o.wres(self.cam.project(&q, Some(&mut pi)) - o.z);
+        o.wjac(&mut pi);
         let n = r.norm();
         let sw = if self.cfg.huber > 0.0 && n > self.cfg.huber { (self.cfg.huber / n).sqrt() } else { 1.0 };
         pi *= sw;
@@ -571,9 +571,19 @@ impl Win {
     #[inline]
     fn obs4(&self, cf: &CamFrames, p: &Pt, hosted: bool, refs: &[Ref], jac: bool, out: &mut Out4) {
         let mut i4 = In4::new();
+        // (PHW2) the direction weights of the lanes, when one of them has one (the others: the identity)
+        let mut wm = [F4([1.0; 4]), Z4, Z4, F4([1.0; 4])];
+        let mut any_m = false;
         for l in 0..4 {
             let rf = refs[l.min(refs.len() - 1)];
             let o = &self.fr[rf.fi].obs[rf.oi];
+            if let Some(m) = &o.wm {
+                any_m = true;
+                wm[0].0[l] = m[(0, 0)];
+                wm[1].0[l] = m[(0, 1)];
+                wm[2].0[l] = m[(1, 0)];
+                wm[3].0[l] = m[(1, 1)];
+            }
             set_m4(&mut i4.a, l, &cf.a[cf.nc * rf.fi + o.cam]);
             set_m4(&mut i4.rct, l, &cf.rct[o.cam]);
             set_m4(&mut i4.rc, l, &self.rc[o.cam]);
@@ -582,6 +592,9 @@ impl Win {
             i4.w.0[l] = o.w;
             i4.z[0].0[l] = o.z[0];
             i4.z[1].0[l] = o.z[1];
+        }
+        if any_m {
+            i4.m = Some(wm);
         }
         let p4 = if hosted {
             let h = self.host_x(p);
@@ -853,9 +866,21 @@ impl Win {
                 let sw = if self.cfg.huber > 0.0 && n > self.cfg.huber { (self.cfg.huber / n).sqrt() } else { 1.0 };
                 let (g0, g1) = self.x.gz_rows(&self.fr[rf.fi], o);
                 let s = -o.w * sw;
-                for q in 0..nk {
-                    wk[q] = s * g0[q];
-                    wk[nk + q] = s * g1[q];
+                match &o.wm {
+                    None => {
+                        for q in 0..nk {
+                            wk[q] = s * g0[q];
+                            wk[nk + q] = s * g1[q];
+                        }
+                    }
+                    Some(mw) => {
+                        // (PHW2) -w M Gz
+                        for q in 0..nk {
+                            let v = mw * V2::new(g0[q], g1[q]);
+                            wk[q] = s * v[0];
+                            wk[nk + q] = s * v[1];
+                        }
+                    }
                 }
                 let (j0, j1) = (&wk[..nk], &wk[nk..2 * nk]);
                 let ok = self.x.cal_k[o.cam] as usize;
@@ -1338,9 +1363,12 @@ mod tests {
             let mut cf = CamFrames::default();
             cf.set(&w);
             for fi in 0..3 {
-                for cam in 0..2 {
+                for cm in 0..4 {
+                    // (cm 2, 3: cameras 0, 1 with a direction weight, PHW2)
+                    let cam = cm % 2;
                     let zz = v3(10.0);
-                    let o = Ob { id: 0, cam, z: V2::new(zz.x, zz.y), w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 };
+                    let wm = if cm >= 2 { Some(Wm2::new(0.9, 0.35, -0.2, 0.15)) } else { None };
+                    let o = Ob { id: 0, cam, z: V2::new(zz.x, zz.y), w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm };
                     let lh = if cfg.host { Some(18) } else { None };
                     let lo = 12 + 6 * fi;
                     let lo = if cfg.host && fi == 1 { 18 } else { lo };
@@ -1386,6 +1414,35 @@ mod tests {
                                     }
                                 }
                             }
+                        }
+                        if cm >= 2 {
+                            // (PHW2) lanes with and without a direction weight in one group of four: each lane as the
+                            // scalar model of its own observation
+                            let o0 = o.no_m();
+                            w.fr[fi].obs.push(o0);
+                            let n0 = w.fr[fi].obs.len();
+                            let rf = [Ref { fi, oi: n0 - 1 }, Ref { fi, oi: n0 - 2 }];
+                            let mut o4 = Out4::new();
+                            w.obs4(&cf, &p, lh.is_some(), &rf, true, &mut o4);
+                            for (l, ol) in [o0, o, o, o].iter().enumerate() {
+                                let mut b0 = ObsBlks::new();
+                                let (r0, j0, n0) = w.obs_blocks(&cf, fi, ol, &p, lo, lh, &mut b0).expect("in front");
+                                let mut b3 = ObsBlks::new();
+                                let (r3, j3, n3) = w.obs4_get(&o4, l, ol, &p, lo, lh, &mut b3).expect("in front");
+                                assert!((n0 - n3).abs() < crate::tol(1e-12) * (1.0 + n0) && (r0 - r3).norm() < crate::tol(1e-12) * (1.0 + r0.norm()), "mixed lane {}: {} {}", l, r0, r3);
+                                assert!((j0 - j3).norm() < crate::tol(1e-12) * (1.0 + j0.norm()), "jf of mixed lane {}", l);
+                                for x in 0..b0.n {
+                                    for i in 0..2 {
+                                        for q in 0..b0.b[x].n {
+                                            let (u, v) = (b0.b[x].j[i][q], b3.b[x].j[i][q]);
+                                            assert!((u - v).abs() < crate::tol(1e-12) * (1.0 + u.abs()), "mixed lane {} block {}: {} {}", l, x, u, v);
+                                        }
+                                    }
+                                }
+                            }
+                            // (with M: not the scalar observation's residual)
+                            let (rs, _, _) = w.obs_blocks(&cf, fi, &o0, &p, lo, lh, &mut ObsBlks::new()).expect("in front");
+                            assert!((rs - r1).norm() > 1e-6 * (1.0 + rs.norm()));
                         }
                     }
                 }

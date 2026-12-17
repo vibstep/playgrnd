@@ -73,9 +73,18 @@ impl Win {
             }
         };
         let n = r.norm();
-        if cfg.gate > 0.0 && n > cfg.gate {
-            st.n_gate += 1;
-            return false;
+        if cfg.gate > 0.0 {
+            // (PHW2GATE: judged without the direction weight; GATE2: the gate of an old point)
+            let ng = if cfg.w2_gate && o.wm.is_some() { self.obs_r(&f.x, &o.no_m(), p, &p.f).map_or(Real::INFINITY, |r| r.norm()) } else { n };
+            let old = cfg.gate2 > 0.0 && f.id - p.born >= cfg.gate2_age;
+            if old {
+                st.g2i[0] += 1;
+            }
+            if ng > cfg.gate_at(cfg.gate, f.id - p.born) {
+                st.g2i[1] += old as i64;
+                st.n_gate += 1;
+                return false;
+            }
         }
         let sw = if cfg.huber > 0.0 && n > cfg.huber { (cfg.huber / n).sqrt() } else { 1.0 };
         let (jf, mut jx, jc, jh) = (jac.jf, jac.jx, jac.jc, jac.jh);
@@ -101,8 +110,9 @@ impl Win {
             let qv = &qm * self.ell_at(xh, &p.ra, p.hcam, &fe);
             let q = V3::new(qv[0], qv[1], qv[2]);
             let mut pi = M23::zeros();
-            let rm = o.w * (self.cam.project(&q, Some(&mut pi)) - o.z);
-            let gld = dynm(&(o.w * pi)) * &qm;
+            let rm = o.wres(self.cam.project(&q, Some(&mut pi)) - o.z);
+            o.wjac(&mut pi);
+            let gld = dynm(&pi) * &qm;
             gl = M2x13::from_column_slice(gld.as_slice());
             if cfg.chk && cfg.fej_map == cfg.fej_ell {
                 // (against the geometric model at the states the map and the lifted vector are taken at)
@@ -340,7 +350,9 @@ impl Win {
             // (CALINTAT) Gz at the observation as the linearization points predict it; the residual with the
             // observation shifted by this Gz
             let mut gn = [0.0 as Real; 2 * crate::calx::NKMAX];
-            if self.x.at_pred && o.w > 0.0 && self.x.gz(&self.cam, o.cam, &(o.z + r2 / o.w), &mut gn) {
+            // (PHW2: the predicted observation from the residual without the matrix)
+            let r2u = if o.wm.is_some() { self.obs_res(if fo { &f.lin } else { &f.x }, &o.no_m(), p, if fp { &p.lin } else { &p.f }, fo, 0, None).unwrap_or(r2) } else { r2 };
+            if self.x.at_pred && o.w > 0.0 && self.x.gz(&self.cam, o.cam, &(o.z + r2u / o.w), &mut gn) {
                 let (a, b) = gn.split_at(nk);
                 let mut zs = self.x.z0(f, o);
                 for q in 0..nk {
@@ -352,12 +364,12 @@ impl Win {
                     // (PLS: `o.z` holds the shift of pls.rs, `z0` does not)
                     zs -= f.pls[o.pi as usize].c;
                 }
-                rhs += o.w * (zs - o.z);
+                rhs += o.wres(zs - o.z);
                 g0 = a;
                 g1 = &b[..nk];
             }
             for q in 0..nk {
-                let (j0, j1) = (-o.w * g0[q], -o.w * g1[q]);
+                let (j0, j1) = o.wcol_neg(g0[q], g1[q]);
                 a2[(m, ck + q)] = sw * j0;
                 a2[(m + 1, ck + q)] = sw * j1;
                 // (the column stands for value - mean: CALMEAN)
@@ -539,6 +551,13 @@ impl Win {
         p.ca = self.host_cam(hf, p.hcam, false);
         (out, cols)
     }
+}
+
+/// (slide) the point goes: nothing raw left and nothing to come (`last_fr` of the newest frame `back_id` or earlier),
+/// or nothing at all; not one kept for a keyrig (HIST). The caller also spares a point the front end holds in its
+/// retry window (PHRETRY, `Photo::is_rt`).
+pub(crate) fn gone_pt(p: &Pt, last_fr: &[i32], id: i32, back_id: i32) -> bool {
+    p.refs.is_empty() && !p.keep && (p.a.nrows() == 0 || last_fr[id as usize] <= back_id)
 }
 
 impl Brk {
@@ -746,6 +765,8 @@ impl Brk {
                 self.st.n_behind += st.n_behind;
                 self.st.n_gate += st.n_gate;
                 self.st.n_ing += st.n_ing;
+                self.st.g2i[0] += st.g2i[0];
+                self.st.g2i[1] += st.g2i[1];
                 for rf in used {
                     self.w.fr[rf.fi].obs[rf.oi].id = -1;
                 }
@@ -1122,6 +1143,10 @@ impl Brk {
             // the rows this leaves. Its observations of mature points have just been linearized.
             self.ingest_imu(fi - 1, fi);
             self.ingest_imu(fi, fi + 1);
+            // (RTS, rts.rs) the record of the frame: its 15 scalars leave
+            if self.rts.on {
+                self.rts_frame(fi, false);
+            }
             self.elim_states(fi, 0);
             self.st.n_non_kf += 1;
             return;
@@ -1130,11 +1155,26 @@ impl Brk {
             // (fi = 0) its inertial factor to the next frame is linearized, then its 15 scalars go
             self.ingest_imu(0, 1);
             if to_hist {
+                // (RTS, rts.rs) the record of the frame: its velocity and biases leave, its pose stays as a keyrig
+                if self.rts.on {
+                    self.rts_frame(0, true);
+                }
                 self.hist_adopt(0);
             } else {
+                // (RTS, rts.rs) the record of the frame: its 15 scalars leave
+                if self.rts.on {
+                    self.rts_frame(0, false);
+                }
                 self.elim_states(0, 1);
             }
         } else {
+            // (RTS, rts.rs) the record of the frame: its 15 scalars leave (its pose by its visual rows, its velocity and
+            // biases with its merged inertial factors). (RTS, open) the design names only `elim_states` and
+            // `hist_adopt`; this path also eliminates every scalar of the frame from the dense block, so it gets
+            // the same record (without it most frames of a run, the non-keyframes, would keep their causal state)
+            if self.rts.on {
+                self.rts_frame(fi, false);
+            }
             // its pose goes by its visual rows; its two inertial factors become one over the merged samples
             let mut merged = self.w.fr[fi].imu.clone();
             merged.extend_from_slice(&self.w.fr[fi + 1].imu);
@@ -1160,6 +1200,8 @@ impl Brk {
     }
     pub fn slide(&mut self) {
         let _ts = Tic::new("b:slide");
+        // (CONS, cons.rs) the marginal of the calibration columns before anything is ingested (None when CONS is off)
+        let cons_snap = self.cons_snapshot();
         // (PLS) the shifts of the raw observations at the estimates the solve left
         self.pls_refresh();
         // (timing.rs) the motion tables of the frames at the estimates the solve left
@@ -1168,6 +1210,8 @@ impl Brk {
         let cfg = self.w.cfg.clone();
         if !self.init_done {
             if self.w.fr.len() <= cfg.nr.max(cfg.ninit) {
+                // (CONS) every exit of the slide closes the bracket
+                self.cons_rewrite(cons_snap);
                 return;
             }
             self.init_done = true;
@@ -1202,7 +1246,8 @@ impl Brk {
             self.w.fr[fi].cls = true;
             self.ensure_blk(fi);
             let fid = self.w.fr[fi].id;
-            let mut kf = self.last_kf_id < 0;
+            let first = self.last_kf_id < 0;
+            let mut kf = first;
             if !kf {
                 let mut common = 0usize;
                 for id in &self.w.fr[fi].ids {
@@ -1211,7 +1256,13 @@ impl Brk {
                 kf = (common as Real) < cfg.kf_thr * self.last_kf_ids.len() as Real || fid - self.last_kf_id >= cfg.kf_gap;
             }
             // a query frame of the match file is a keyframe (it is to become a matcher rig)
-            kf = kf || self.mr.is_query(fid);
+            let query = self.mr.is_query(fid);
+            // (KFSHARP, kfsharp.rs) a keyframe also at the first sharp frame after the gap; KFSHARPONLY: the ordinary
+            // rule's keyframe not at a smeared frame (never the first keyframe, never a query frame)
+            if self.kfs.on {
+                kf = self.kfs_judge(fi, kf, first, query);
+            }
+            kf = kf || query;
             if kf {
                 self.w.fr[fi].kf = true;
                 self.last_kf_id = fid;
@@ -1361,7 +1412,7 @@ impl Brk {
         let gone: Vec<i32> = self
             .pt
             .iter()
-            .filter(|(id, p)| p.refs.is_empty() && !p.keep && (p.a.nrows() == 0 || self.last_fr[**id as usize] <= back_id))
+            .filter(|(id, p)| gone_pt(p, &self.last_fr, **id, back_id) && !self.ph.is_rt(**id))
             .map(|(id, _)| *id)
             .collect();
         for id in gone {
@@ -1405,5 +1456,7 @@ impl Brk {
         drop(_tg);
         // (HIST) thinning of the historical keyrigs
         self.hist_manage();
+        // (CONS, cons.rs) what this slide taught the memory about the considered columns is taken out again
+        self.cons_rewrite(cons_snap);
     }
 }

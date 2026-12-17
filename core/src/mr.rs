@@ -100,9 +100,87 @@ pub struct MrStats {
     pub gated: i64,
 }
 
+/// (TRKLOG, MRAUTO) an exponentially smoothed value over time: time constant `tau` s; the first value is taken as is
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ema {
+    pub v: f64,
+    pub ok: bool,
+    pub t: f64,
+}
+impl Ema {
+    pub fn update(&mut self, x: f64, t: f64, tau: f64) {
+        if !self.ok || !(tau > 0.0) {
+            self.v = x;
+            self.ok = true;
+        } else {
+            let a = 1.0 - (-(t - self.t).max(0.0) / tau).exp();
+            self.v += a * (x - self.v);
+        }
+        self.t = t;
+    }
+}
+
+/// (MRAUTO) the switch with hysteresis: off -> on when the value is below `thr`, on -> off when it is above
+/// `hys` x `thr`
+pub fn mr_hyst(on: bool, v: f64, thr: f64, hys: f64) -> bool {
+    if on {
+        !(v > hys * thr)
+    } else {
+        v < thr
+    }
+}
+
+/// (TRKLOG, MRAUTO) the track-length statistic and the switch of the matcher rigs on it. Per frame (`trk_frame`, from
+/// `add_frame` after the front end, before `mr_deliver`): the mean age (frame id minus the front end's frame of
+/// creation `PPt::born`, 0 for a point made in this frame) of the front end's photometric points observed in the
+/// frame as delivered by the front end (before the solve and its gate), per camera 0 / 1 (a point once per camera
+/// that observes it) and over both (a point once); left out: points found again in this frame (`re_now`: dormant
+/// points, keyrig points), the auxiliary cameras, matcher points; a point found again earlier and tracked since
+/// counts with its age since creation. Corner tracks (ids below the front end's `id0`, the tracks file): the mean
+/// age since their first observation in a frame, a point once (reported only, not used by the switch). Each value is
+/// smoothed (`Ema`, MRAUTOTAU) from MRAUTOTAU s after its first value on; the switch acts on the smoothed value over
+/// both cameras (`mr_hyst`), not active while there is none.
+#[derive(Clone, Debug, Default)]
+pub struct Trk {
+    /// statistic computed (TRKLOG > 0, or MRAUTO > 0 with MR=1)
+    pub on: bool,
+    pub log_n: i32,
+    /// MRAUTO (frames; 0: the rigs are always active), MRAUTOTAU (s), MRAUTOHYS, MRAUTORIG
+    pub thr: f64,
+    pub tau: f64,
+    pub hys: f64,
+    pub keep_rigs: bool,
+    /// smoothed: camera 0, camera 1, both, corners; the values of the last frame and their counts
+    pub ema: [Ema; 4],
+    pub last: [f64; 4],
+    pub cnt: [usize; 4],
+    pub t0: Option<f64>,
+    /// the time of the first value of each (the smoothing starts `tau` s later)
+    pub first: [Option<f64>; 4],
+    /// the switch (the smoothed value over both cameras)
+    pub active: bool,
+    /// (MRAUTORIG=1) a query frame whose deliveries are suspended
+    pub susp_fr: i32,
+    /// corner track -> (first frame, last frame)
+    corner: HashMap<i32, (i32, i32)>,
+    /// frames active / not active, switched on / off, query frames with deliveries suspended (MRAUTORIG=1) /
+    /// dropped from the schedule (MRAUTORIG=0)
+    pub n_on: i64,
+    pub n_off: i64,
+    pub sw_on: i64,
+    pub sw_off: i64,
+    pub n_susp: i64,
+    pub n_drop: i64,
+    /// sum and count of the per-frame values (camera 0, 1, both, corners)
+    pub sum: [f64; 4],
+    pub nfr: [i64; 4],
+}
+
 #[derive(Default)]
 pub struct Mr {
     pub o: MrOpts,
+    /// (TRKLOG, MRAUTO) the track-length statistic and the switch
+    pub trk: Trk,
     pub queries: BTreeSet<i32>,
     /// frame -> per camera: key index -> (pixel, key index in the other camera, pixel there)
     stereo: HashMap<i32, [HashMap<u32, (V2, u32, V2)>; 2]>,
@@ -214,11 +292,39 @@ impl Brk {
     /// MR=1: options and the match file (from main, after `hist_setup`)
     pub fn mr_setup(&mut self) -> Result<(), i32> {
         let mut o = MrOpts { on: env("MR", 0.0) > 0.0, ..Default::default() };
+        {
+            // (TRKLOG, MRAUTO) the track-length statistic and the switch of the matcher rigs
+            let t = &mut self.mr.trk;
+            t.log_n = env("TRKLOG", 0.0) as i32;
+            t.thr = f64::from(env("MRAUTO", 0.0)).max(0.0);
+            t.tau = f64::from(env("MRAUTOTAU", 5.0));
+            t.hys = f64::from(env("MRAUTOHYS", 1.2));
+            t.keep_rigs = env("MRAUTORIG", 1.0) > 0.0;
+            t.susp_fr = i32::MIN;
+            if t.thr > 0.0 && !o.on {
+                eprintln!("MRAUTO: without MR=1 it does nothing");
+                t.thr = 0.0;
+            }
+            t.on = t.log_n > 0 || t.thr > 0.0;
+            if t.thr > 0.0 {
+                eprintln!(
+                    "MRAUTO: matcher rigs active while the mean age of the photometric points (smoothed over {} s) is below {} frames, off again above {} frames; while not active: {}",
+                    g6(t.tau as Real),
+                    g6(t.thr as Real),
+                    g6((t.hys * t.thr) as Real),
+                    if t.keep_rigs { "query frames still become matcher rigs, deliveries suspended (MRAUTORIG=1)" } else { "query frames are not queries (MRAUTORIG=0)" }
+                );
+            }
+        }
         if !o.on {
             return Ok(());
         }
         if !self.hist_on() {
             eprintln!("MR needs HIST=1 (matcher rigs are historical keyrigs)");
+            return Err(1);
+        }
+        if self.w.hist.o.rehost {
+            eprintln!("MR=1 is not supported with HISTREHOST=1");
             return Err(1);
         }
         o.n = env("MRN", 8.0) as usize;
@@ -296,6 +402,11 @@ impl Brk {
     /// observations in f of points hosted in the rigs (made here when new)
     pub fn mr_deliver(&mut self, f: &Fr, obs: &mut Vec<Ob>) {
         if !self.mr.is_query(f.id) {
+            return;
+        }
+        if self.mr.trk.susp_fr == f.id {
+            // (MRAUTO, MRAUTORIG=1) not active: the query frame stays a matcher rig, nothing is delivered
+            self.mr.trk.n_susp += 1;
             return;
         }
         let _t = crate::prof::Tic::new("a:mr");
@@ -398,7 +509,7 @@ impl Brk {
                     }
                     if id < 0 {
                         // a new point hosted in the rig, from the rig's own pixels
-                        let mut obs_p = vec![Ob { id: 0, cam: cp, z: zp, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: pid }];
+                        let mut obs_p = vec![Ob { id: 0, cam: cp, z: zp, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: pid, wm: None }];
                         let mut rho0 = if rho2 > 1e-3 && rho2 < 1.0 / 0.31 { rho2 } else { rho_def };
                         if o.stereo {
                             if let Some(&(_, i2, u2)) = self.mr.stereo.get(&pid).and_then(|s| s[cp].get(&m.ip)) {
@@ -409,7 +520,7 @@ impl Brk {
                                     let (e, rs_rho) = seg_err(&rp, &r2, &rs, &ts, self.ph.kb[c2].fx);
                                     let _ = i2;
                                     if e < o.st_gate {
-                                        obs_p.push(Ob { id: 0, cam: c2, z: z2, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: pid });
+                                        obs_p.push(Ob { id: 0, cam: c2, z: z2, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: pid, wm: None });
                                         if rs_rho > 1e-3 && rs_rho < 1.0 / 0.31 {
                                             rho0 = rs_rho;
                                         }
@@ -429,6 +540,7 @@ impl Brk {
                             continue;
                         };
                         p.seen = f.id;
+                        p.born = f.id;
                         id = self.last_fr.len() as i32;
                         self.last_fr.push(i32::MAX);
                         self.pt.insert(id, p);
@@ -445,7 +557,7 @@ impl Brk {
                     if !seen_c.insert((id, cq)) {
                         continue;
                     }
-                    obs.push(Ob { id, cam: cq, z: zq, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 });
+                    obs.push(Ob { id, cam: cq, z: zq, w: o.w, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None });
                     self.mr.st.obs += 1;
                 }
                 line.push_str(&format!(" (new {} stereo {} again {})", n_new, n_st, n_re));
@@ -454,8 +566,154 @@ impl Brk {
         }
     }
 
+    /// (TRKLOG, MRAUTO; from `add_frame` after the front end, before `mr_deliver`) the track-length statistic of the
+    /// frame f (`obs`: its observations so far, corner tracks and the front end's) and the switch of the matcher rigs
+    pub fn trk_frame(&mut self, f: &Fr, obs: &[Ob]) {
+        let (id0, mode) = (self.ph.id0, self.ph.mode);
+        let (pp, re_now) = (&self.ph.pp, &self.ph.re_now);
+        let t = &mut self.mr.trk;
+        let t0 = *t.t0.get_or_insert(f.t);
+        let (mut s, mut n) = ([0.0f64; 4], [0usize; 4]);
+        let mut both: Vec<(i32, i32)> = Vec::new();
+        let mut corn: Vec<i32> = Vec::new();
+        for ob in obs {
+            if mode == 0 || ob.id < id0 {
+                corn.push(ob.id);
+                continue;
+            }
+            if ob.cam >= 2 || re_now.contains(&ob.id) {
+                continue;
+            }
+            if let Some(q) = pp.get(&ob.id) {
+                let age = f.id - q.born;
+                s[ob.cam] += f64::from(age);
+                n[ob.cam] += 1;
+                both.push((ob.id, age));
+            }
+        }
+        both.sort_unstable();
+        both.dedup_by_key(|a| a.0);
+        for &(_, a) in &both {
+            s[2] += f64::from(a);
+        }
+        n[2] = both.len();
+        corn.sort_unstable();
+        corn.dedup();
+        for &id in &corn {
+            let e = t.corner.entry(id).or_insert((f.id, f.id));
+            e.1 = f.id;
+            s[3] += f64::from(f.id - e.0);
+        }
+        n[3] = corn.len();
+        if f.id % 200 == 0 {
+            let fid = f.id;
+            t.corner.retain(|_, e| fid - e.1 <= 100);
+        }
+        for k in 0..4 {
+            t.cnt[k] = n[k];
+            if n[k] > 0 {
+                t.last[k] = s[k] / n[k] as f64;
+                // (warm-up) at the first frames every point is young: the smoothing starts MRAUTOTAU s after the
+                // first value (until then no smoothed value, the rigs not active)
+                let t1 = *t.first[k].get_or_insert(f.t);
+                if f.t - t1 >= t.tau {
+                    t.ema[k].update(t.last[k], f.t, t.tau);
+                }
+                t.sum[k] += t.last[k];
+                t.nfr[k] += 1;
+            } else {
+                t.last[k] = f64::NAN;
+            }
+        }
+        t.susp_fr = i32::MIN;
+        if t.thr > 0.0 {
+            // (until the statistic has a value the rigs are not active)
+            let was = t.active;
+            if t.ema[2].ok {
+                t.active = mr_hyst(t.active, t.ema[2].v, t.thr, t.hys);
+            }
+            t.sw_on += (!was && t.active) as i64;
+            t.sw_off += (was && !t.active) as i64;
+            if t.active {
+                t.n_on += 1;
+            } else {
+                t.n_off += 1;
+            }
+            if !t.active && self.mr.o.on && self.mr.queries.contains(&f.id) {
+                if t.keep_rigs {
+                    t.susp_fr = f.id;
+                } else {
+                    // (MRAUTORIG=0) the frame is no query at all: not a forced keyframe, no matcher rig, no delivery
+                    // (`is_query` is first asked for f after this point: slide, hist_wants, mr_deliver)
+                    self.mr.queries.remove(&f.id);
+                    t.n_drop += 1;
+                }
+            }
+        }
+        if t.log_n > 0 && f.id % t.log_n == 0 {
+            let st = if t.thr > 0.0 {
+                (t.active as i32).to_string()
+            } else if self.mr.o.on {
+                "1".to_string()
+            } else {
+                "-".to_string()
+            };
+            let v = |x: f64| if x.is_finite() { format!("{:.3}", x) } else { "nan".to_string() };
+            let e = |m: &Ema| if m.ok { format!("{:.3}", m.v) } else { "nan".to_string() };
+            eprintln!(
+                "TRK {} t {:.3} cam0 {} {} cam1 {} {} both {} {} corner {} {} smooth {} {} {} {} mr {}",
+                f.id,
+                f.t - t0,
+                v(t.last[0]),
+                n[0],
+                v(t.last[1]),
+                n[1],
+                v(t.last[2]),
+                n[2],
+                v(t.last[3]),
+                n[3],
+                e(&t.ema[0]),
+                e(&t.ema[1]),
+                e(&t.ema[2]),
+                e(&t.ema[3]),
+                st
+            );
+        }
+    }
+
     /// the final log line
     pub fn mr_report(&mut self) {
+        {
+            let t = &self.mr.trk;
+            if t.on {
+                let m = |k: usize| g6((t.sum[k] / t.nfr[k].max(1) as f64) as Real);
+                eprintln!(
+                    "  TRK: mean age of the photometric points observed in a frame (frames; mean over {} frames): camera 0 {}, camera 1 {}, both {}; corner tracks {} ({} frames)",
+                    t.nfr[2],
+                    m(0),
+                    m(1),
+                    m(2),
+                    m(3),
+                    t.nfr[3]
+                );
+            }
+            if t.thr > 0.0 {
+                eprintln!(
+                    "  MRAUTO: threshold {} frames (smoothing {} s, off above {}), MRAUTORIG={}: frames active {} not active {} (active {} %), switched on {} off {}, query frames with deliveries suspended {}, dropped from the schedule {}",
+                    g6(t.thr as Real),
+                    g6(t.tau as Real),
+                    g6((t.hys * t.thr) as Real),
+                    t.keep_rigs as i32,
+                    t.n_on,
+                    t.n_off,
+                    g6((100.0 * t.n_on as f64 / (t.n_on + t.n_off).max(1) as f64) as Real),
+                    t.sw_on,
+                    t.sw_off,
+                    t.n_susp,
+                    t.n_drop
+                );
+            }
+        }
         if !self.mr.o.on {
             return;
         }
@@ -475,5 +733,60 @@ impl Brk {
         if let Some(l) = self.mr.log.as_mut() {
             let _ = l.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ema_first_value_and_time_constant() {
+        let mut e = Ema::default();
+        e.update(10.0, 100.0, 5.0);
+        assert!(e.ok && e.v == 10.0);
+        // after one time constant the step is 1 - 1/e of the difference
+        e.update(0.0, 105.0, 5.0);
+        assert!((e.v - 10.0 * (-1.0f64).exp()).abs() < 1e-12);
+        // no time: no change; time backwards: no change
+        let v = e.v;
+        e.update(50.0, 105.0, 5.0);
+        assert!(e.v == v);
+        e.update(50.0, 90.0, 5.0);
+        assert!(e.v == v);
+        // tau 0: the value itself
+        e.update(3.0, 91.0, 0.0);
+        assert!(e.v == 3.0);
+        // a constant input stays
+        let mut c = Ema::default();
+        for k in 0..100 {
+            c.update(4.0, f64::from(k) * 0.1, 5.0);
+        }
+        assert!((c.v - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn hysteresis() {
+        let (thr, hys) = (6.0, 1.2);
+        // off: on only below the threshold
+        assert!(!mr_hyst(false, 6.0, thr, hys));
+        assert!(mr_hyst(false, 5.99, thr, hys));
+        // on: stays on up to 1.2 x the threshold, off above
+        assert!(mr_hyst(true, 7.0, thr, hys));
+        assert!(mr_hyst(true, 7.19, thr, hys));
+        assert!(!mr_hyst(true, 7.21, thr, hys));
+        // (exactly at the bound: on stays on)
+        assert!(mr_hyst(true, 1.5 * 4.0, 4.0, 1.5));
+        // a sequence: 8 7 5.5 6.5 7.1 7.5 6.5 5.9
+        let mut on = false;
+        let mut seq = Vec::new();
+        for v in [8.0, 7.0, 5.5, 6.5, 7.1, 7.5, 6.5, 5.9] {
+            on = mr_hyst(on, v, thr, hys);
+            seq.push(on);
+        }
+        assert_eq!(seq, vec![false, false, true, true, true, false, false, true]);
+        // ratio 1: a plain threshold
+        assert!(!mr_hyst(true, 6.01, thr, 1.0));
+        assert!(mr_hyst(true, 6.0, thr, 1.0));
     }
 }

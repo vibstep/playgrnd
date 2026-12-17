@@ -468,7 +468,7 @@ pub fn make(g: &mut Inertial, seed: i32, t_frames: usize, np: usize, l: usize, c
                 continue;
             }
             let vv = &d.truth[i];
-            let mut b = Ob { id: o.0 as i32, cam: tr.cam, z: o.1, w: 1.0, gi: NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 };
+            let mut b = Ob { id: o.0 as i32, cam: tr.cam, z: o.1, w: 1.0, gi: NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None };
             let mut q = d.rc[b.cam].transpose() * (vv.r.transpose() * (tr.p - vv.p) - d.tc[b.cam]);
             let (timed, rs_dt, rs_td, rs_ro, _) = stime[tr.cam];
             if timed {

@@ -31,6 +31,52 @@ pub struct Ob {
     /// and the frame it belongs to (set when it joins the frame)
     pub rf: Real,
     pub fid: i32,
+    /// (PHW2, photo/align.rs `w2_rel`) the direction weight of an observation made by a patch alignment: the
+    /// residual is w M (project(q) - z) and its Jacobians w M J. M = A F A^-1, F the relative square-root information
+    /// of the patch (eigenvalues in [0, 1]) in the pixel axes of the alignment, A = dz / dpixel. None: the scalar
+    /// weight alone (every observation with PHW2=0; with PHW2=1 corner tracks, matcher observations, the observation
+    /// where a template was cut and patches whose two directions are both at the floor)
+    pub wm: Option<Wm2>,
+}
+/// the 2x2 direction weight of an observation (`Ob::wm`)
+pub type Wm2 = nalgebra::Matrix2<Real>;
+impl Ob {
+    /// the weighted residual of a difference d = project(q) - z: w d, or w M d (PHW2)
+    #[inline(always)]
+    pub fn wres(&self, d: V2) -> V2 {
+        match &self.wm {
+            None => self.w * d,
+            Some(m) => self.w * (m * d),
+        }
+    }
+    /// the Jacobian of the projection weighted as the residual: pi *= w, or pi = w M pi (PHW2)
+    #[inline(always)]
+    pub fn wjac(&self, pi: &mut M23) {
+        match &self.wm {
+            None => *pi *= self.w,
+            Some(m) => {
+                *pi = m * *pi;
+                *pi *= self.w;
+            }
+        }
+    }
+    /// the column -w g of the residual on a quantity that moves the measurement by g (the intrinsics: Gz), or -w M g
+    #[inline(always)]
+    pub fn wcol_neg(&self, g0: Real, g1: Real) -> (Real, Real) {
+        match &self.wm {
+            None => (-self.w * g0, -self.w * g1),
+            Some(m) => {
+                let v = m * V2::new(g0, g1);
+                (-self.w * v[0], -self.w * v[1])
+            }
+        }
+    }
+    /// the same observation with the scalar weight alone: what the diagnostics that divide a residual by `w` use
+    /// (the residual over `w` is then project(q) - z whatever M is); with PHW2=0 a copy of the observation
+    #[inline(always)]
+    pub fn no_m(&self) -> Ob {
+        Ob { wm: None, ..*self }
+    }
 }
 /// a raw observation of a point: frame index in the window, index in the frame's observations
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +165,16 @@ pub struct Pt {
     pub anch: bool,
     /// (HIST) the frame in which it was last found again
     pub re_fr: i32,
+    /// the frame id in which the estimator created the point (its first observation that joined a frame; a matcher
+    /// point: its frame of creation); kept through changes of host and historical keyrigs (GATE2, SIG2, GATELOG)
+    pub born: i32,
+    /// (HISTREHOST, hist.rs) a kept point of a keyframe that did not become a keyrig, re-hosted with its block while
+    /// it waits to be found again: the identifier of that keyframe (-1: not such a point), its position; found again
+    /// as such (statistics, until it is kept again); the time of the last frame that observed it (NaN: not known)
+    pub rk: i32,
+    pub rkp: V3,
+    pub rkf: bool,
+    pub seen_t: f64,
 }
 impl Default for Pt {
     fn default() -> Self {
@@ -151,6 +207,11 @@ impl Default for Pt {
             bc: false,
             anch: false,
             re_fr: -1000000,
+            born: -1,
+            rk: -1,
+            rkp: V3::zeros(),
+            rkf: false,
+            seen_t: f64::NAN,
         }
     }
 }
@@ -460,12 +521,12 @@ impl Win {
         }
         let jac = match jac {
             Some(j) if want != 0 => j,
-            _ => return Some(o.w * (self.cam.project(&q, None) - o.z)),
+            _ => return Some(o.wres(self.cam.project(&q, None) - o.z)),
         };
         jac.rs = false;
         let mut pi = M23::zeros();
-        let r = o.w * (self.cam.project(&q, Some(&mut pi)) - o.z);
-        pi *= o.w;
+        let r = o.wres(self.cam.project(&q, Some(&mut pi)) - o.z);
+        o.wjac(&mut pi);
         if want & JF != 0 {
             let mut d = M3::zeros();
             d.set_column(0, &(rct * (xrt * rw.column(0))));

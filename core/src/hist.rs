@@ -43,6 +43,19 @@
 //!   gating              observations of points hosted in a historical keyrig are not gated by the residual after the
 //!                       solve (HISTGATE=0): after a turn made with a wrong gyroscope scale they disagree with the
 //!                       prediction by much more than the noise, and that disagreement is the information.
+//!   re-hosted kept      (HISTREHOST=1, off by default; `hist_wants_rh`, `hist_orphans`, `hist_rk_limits`) the kept
+//!   points              points of a keyframe that is not adopted keep their own block and change host with the others
+//!                       while they wait to be found again (`Pt::rk`); the anchoring above is then done when the
+//!                       keyframe leaves, on copies taken only when it is adopted. Limits: HISTREAGE, HISTFAR (from the
+//!                       keyframe they were kept in), the keep test, HISTREMAX. The front end groups them by that
+//!                       keyframe for its consensus (photo/track.rs `group_consensus`); no HISTGATE exemption.
+//!   identification     (HISTID=1, off by default; front end, photo/track.rs `id_cands`, `id_step`, `id_resolve`) a
+//!   with a live point   dormant point of a keyrig that the plain alignment did not find is aligned, with its own
+//!                       template and warp, from the pixels of nearby live points of the same camera born after its
+//!                       loss (HISTIDR, HISTIDK); a pair whose alignment ends near the live point's pixel (HISTIDD) in
+//!                       HISTIDN consecutive frames with a steady offset from the prediction (HISTIDS) is a find that
+//!                       enters the consensus with the plain finds; when accepted the live point is retired in that
+//!                       frame (as a lost point that is not kept). The points of HISTREHOST take no part.
 use crate::brk::Brk;
 use crate::config::{env, env_str};
 use crate::fmt::g6;
@@ -99,10 +112,26 @@ pub struct HistOpts {
     pub max_d: Real,
     pub n_min: i32,
     pub cons: Real,
+    /// (HISTREHOST) the kept points of a keyframe that does not become a keyrig keep their block and are re-hosted
+    /// while they wait to be found again; removed after `re_age` seconds unseen (HISTREAGE), at most `re_max` of them
+    /// (HISTREMAX, the longest unseen go first)
+    pub rehost: bool,
+    pub re_age: f64,
+    pub re_max: usize,
+    /// (HISTID, front end) identification of a dormant point of a keyrig with a live point born after its loss: live
+    /// points within `id_r` px of its prediction (HISTIDR), at most `id_k` tried per point and frame (HISTIDK), its
+    /// alignment started at the live point's pixel accepted within `id_d` px of it (HISTIDD), in `id_n` consecutive
+    /// frames (HISTIDN) with the offset from the prediction within `id_s` px of the first one's (HISTIDS)
+    pub id: bool,
+    pub id_r: Real,
+    pub id_k: usize,
+    pub id_d: Real,
+    pub id_n: i32,
+    pub id_s: Real,
 }
 impl Default for HistOpts {
     fn default() -> Self {
-        HistOpts { on: false, nmax: 8, min_pts: 8, max_pts: 60, cell: 45.0, pitch: 0.0, rad: 2.0, age: 120.0, far: 10.0, anch: 1, rho_sd: 0.2, mv: false, sig_b: 0.01, sig_r: 1.0, gate: 0, dbg: false, relin: true, gap_min: 0, calc: true, pls: true, max_d: 12.0, n_min: 5, cons: 3.0 }
+        HistOpts { on: false, nmax: 8, min_pts: 8, max_pts: 60, cell: 45.0, pitch: 0.0, rad: 2.0, age: 120.0, far: 10.0, anch: 1, rho_sd: 0.2, mv: false, sig_b: 0.01, sig_r: 1.0, gate: 0, dbg: false, relin: true, gap_min: 0, calc: true, pls: true, max_d: 12.0, n_min: 5, cons: 3.0, rehost: false, re_age: 10.0, re_max: 300, id: false, id_r: 20.0, id_k: 2, id_d: 1.5, id_n: 3, id_s: 2.0 }
     }
 }
 
@@ -135,6 +164,16 @@ pub struct HistStats {
     pub gap_sum: f64,
     pub res_sum: f64,
     pub res_max: f64,
+    /// (HISTREHOST) re-hosted kept points: made, removed by age, distance, the keep test, the template gone, the cap;
+    /// found again, sum of their gaps (frames), observations of them (from the frame they are found again until they
+    /// are kept again); sum over the slides and largest number waiting
+    pub rk_made: i64,
+    pub rk_drop: [i64; 5],
+    pub rk_found: i64,
+    pub rk_gap: i64,
+    pub rk_obs: i64,
+    pub rk_sum: i64,
+    pub rk_max: usize,
 }
 
 #[derive(Default)]
@@ -200,6 +239,16 @@ fn wrap(a: Real) -> Real {
         x += two_pi;
     }
     x
+}
+
+/// (HISTREHOST) the cap on the waiting re-hosted kept points: `wait` (time last seen, identifier) is put in the order
+/// of removal (the longest unseen first, then by identifier) when it holds more than `max`; how many go
+pub(crate) fn rk_over(wait: &mut [(f64, i32)], max: usize) -> usize {
+    let over = wait.len().saturating_sub(max);
+    if over > 0 {
+        wait.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    }
+    over
 }
 
 /// where a point is anchored: a frame of the window, or a keyrig
@@ -518,8 +567,9 @@ impl Win {
                 let (nk, ck) = (self.x.nk, 3 + self.x.cal_k[o.cam] as usize);
                 let (g0, g1) = self.x.gz_rows(&self.fr[ki], o);
                 for c in 0..nk {
-                    tm[(2 * i, ck + c)] = -o.w * g0[c];
-                    tm[(2 * i + 1, ck + c)] = -o.w * g1[c];
+                    let (j0, j1) = o.wcol_neg(g0[c], g1[c]);
+                    tm[(2 * i, ck + c)] = j0;
+                    tm[(2 * i + 1, ck + c)] = j1;
                 }
             }
         }
@@ -568,6 +618,28 @@ impl Win {
         st.sb_sum += f64::from(sb);
         st.sr_sum += f64::from(sr);
         true
+    }
+    /// (HISTANCH=1) the stored observations of the point `id` (p) in the keyframe ki (`Fr::kobs`), their
+    /// parasitic-light shift evaluated again at the present estimates (HISTPLS)
+    pub fn kobs_of(&self, id: i32, ki: usize, p: &Pt, st: &mut HistStats) -> Vec<Ob> {
+        let mut obs: Vec<Ob> = Vec::new();
+        let f = &self.fr[ki];
+        let refresh = self.hist.o.pls && self.pls.on && !f.pls.is_empty() && f.kc.len() == f.kobs.len();
+        let tab = if refresh && self.pls.int > 0 { self.pls_tab(f.id, &f.x) } else { crate::rs::RsTab::default() };
+        for (k, o) in f.kobs.iter().enumerate() {
+            if o.id != id {
+                continue;
+            }
+            let mut o = *o;
+            if refresh && o.pi != crate::pls::NOPLS && (o.pi as usize) < f.pls.len() {
+                let (c, _, _, _, _) = self.pls_eval(f, &f.x, &tab, &o, &f.pls[o.pi as usize], Some(p));
+                o.z += f.kc[k] - c;
+                st.n_pls += 1;
+                st.s_pls += ((f.kc[k] - c).norm() * self.pls.px_z) as f64;
+            }
+            obs.push(o);
+        }
+        obs
     }
     /// (MR=1, mr.rs) A NEW point hosted in the keyrig `slot`, from that rig's own pixels `obs` (one camera,
     /// or the stereo pair with `stereo`): bearing and inverse distance in a chart fixed to the rig's body, as
@@ -743,6 +815,10 @@ impl Brk {
     pub fn hist_setup(&mut self) -> Result<(), i32> {
         let mut o = HistOpts { on: env("HIST", 0.0) > 0.0, ..Default::default() };
         if !o.on {
+            if env("HISTID", 0.0) > 0.0 {
+                eprintln!("HISTID=1 needs HIST=1");
+                return Err(1);
+            }
             return Ok(());
         }
         o.nmax = env("HISTN", o.nmax as Real) as i32 as usize;
@@ -767,6 +843,19 @@ impl Brk {
         o.max_d = env("HISTMAXD", o.max_d);
         o.n_min = env("HISTNMIN", o.n_min as Real) as i32;
         o.cons = env("HISTCONS", o.cons);
+        o.rehost = env("HISTREHOST", 0.0) > 0.0;
+        o.re_age = f64::from(env("HISTREAGE", o.re_age as Real));
+        o.re_max = env("HISTREMAX", o.re_max as Real).max(0.0) as usize;
+        if o.rehost && o.anch != 1 {
+            eprintln!("HISTREHOST=1 needs HISTANCH=1");
+            return Err(1);
+        }
+        o.id = env("HISTID", 0.0) > 0.0;
+        o.id_r = env("HISTIDR", o.id_r);
+        o.id_k = env("HISTIDK", o.id_k as Real).max(0.0) as usize;
+        o.id_d = env("HISTIDD", o.id_d);
+        o.id_n = (env("HISTIDN", o.id_n as Real) as i32).max(1);
+        o.id_s = env("HISTIDS", o.id_s);
         let c = &self.w.cfg;
         if !c.host || c.lift || self.w.ld != 3 || c.body_chart {
             eprintln!("HIST needs host-relative points (HOST=1), no lifted points, no BODYCHART");
@@ -795,6 +884,25 @@ impl Brk {
             o.mv as i32,
             o.gate
         );
+        if o.rehost {
+            eprintln!(
+                "HISTREHOST: the kept points of a keyframe that does not become a keyrig keep their block and are re-hosted while they wait to be found again (anchoring decided when the keyframe leaves); removed after {} s unseen, farther than {} m from where they were kept, or failing the keep test; at most {} (the longest unseen go first); found again by groups of at least {} per keyframe they were kept in",
+                g6(o.re_age as Real),
+                g6(o.far),
+                o.re_max,
+                o.n_min
+            );
+        }
+        if o.id {
+            eprintln!(
+                "HISTID: a dormant point of a keyrig not found by plain alignment is identified with a live point born after its loss: live points of the same camera within {} px of its prediction, nearest first, at most {} per point and frame; its alignment started at the live point's pixel accepted within {} px of it, in {} consecutive frames with the offset from the prediction within {} px of the first one's; then it takes part in the consensus and, when accepted, the live point is retired",
+                g6(o.id_r),
+                o.id_k,
+                g6(o.id_d),
+                o.id_n,
+                g6(o.id_s)
+            );
+        }
         Ok(())
     }
     #[inline]
@@ -811,10 +919,18 @@ impl Brk {
         let w = &self.w;
         let ph = &self.ph;
         let mut n_new = 0;
+        let rh = w.hist.o.rehost;
         for (id, p) in self.pt.iter_mut() {
             if !p.refs.is_empty() {
                 p.keep = false;
                 p.seen = p.refs.iter().map(|r| w.fr[r.fi].id).max().unwrap_or(back_id);
+                if rh {
+                    // (HISTREHOST) observed: an ordinary point again
+                    p.rk = -1;
+                    if let Some(r) = p.refs.iter().max_by_key(|r| w.fr[r.fi].id) {
+                        p.seen_t = w.fr[r.fi].t;
+                    }
+                }
                 continue;
             }
             if p.keep || p.a.nrows() == 0 || self.last_fr[*id as usize] > back_id {
@@ -828,6 +944,7 @@ impl Brk {
             if (p.hh >= 0 || p.hi >= 0) && w.hist_good(p) {
                 p.keep = true;
                 n_new += 1;
+                p.rkf = false;
             }
         }
         self.w.hist.st.n_kept += n_new;
@@ -836,7 +953,8 @@ impl Brk {
     /// points hosted in the keyframes older than it, and the points of keyrigs that were observed again and are
     /// lost again, are anchored: see the head of the file.
     pub fn hist_anchor_all(&mut self, new_kf: usize) {
-        if !self.hist_on() {
+        // (HISTREHOST: a keyframe's kept points are anchored when it leaves and becomes a keyrig, `hist_wants_rh`)
+        if !self.hist_on() || self.w.hist.o.rehost {
             return;
         }
         let w = &self.w;
@@ -856,26 +974,7 @@ impl Brk {
             for id in &ids {
                 let p = self.pt.get_mut(id).unwrap();
                 let ki = p.hi as usize;
-                let mut obs: Vec<Ob> = Vec::new();
-                {
-                    let w = &self.w;
-                    let f = &w.fr[ki];
-                    let refresh = w.hist.o.pls && w.pls.on && !f.pls.is_empty() && f.kc.len() == f.kobs.len();
-                    let tab = if refresh && w.pls.int > 0 { w.pls_tab(f.id, &f.x) } else { crate::rs::RsTab::default() };
-                    for (k, o) in f.kobs.iter().enumerate() {
-                        if o.id != *id {
-                            continue;
-                        }
-                        let mut o = *o;
-                        if refresh && o.pi != crate::pls::NOPLS && (o.pi as usize) < f.pls.len() {
-                            let (c, _, _, _, _) = w.pls_eval(f, &f.x, &tab, &o, &f.pls[o.pi as usize], Some(&*p));
-                            o.z += f.kc[k] - c;
-                            st.n_pls += 1;
-                            st.s_pls += ((f.kc[k] - c).norm() * w.pls.px_z) as f64;
-                        }
-                        obs.push(o);
-                    }
-                }
+                let obs = self.w.kobs_of(*id, ki, p, &mut st);
                 if obs.is_empty() || !self.w.hist_anchor_k(p, ki, &obs, &dl, &mut st) {
                     gone.push(*id);
                 }
@@ -976,6 +1075,9 @@ impl Brk {
         if self.w.hist.o.nmax == 0 {
             return false;
         }
+        if self.w.hist.o.rehost {
+            return self.hist_wants_rh(fi);
+        }
         let n = self.pt.values().filter(|p| p.hh < 0 && p.hi == fi as i32 && (p.anch || p.bc) && p.refs.is_empty()).count();
         let x = self.w.fr[fi].x;
         // (one keyrig per cell of viewing directions at a place: the older one stays, it spans more)
@@ -985,15 +1087,89 @@ impl Brk {
         }
         n >= self.w.hist.o.min_pts
     }
+    /// (HISTREHOST) `hist_wants` with the anchoring decided here: the keyframe fi is refused by the cell rule first;
+    /// otherwise its kept points (not those re-hosted from older keyframes) are anchored on copies (`hist_anchor_k`,
+    /// as `hist_anchor_all` does at a new keyframe without the switch), and only when at least HISTMINP succeed are the
+    /// copies taken (the points that fail are removed, as there). A keyframe that is not adopted leaves every kept
+    /// point with its own block (`hist_orphans`).
+    fn hist_wants_rh(&mut self, fi: usize) -> bool {
+        let x = self.w.fr[fi].x;
+        if self.w.rig_of_cell(&x) >= 0 {
+            self.w.hist.st.n_refused_cell += 1;
+            return false;
+        }
+        let h = fi as i32;
+        let n0 = self.pt.values().filter(|p| p.hh < 0 && p.hi == h && (p.anch || p.bc) && p.refs.is_empty()).count();
+        let ids: Vec<i32> = self.pt.iter().filter(|(_, p)| p.hh < 0 && p.hi == h && p.keep && !p.anch && !p.bc && p.rk < 0 && p.refs.is_empty() && p.a.nrows() == 3).map(|(id, _)| *id).collect();
+        let min = self.w.hist.o.min_pts;
+        if n0 + ids.len() < min {
+            return false;
+        }
+        let _t = Tic::new("b:hist:anchor");
+        let dl = self.w.dense_delta();
+        let mut st = HistStats::default();
+        let mut made: Vec<Option<Pt>> = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let p = &self.pt[id];
+            let obs = self.w.kobs_of(*id, fi, p, &mut st);
+            let mut q = p.clone();
+            let ok = !obs.is_empty() && self.w.hist_anchor_k(&mut q, fi, &obs, &dl, &mut st);
+            made.push(if ok { Some(q) } else { None });
+        }
+        if n0 + made.iter().filter(|q| q.is_some()).count() < min {
+            return false;
+        }
+        let hs = &mut self.w.hist.st;
+        hs.n_pls += st.n_pls;
+        hs.s_pls += st.s_pls;
+        hs.n_anch += st.n_anch;
+        hs.n_stereo += st.n_stereo;
+        hs.n_anch_fail += st.n_anch_fail;
+        hs.sb_sum += st.sb_sum;
+        hs.sr_sum += st.sr_sum;
+        let mut removed = false;
+        for (id, q) in ids.iter().zip(made) {
+            match q {
+                Some(q) => *self.pt.get_mut(id).unwrap() = q,
+                None => {
+                    self.pt.remove(id);
+                    self.w.hist.st.n_removed += 1;
+                    removed = true;
+                }
+            }
+        }
+        if removed {
+            self.build_refs();
+        }
+        true
+    }
     /// (from `elim_frame`, before `rehost_all`) the kept points of the keyframe fi that do not stay with it are
     /// removed: all of them when it does not become a keyrig, those not anchored when it does. A point held in its
     /// body chart that is observed again goes back to the world chart when the keyframe does not become a keyrig.
+    /// (HISTREHOST: when it does not become a keyrig its kept points stay, with their blocks, and move to the new host
+    /// with the others (`rehost_all_h`); the points re-hosted from older keyframes move on in either case.)
     pub fn hist_orphans(&mut self, fi: usize, adopt: bool) {
-        let ids: Vec<i32> = self.pt.iter().filter(|(_, p)| p.hh < 0 && p.hi == fi as i32 && p.keep && p.refs.is_empty() && !(adopt && (p.anch || p.bc))).map(|(id, _)| *id).collect();
-        for id in &ids {
-            self.pt.remove(id);
+        let rh = self.w.hist.o.rehost;
+        let ids: Vec<i32> = self.pt.iter().filter(|(_, p)| p.hh < 0 && p.hi == fi as i32 && p.keep && p.refs.is_empty() && !(adopt && (p.anch || p.bc)) && !(rh && p.rk >= 0)).map(|(id, _)| *id).collect();
+        if rh && !adopt {
+            let f = &self.w.fr[fi];
+            let (kid, kp, t) = (f.id, f.x.p, f.t);
+            for id in &ids {
+                let p = self.pt.get_mut(id).unwrap();
+                p.rk = kid;
+                p.rkp = kp;
+                p.rkf = false;
+                if !p.seen_t.is_finite() {
+                    p.seen_t = t;
+                }
+            }
+            self.w.hist.st.rk_made += ids.len() as i64;
+        } else {
+            for id in &ids {
+                self.pt.remove(id);
+            }
+            self.w.hist.st.n_removed += ids.len() as i64;
         }
-        self.w.hist.st.n_removed += ids.len() as i64;
         if !adopt && self.pt.values().any(|p| p.hh < 0 && p.hi == fi as i32 && p.bc) {
             self.ensure_blk(fi);
             let dl = self.w.dense_delta();
@@ -1082,6 +1258,11 @@ impl Brk {
     /// why: 0 age, 1 distance, 2 no points, 3 thinning
     pub fn hist_drop(&mut self, slot: usize, why: usize) {
         let _t = Tic::new("b:hist:drop");
+        // (RTS, rts.rs) the record of the keyrig: its 6 scalars leave. (Here rather than at the three calls in
+        // `hist_manage`, the only caller: one place for every way a keyrig is eliminated)
+        if self.rts.on {
+            self.rts_keyrig(slot);
+        }
         let ids: Vec<i32> = self.pt.iter().filter(|(_, p)| p.hh == slot as i32).map(|(id, _)| *id).collect();
         for id in &ids {
             self.pt.remove(id);
@@ -1120,6 +1301,9 @@ impl Brk {
                 self.pt.remove(id);
             }
             self.w.hist.st.n_removed += gone.len() as i64;
+        }
+        if self.w.hist.o.rehost {
+            self.hist_rk_limits(t, &pos);
         }
         let nr = self.w.hist.rigs.len();
         let mut cnt = vec![0usize; nr];
@@ -1213,6 +1397,47 @@ impl Brk {
             st.fr_reobs += 1;
         }
     }
+    /// (HISTREHOST, from `hist_manage`) the re-hosted kept points that wait (`rk`, kept, no raw observations): removed
+    /// when the front end has dropped their template, when they fail the keep test (`hist_good`) with their rows of
+    /// now, when unseen for more than HISTREAGE seconds, when the keyframe they were kept in is farther than HISTFAR
+    /// from the newest frame (`pos`, time t); beyond HISTREMAX the longest unseen go
+    fn hist_rk_limits(&mut self, t: f64, pos: &V3) {
+        let o = self.w.hist.o;
+        let tpl = self.ph.mode != 0;
+        let mut gone: Vec<(i32, usize)> = Vec::new();
+        let mut wait: Vec<(f64, i32)> = Vec::new();
+        for (id, p) in self.pt.iter() {
+            if p.rk < 0 || !p.keep || !p.refs.is_empty() {
+                continue;
+            }
+            let why = if tpl && !self.ph.pp.contains_key(id) {
+                3
+            } else if !self.w.hist_good(p) {
+                2
+            } else if t - p.seen_t > o.re_age {
+                0
+            } else if (p.rkp - pos).norm() > o.far {
+                1
+            } else {
+                wait.push((p.seen_t, *id));
+                continue;
+            };
+            gone.push((*id, why));
+        }
+        let over = rk_over(&mut wait, o.re_max);
+        gone.extend(wait[..over].iter().map(|x| (x.1, 4)));
+        let st = &mut self.w.hist.st;
+        for (id, why) in &gone {
+            self.pt.remove(id);
+            st.rk_drop[*why] += 1;
+        }
+        let n = wait.len() - over;
+        st.rk_sum += n as i64;
+        st.rk_max = st.rk_max.max(n);
+        if !gone.is_empty() {
+            self.refs_fresh = false;
+        }
+    }
     /// (from `add_frame`, for the first observation of a point of a keyrig after a gap) statistics of the
     /// re-acquisitions; `r`: the whitened residual at the predicted state
     pub fn hist_seen_again(&mut self, id: i32, frame: i32, r: Option<V2>) {
@@ -1274,6 +1499,52 @@ impl Brk {
             st.n_reobs,
             st.fr_reobs
         );
+        if h.o.rehost {
+            let r = &self.ph.hr_stat;
+            eprintln!(
+                "  historical keyrigs: HISTREHOST: re-hosted kept points made {}, removed by age {} distance {} the keep test {} template gone {} the cap {}, waiting (mean {}, max {}); tried by the front end {} (point-frames), aligned {}, accepted by consensus {} (groups with a consensus {}); found again {} (mean gap {} frames), observations of them {}",
+                st.rk_made,
+                st.rk_drop[0],
+                st.rk_drop[1],
+                st.rk_drop[2],
+                st.rk_drop[3],
+                st.rk_drop[4],
+                g6(st.rk_sum as f64 / nf),
+                st.rk_max,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                st.rk_found,
+                g6(st.rk_gap as f64 / st.rk_found.max(1) as f64),
+                st.rk_obs
+            );
+        }
+        if h.o.id {
+            let (r, g, e) = (&self.ph.hi_stat, &self.ph.hi_gap, &self.ph.hi_fail);
+            let hs = |b: &[i64; 6]| format!("<10 {}, 10-19 {}, 20-49 {}, 50-99 {}, 100-299 {}, >=300 {}", b[0], b[1], b[2], b[3], b[4], b[5]);
+            eprintln!(
+                "  historical keyrigs: HISTID: pairs considered {}, alignments at a live point's pixel {} (refused: projection/warp {}, off image or failed {}, zncc {}, moved too far {}, no information {}; ended farther than HISTIDD from the live point {}), accepted by appearance {}, pairs that reached the persistence {} (live point taken by another point {}), identified (accepted by the consensus) {} (mean offset from the prediction {} px; refused: too few finds in the frame {}, off the median {}), live points retired {}; finds by frames since the loss: by plain alignment {}; by identification {}",
+                r[0],
+                r[1],
+                e[0],
+                e[1],
+                e[2],
+                e[3],
+                e[4],
+                e[5],
+                r[2],
+                r[3],
+                r[4],
+                r[5],
+                g6(self.ph.hi_off / r[5].max(1) as f64),
+                r[7],
+                r[8],
+                r[6],
+                hs(&g[0]),
+                hs(&g[1])
+            );
+        }
         if let Some(l) = h.log.as_mut() {
             let _ = l.flush();
         }
@@ -1322,6 +1593,23 @@ mod tests {
         w.hist.o.on = true;
         w
     }
+    /// (HISTREHOST) the cap: nothing goes up to the limit; beyond it the longest unseen go, ties by identifier
+    #[test]
+    fn rk_cap_order() {
+        let mut w = vec![(3.0, 7), (1.0, 9), (2.0, 4), (1.0, 2)];
+        let keep = w.clone();
+        assert_eq!(rk_over(&mut w, 4), 0);
+        assert_eq!(w, keep);
+        assert_eq!(rk_over(&mut w, 10), 0);
+        assert_eq!(rk_over(&mut w, 1), 3);
+        let ids: Vec<i32> = w[..3].iter().map(|x| x.1).collect();
+        assert_eq!(ids, vec![2, 9, 4]);
+        assert_eq!(w[3].1, 7);
+        let mut e: Vec<(f64, i32)> = Vec::new();
+        assert_eq!(rk_over(&mut e, 0), 0);
+        let mut z = vec![(5.0, 1)];
+        assert_eq!(rk_over(&mut z, 0), 1);
+    }
     /// the Jacobians of an observation of a point of a keyrig against central differences
     #[test]
     fn keyrig_jacobians() {
@@ -1332,8 +1620,11 @@ mod tests {
             let p = Pt { ra: exp_r(&v3(0.3)), hcam: case / 2, hh: 0, hi: -1, bc: true, ..Default::default() };
             let f = V3::new(0.1, -0.07, 0.35);
             let x = w.fr[1].x;
-            for cam in 0..2 {
-                let o = Ob { id: 0, cam, z: V2::new(3.0, -2.0), w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 };
+            for cam in 0..4 {
+                // (cam 2, 3: cameras 0, 1 with a direction weight, PHW2: the residual w M (project - z))
+                let wm = if cam >= 2 { Some(crate::points::Wm2::new(0.9, 0.35, -0.2, 0.15)) } else { None };
+                let cam = cam % 2;
+                let o = Ob { id: 0, cam, z: V2::new(3.0, -2.0), w: 1.3, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm };
                 let mut jac = ObsJac::zeros();
                 let xh = w.hist.rigs[0].fr.x;
                 let r0 = w.obs_res(&x, &o, &p, &f, false, JF | JX | JC | JH, Some(&mut jac)).expect("in front");
@@ -1392,7 +1683,7 @@ mod tests {
             let mut obs = Vec::new();
             for &cam in &cams {
                 let q = w.rc[cam].transpose() * (x.r.transpose() * (pw - x.p) - w.tc[cam]);
-                obs.push(Ob { id: 0, cam, z: w.cam.project(&q, None), w: 1.0 / 3.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: 3 });
+                obs.push(Ob { id: 0, cam, z: w.cam.project(&q, None), w: 1.0 / 3.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: 3, wm: None });
             }
             let dl = w.dense_delta();
             let rho_true = 1.0 / (pw - (x.p + x.r * w.tc[hcam])).norm();
@@ -1498,7 +1789,7 @@ mod tests {
             for cam in 0..(2 - case) {
                 let q = w.rc[cam].transpose() * (x.r.transpose() * (pw - x.p) - w.tc[cam]);
                 let z = w.cam.project(&q, None) + V2::new(0.3 * rnd(&mut s), 0.3 * rnd(&mut s));
-                obs.push(Ob { id: 7, cam, z, w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 });
+                obs.push(Ob { id: 7, cam, z, w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None });
             }
             // the point as the estimator holds it: world chart about its direction, hosted in the keyframe
             let c0 = x.p + x.r * w.tc[0];

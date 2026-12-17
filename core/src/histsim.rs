@@ -332,7 +332,7 @@ pub fn make(g: &mut Inertial, seed: i32, t_frames: usize, np: usize) -> (SimRun,
             if !(id_mode == 2 && cur == base && first_done) {
                 last_fr[c] = i as i32;
             }
-            let mut b = Ob { id: cur, cam: 0, z: d.cam.project(&q0, None) + noise(&mut gen), w: 1.0, gi: NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1 };
+            let mut b = Ob { id: cur, cam: 0, z: d.cam.project(&q0, None) + noise(&mut gen), w: 1.0, gi: NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None };
             if let Some(z) = remap(0, b.z) {
                 b.z = z;
                 all_obs[i].push(b);

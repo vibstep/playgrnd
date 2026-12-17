@@ -149,10 +149,13 @@ pub struct In4 {
     /// weight and measurement
     pub w: F4,
     pub z: [F4; 2],
+    /// (PHW2) the direction weights M of the lanes by rows (m00, m01, m10, m11; the identity in a lane without one),
+    /// when a lane has one: residual w M (project(q) - z), Jacobians w M J
+    pub m: Option<[F4; 4]>,
 }
 impl In4 {
     pub fn new() -> In4 {
-        In4 { a: [[Z4; 3]; 3], rct: [[Z4; 3]; 3], rc: [[Z4; 3]; 3], xp: [Z4; 3], tcc: [Z4; 3], w: Z4, z: [Z4; 2] }
+        In4 { a: [[Z4; 3]; 3], rct: [[Z4; 3]; 3], rc: [[Z4; 3]; 3], xp: [Z4; 3], tcc: [Z4; 3], w: Z4, z: [Z4; 2], m: None }
     }
 }
 /// the model of four observations: residual (times the Huber weight), its norm before the weight, the Jacobian on
@@ -215,7 +218,13 @@ pub fn model4(i: &In4, p: &Pt4, sigma: Real, huber: Real, jac: bool, o: &mut Out
     let s = g / r;
     let k = 300.0 / sigma;
     let out = [s * x * k, s * y * k];
-    let mut res = [(out[0] - i.z[0]) * i.w, (out[1] - i.z[1]) * i.w];
+    let mut res = match &i.m {
+        None => [(out[0] - i.z[0]) * i.w, (out[1] - i.z[1]) * i.w],
+        Some(m) => {
+            let (d0, d1) = (out[0] - i.z[0], out[1] - i.z[1]);
+            [(m[0] * d0 + m[1] * d1) * i.w, (m[2] * d0 + m[3] * d1) * i.w]
+        }
+    };
     let n = (res[0] * res[0] + res[1] * res[1]).sqrt();
     o.n = n;
     if !jac {
@@ -238,7 +247,16 @@ pub fn model4(i: &In4, p: &Pt4, sigma: Real, huber: Real, jac: bool, o: &mut Out
     let dsdz = dg * dtdz / r;
     let c = dsdr / r;
     let f = i.w * sw * k;
-    let pi: [V4; 2] = [[(s + c * x * x) * f, c * x * y * f, dsdz * x * f], [c * x * y * f, (s + c * y * y) * f, dsdz * y * f]];
+    let mut pi: [V4; 2] = [[(s + c * x * x) * f, c * x * y * f, dsdz * x * f], [c * x * y * f, (s + c * y * y) * f, dsdz * y * f]];
+    if let Some(m) = &i.m {
+        // (PHW2) the rows of the projection's derivative through M: every block below is linear in them
+        let p0 = pi[0];
+        let p1 = pi[1];
+        for b in 0..3 {
+            pi[0][b] = m[0] * p0[b] + m[1] * p1[b];
+            pi[1][b] = m[2] * p0[b] + m[3] * p1[b];
+        }
+    }
     // on the point: pi [A Ra_1, A Ra_2, e]
     for a in 0..2 {
         for b in 0..2 {

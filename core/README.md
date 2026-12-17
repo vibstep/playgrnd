@@ -48,6 +48,7 @@ Command line (the run scripts call `real`):
     srif spin <seed> <frames> <points>                        # simulation of turns in place (historical keyrigs)
     srif dump <tracks.txt> <observations> <out tracks.txt>
     srif selftest
+    srif smooth <records> <causal trajectory> <out> [<cal>]  # backward smoothing of a run made with RTS=<records>
 
 Threads: `OMP_NUM_THREADS` (the rayon pool). Results do not depend on the number of threads (fixed chunks, fixed
 summation order). The run's log (stderr) ends with the counters, the calibration states with their sigmas, and "time
@@ -84,6 +85,9 @@ default above).
 | `CALINT`, `CALINP`, `CALGSC`, `CALNO`, ... | all, 1 px, 1e-3, 3.49e-3 | which intrinsics; priors and walks of every block (VI-BA's, `srif-models::priors`) |
 | `CALHOLD=s`, `CALHOLDBG`, `CALOPEN=s`, `CALFCPL`, `CALMEAN=<file>`, `CALRESET` | 0 | the safe start: states held at the factory values for at least s seconds and until the gyro bias settles, then opened over s seconds; the two focal lengths coupled; a thermal mean; a reset of the states |
 | `STATELOG=<file>`, `CALCOVN`, `CHK=1`, `RESCORR=1` | - | per-frame state log; how often the sigmas are computed (100); derivative checks; residual correlation diagnostic |
+| `CONS=<tokens>` | - | consider states: these tokens of `CAL` (same syntax; a token that is not a state of the run is an error) are used with their uncertainty but not updated, the Schmidt filter (section "Consider states"); not with `LIFT` or `GPU=1` |
+| `CONSBETA=b` | 0 | in [0, 1): the share of the update the considered states receive (the partial update; 0: Schmidt) |
+| `CONSLOG=n` | 0 | every n-th frame a line per considered column: sd before the slide, what the slide would have left, what is kept, the value |
 | **inertial model** | | |
 | `EARTHLAT=<deg>`, `EARTHNORTH`, `EARTHCOR`, ... | - | the Earth's rotation in the gyroscope model (vertical component from the latitude; horizontal with north; Coriolis) |
 | `PREINT=1`, `PRESEG=zoh`, `PRETD`, `IMURAW` | 0 | the RC pre-integrator as the inertial factor; zero-order-hold segments; a time shift of the samples; raw samples (needed by `td ta` and `PRESEG`) |
@@ -102,17 +106,55 @@ default above).
 | **front end** | | |
 | `PHOTO` | 0 | 1: photometric points next to the corner tracks (run.sh: 1); 2: instead of them |
 | `OBSLOG=<file>` | - | the observation log (every observation of every frame; replayable) |
-| `PHXBLUR=1`, `PHXBMIN`, `PHXBM`, `PHXBN` | 0, 0.75 px, 5 px, 9 | cross-blurred alignment at level 0: the template smeared with the target image's motion blur against the image smeared with the host's, when the two differ by more than `PHXBMIN`; margin of the stored patch; samples per blur segment |
+| `PHCANDCORN=1` | 0 | the new-point candidate of a cell: among its pixels above the gradient threshold, the one of largest corner response (smaller eigenvalue of the structure tensor over the template's window, `PHR`) instead of the strongest gradient; refused with the GPU front end |
+| `SEMMASK=<file>` | - (off) | semantic label maps (a low-resolution map of class ids per frame and camera, written by a separate tool; format in `photo/sem.rs` and section "Photometric front end"): at a frame within 5 ms of a record of camera c, every point observed by c in a cell of a killed class is dropped, with or without rows (its observations leave all frames of the window, it is never observed again, the front end forgets its track, a point kept for re-acquisition or held by a keyrig is removed), before the frame's solve; the new-point candidates of that frame and camera in killed cells are refused. One line at the start, one at the end (`SEMMASK: records read ..., frames matched ..., points dropped with rows / without rows by class, candidates refused`). An unreadable file or bad header stops the run. Needs `PHOTO` and `PHCAL`; refused with the GPU front end |
+| `SEMKILL=<list>` | 1,2,3 | (`SEMMASK`) the killed class ids, comma-separated: 0 other, 1 sky, 2 person, 3 animal, 4 vehicle, 5 vegetation, 6 water (an unknown id in the file counts as 0). Without `SEMMASK` this and the other switches of the rule (`SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`) have no effect, and one start line says the rule is inactive (the Aria profile sets them; the label maps come from `SRIF_SEM`, see the top-level README) |
+| `SEMSHORT=<list>` | - (off) | (`SEMMASK`; without it the run stops) class ids on which only short tracks are allowed: a point labelled at a map frame (an observation in such a cell) is cut when its track spans `SEMSHORTAGE` frames (its observations so far stay and are used; its identifier is never observed again, it is never made dormant or kept), and a successor (new identifier) is started at its pixel in the cut frame. These classes are not killed even when listed in `SEMKILL`, and their candidates are not refused. One line at the start, one at the end. Section "Short tracks on semantic classes" |
+| `SEMSHORTAGE=n` | 10 | (`SEMSHORT`) frames a labelled track may span, counted from the frame of its first observation by the front end (probation included) to the cut frame inclusive; at least 2 |
+| `SEMSHORTLOG=<file>` | - | (`SEMSHORT`, diagnostic) one line per label, cut and successor (format in `photo/sem.rs`) |
+| `SEMSKYRHO=<rho>` | - (off) | (`SEMMASK`, class 1 in `SEMKILL`; no effect without `SEMMASK`; the run stops with `SEMSHORT` on class 1) far sky points only: a point observed in a sky cell (and in no cell of another killed class) is dropped only if the estimator has it, its age is at least `SEMSKYAGE` frames and \|its inverse distance `Pt::f[2]`\| <= rho (1/m; inverse depth along the optical axis of the camera its chart is anchored to); otherwise it is kept as an ordinary point. Sky candidates are not refused. The start line names the rule, the end adds a `SEMMASK: (SEMSKYRHO ...)` line: sky points judged, dropped as far, kept as near, too young, unknown to the estimator |
+| `SEMSKYAGE=n` | 20 | (`SEMSKYRHO`) smallest age (frame minus the frame of the first observation: by the front end for its points, probation included; by the estimator for a corner track) of a sky point dropped |
+| `SEMSKYIN=<px>` | - (off) | (`SEMSKYRHO`; the run stops without it) the inside of the sky dropped outright: a sky cell is inside when every cell whose rectangle lies within px raw pixels of its own (distance between the rectangles, 0 for touching cells) is sky too; cells outside the grid and cells of the image's dark rim (centre more than 300 px from the middle of the grid) do not count as another class. A point observed at a map frame in an inside sky cell is dropped (counted apart), candidates there are refused; the other sky cells (the edge) are judged as `SEMSKYRHO` has it. The start line gives the share of sky cells that are inside, the end adds a `SEMMASK: (SEMSKYIN ...)` line: inside cells, points dropped as inside sky (with rows, without), the edge's judged / far / near / young / unknown, candidates refused in inside cells |
+| `SEMDELAY=n` | 0 (off) | (`SEMMASK`; not with `SEMSHORT`) delayed label maps, as from a labelling network beside the estimator that needs n frames per image: the record of the k-th camera (k = 0, 1 in file order) of a map frame F is applied at frame F + (k + 1) n. At F the raw pixels of the observations it would judge are kept (all point kinds but matcher points, the points made in F included); when it is applied, those of points still alive are judged with the points' state and age of that frame and the points to drop are dropped then. No candidate is refused. The end adds a `SEMMASK: (SEMDELAY ...)` line: records applied and left unapplied at the end, observations kept, points dropped (of them made at the map frame), kept points already dead or gone |
+| `SEMLIVE=<command>` | - (off) | live label maps from a label-map server started as `sh -c <command>` (e.g. `tools/sem_server.py`): one child process, one worker thread; at every `SEMEVERY`-th frame the raw 8-bit images of cameras 0 and 1 are sent to it and its records are applied as a file's would be (all the switches of the rule act on them): with `SEMDELAY=n` exactly at F + (k + 1) n, waiting for a late record (deterministic, the output of `SEMMASK` with the same maps and `SEMDELAY`), without it as soon as they arrive (a map frame is skipped while the previous one is computed; not reproducible run to run). Not with `SEMMASK` or `SEMSHORT`; needs `PHOTO` and `PHCAL`, refused with the GPU front end. A child that ends before its header line or writes a bad one stops the run; one that stops serving mid-run gives one message and the rule stops acting. One line at the start, one at the end (`SEMLIVE: ...`). Section "Live label maps" |
+| `SEMEVERY=n` | 20 | (`SEMLIVE`; without it the run stops) the map frames: frame index a multiple of n |
+| `SEMSAVE=<file>` | - | (`SEMLIVE`; without it the run stops) every record received is also written to a file of the `SEMMASK` format, in arrival order (= time order), for later runs with `SEMMASK` |
+| `SEMLOG=<file>` | - | (`SEMMASK`, diagnostic, no effect on the estimate) at every map frame before any drop, one text line per observation of camera 0 or 1 of a point not dead, all classes: `fid id cam x y class known rho rows age kind stereo parallax_deg baseline_m fate` (raw pixel; class -1 without a record; rho, rows 0 when unknown; kind 0 photometric, 1 corner track, 2 matcher; stereo -1 when not a front-end point; parallax and perpendicular baseline to the host view of a photometric point whose template was never renewed, else NaN; fate 0 kept, 1 dropped, 2 dropped as far sky, 3 dropped as inside sky; with `SEMDELAY` written when a record is applied, fid that frame, x y the map frame's pixel, parallax and baseline NaN, a 16th column the map frame; details in `photo/sem.rs`) |
+| `PHXBLUR=1` / `=2` / `=3`, `PHXBK`, `PHXBMIN`, `PHXBM`, `PHXBN` | 0, 1, 0.75 px, 5 px, 9 | cross-blurred alignment at level 0: the template smeared with the target image's motion blur against the image smeared with the host's (1), or each side smeared only with what it lacks of the smallest common blur (2) or of the linear common blur (3, extras scaled by `PHXBK` in (0, 1]), when the two differ by more than `PHXBMIN`; margin of the stored patch; samples per blur segment |
+| `PHRENEW=1`, `PHRENEWZ`, `PHRENEWMIN` | 0, 0.9, 5 | renewing a point's template after the solve from a frame where it was aligned in its template's camera with at least this correlation, the template at least this many frames old (section "Photometric front end") |
+| `PHRENEWSM`, `PHRENEWAGE`, `PHRENEWWARP`, `PHRENEWLOG` | 1.0 px, 0, 0, 0 | (with `PHRENEW=1`) reasons: (a) the smear at the point shorter than the template frame's by this much (0: off); (b) the template at least this many frames old (0: off), (c) a singular value of the warp from the template's view outside [1/x, x] (0: off), both only when the smear is not longer; every n frames a line with the renewals |
+| `PHW2=1`, `PHW2SIG`, `PHW2MIN` | 0, `PHSIG`, `SIGPX` | every observation made by a patch alignment (live points in both cameras, the stereo partner at creation, cross-camera following, points found again, realignment) gets a 2x2 weight on top of `PHW`: residual w M (project - z) with M = A F A^-1, F the patch's square-root information relative to the floor `PHW2MIN` px (intensity sigma `PHW2SIG`; eigenvalues min(1, floor / sigma) in [0, 1]: 1 in a well-conditioned direction, about 0 along an edge), A = dz / dpixel; gate and Huber act on the weighted residual (`PHW2GATE=1`: the gates on the residual without the matrix). The observation where a template is cut, corner tracks and matcher observations keep the scalar. Two log lines `PHW2: ...` at the end. Refused with `GPU=1`, with `PHOTO=0` and with a replayed observation file |
+| `PHRETRY=<n>`, `PHRETRYD`, `PHRETRYW` | 0 (off), 2.5 px, `PHW` | a point the front end has just lost, with rows in the estimator, is tried again in each of the next n frames by the plain alignment from its predicted place (host camera, then the other one) with the limits of a tracked point, accepted only within `PHRETRYD` px of the prediction; independent of the keyrig conditions of `HIST`, no consensus test, the estimator's gate and strikes as for any observation; weight `PHRETRYW` (and the `PHW2` direction weight). The estimator keeps the point through the window; a point not found is afterwards as without the switch (`HIST`/`GAPMAX` decide; without `REACQ` dropped). Works without `REACQ`/`HIST`. One log line `photo: PHRETRY=...` at the end. Refused with the GPU front end |
 | `LPALOG=<file>`, `LPALOGN` | -, 5 | alignment log: 20 f32 per photometric alignment of every n-th frame (no effect on the estimate) |
+| `PHW2GATE=1` | 0 | (with `PHW2=1`, refused without it) the gates (newest-frame gate, also during the `INITGATE` seconds, and the gate of the linearization `ingest_ob`) judge an observation that carries a direction weight by its residual without the matrix, w (project - z), as with `PHW2=0`; rows, Huber weight and solve keep w M (project - z). One more `PHW2: ...` line at the end: observations with a matrix judged by the newest-frame gate, gated, of those passed by the weighted residual, and the reverse. Refused with `GPU=1` |
+| `GATE2=x`, `GATE2AGE=n` | 0 (off), 20 | an observation of a point of age n frames or more (its frame id minus `Pt::born`, the frame in which the estimator created the point) is gated at x instead of `GATE`: newest-frame gate (not during the `INITGATE` seconds), the gate of `GATEMODE=0`, the gate of the linearization. One line at the start, one at the end (`GATE2: ...`: observations judged by x and gated, per gate). Refused with `GPU=1` |
+| `SIG2=f`, `SIG2AGE=n` | 0 (off), 20 | an observation of a photometric point (not a corner track of the tracks file, not a matcher point) of age n frames or more when it is made has its weight `Ob::w` divided by f (sigma times f) when it joins its frame, so that gate, Huber, rows and solve all see it; the observation that creates the point and those of younger points are unchanged; with `PHW2` the matrix stays. A point found again by a historical keyrig or by `PHRETRY` keeps its age. One line at the start, one at the end (observations given the factor). Refused with `GPU=1` |
+| `STRIKEYOUNG=n` | 0 (off) | (`GATEMODE=1`, refused otherwise) a point whose age (as `GATE2`) is below n frames when the newest-frame gate gives it a strike is dropped at that strike (`Brk::dead`), whatever `STRIKES` is; older points follow `STRIKES`. One line at the start, one at the end (points dropped at a strike that `STRIKES` would have kept) |
+| `STRIKEHEAL=k` | 0 (off) | (`GATEMODE=1`, refused otherwise) a point with strikes that the newest-frame gate judged and kept in k consecutive frames in which it judged it has its strike count set back to 0; frames in which the point is not judged (on probation, keyrig points not judged) neither count nor break the run, a strike starts it again. One line at the start, one at the end (strike counts set back to 0) |
+| `SIGSTRIKE=f` | 0 (off) | (`GATEMODE=1`, refused otherwise) an observation of a photometric point (as `SIG2`) whose point has at least one strike when the observation joins its frame has its weight `Ob::w` divided by f; with `SIG2` both factors apply; a point whose count `STRIKEHEAL` set back to 0 is no longer scaled. One line at the start, one at the end (observations given the factor). Refused with `GPU=1` |
+| `GATELOG=<file>` | - | log of the newest-frame gate: 12 f32 per observation it judges (record below; no effect on the estimate) |
 | `REACQ`, `PHRELIN`, `PHN`, `PHCAMS`, ... | (C++ defaults) | search for lost points, realignment, points wanted, cameras (`photo/mod.rs` `Opts`) |
+| **keyframes** | | |
+| `KFSHARP=<s>`, `KFSHARPPX` | 0, 1.5 px | a frame is also made a keyframe when at least s seconds have passed since the last keyframe and its predicted smear is at most `KFSHARPPX` (section "The estimator"); needs the exposures as `PHXBLUR` does |
+| `KFSHARPONLY=1`, `KFSHARPMAX` | 0, 3 s | (with `KFSHARP`) the ordinary rule (`KFTHR`, `KFGAP`) makes no keyframe at a frame whose predicted smear is above `KFSHARPPX` unless `KFSHARPMAX` seconds have passed since the last keyframe |
+| `KFSHARPEXP=<ms>`, `KFSHARPLOG=<n>` | 0, 0 | the two rules only at frames exposed at least this long (0: always); every n-th frame a line `KFSHARPF` (frame, time, exposure, smear, keyframe, rule) |
 | **historical keyrigs and matcher rigs** | | |
 | `HIST=1`, `HISTN`, `HISTCELL`, `HISTRAD`, `HISTGATE`, ... | 0, 8, 45, 2, 0 | historical keyrigs: an eliminated keyframe keeps its pose as a dense variable and the points it hosted, which can be observed again (the profile: `HIST=1 HISTGATE=20`) |
+| `HISTREHOST=1` | 0 (off) | (`HIST=1`, `HISTANCH=1`; refused with `MR=1`) the kept points of a keyframe that does not become a keyrig are not removed: they keep their own block, move to the newest keyframe with the other points (as with `REACQ=2` without `HIST`), and the front end looks for them as for the points of keyrigs, with the consensus taken per keyframe they were kept in (`HISTNMIN`, `HISTCONS`); no `HISTGATE` exemption. The anchoring of a keyframe's kept points (`hist_anchor_k`) is then done when it leaves, on copies, and kept only when it is adopted. One line at the start, one at the end |
+| `HISTREAGE=<s>`, `HISTREMAX=<n>` | 10 s, 300 | (`HISTREHOST=1`) a waiting re-hosted point is removed after s seconds without an observation, when the keyframe it was kept in is farther than `HISTFAR` from the newest frame, when its rows fail the keep test (`HISTSIGB`, `HISTSIGR`) or its template is gone; at most n wait (the longest unseen go first) |
+| `HISTID=1` | 0 (off) | (`HIST=1`; refused with the GPU front end) a dormant point of a keyrig that the plain alignment did not find in a frame is identified with a live photometric point of the same camera born after its loss (not a point of a keyrig or a re-hosted one): its own template and warp aligned from the live point's pixel must pass the usual tests and end near that pixel, in consecutive frames with a steady offset from the prediction; it then enters the consensus with the plain finds, and when accepted gets its observation as a found keyrig point while the live point is retired in the same frame (as a lost point that is not kept). The live point's earlier observations stay with it. One line at the start, one at the end; the front end's line every 200 frames adds the finds of keyrig points by frames since the loss (with `HIST=1`) and the counters |
+| `HISTIDR`, `HISTIDK`, `HISTIDD`, `HISTIDN`, `HISTIDS`, `HISTIDLOG=<file>` | 20 px, 2, 1.5 px, 3, 2 px, - | (`HISTID=1`) live points within this distance of the prediction, nearest first; at most this many tried per point and frame; the alignment accepted within this distance of the live point's pixel; consecutive frames needed; largest change of the offset from the prediction over them; one line per pair that reached the persistence and kept its live point (frame, dormant point, live point, camera, frames since the loss, consecutive frames, correlation, offset x y, distance from the live point's pixel, outcome: 1 identified, 0 too few finds in the frame for a consensus, 2 off its median; finds in the consensus, its median offset x y) |
 | `MR=1`, `MRSRC=file:<path>` | 0 | matcher rigs and matcher observations from a match file (needs `HIST=1`) |
 | `MRN`, `MRRAD`, `MRGAPMIN`, `MRANG`, `MRHISTN` | 8, 5 m, 8 s, 60 deg, 1 | most matcher rigs; partner rigs: within, older than, viewing direction within, how many per query |
 | `MRGATE`, `MRMINH`, `MRRATIO`, `MRMAXP` | 3 px, 50, 0.3, 150 | gates of the matches of a camera pair |
 | `MRSIG`, `MRSTEREO`, `MRSTGATE`, `MRRHOSD`, `MRPHPTS`, `MRLOG` | 0.9 px, 1, 2 px, 1, 0, - | noise of a matcher observation; depth of a rig point from the rig's stereo match; prior of its inverse distance otherwise; the rig keeps its photometric points; log |
+| `MRAUTO=<T>`, `MRAUTOTAU`, `MRAUTOHYS`, `MRAUTORIG` | 0, 5 s, 1.2, 1 | (with `MR=1`) matcher rigs active only while the smoothed mean age of the photometric points is below T frames (0: always active); smoothing time; off again above ratio x T; not active = deliveries suspended, query frames still rigs (1) or no query frames at all (0) |
+| `TRKLOG=<n>` | 0 | every n frames a line `TRK` to stderr: frame, time, mean age of the photometric points per camera and over both, of the corner tracks, smoothed values, matcher rigs active (no effect on the estimate) |
 | **lifted points** | | |
 | `LIFT`, `FEJ`, `LROW`, `RELIN`, `GAUGE`, `ONECAM` | 0, 0, ... | lifted points and where their Jacobians are taken; gauge diagnostics; one camera only |
+| **backward smoothing** | | |
+| `RTS=<file>` | - | records for the backward smoothing: at every frame or keyrig that leaves, its conditional given what remains, from the solve's normal equations (section "Backward smoothing"); the estimate is unchanged; not with `LIFT` or `GPU=1` |
+| `RTSCAL` | 0 | (`srif smooth`) the calibration: 0 held at its value of each record; 1 carried back as its final value; 2 smoothed with its walk, the safe start's hold and opening carried through unchanged; 3 smoothed with its walk everywhere as recorded |
 | **computation** | | |
 | `GPU=1`, `GPUSTAGES`, `GPURES`, `GPUMIX`, `PHPRE` | 0 | (feature `cuda`) the front end, solve and slide on the device |
 | `SIMD=0`, `ROWCHUNKS=0`, `ELIMSEQ=1` | on | the scalar forms of the vector paths; one factorization of a stack of rows; sequential elimination (other rounding) |
@@ -129,20 +171,28 @@ per point, then three matrix products for all points); the slide adds the rows o
 products, long dot products and the four-lane observation model (`obs4.rs`); `SIMD=0` gives the scalar forms.
 Everything that runs in parallel is split into fixed chunks and summed in a fixed order.
 
+**Keyframes at sharp frames** (`KFSHARP=<s>`; `kfsharp.rs`, called from the keyframe decision of `slide.rs`). The
+predicted smear of a frame is the image motion over the exposure from the gyroscope rate less the bias, at the
+principal point, the larger of the two SLAM cameras (`pls.rs` `smear_seg`, the data of `PLS` or loaded as for
+`PHXBLUR`); the first frame at most `KFSHARPPX` after the gap becomes a keyframe too, and with `KFSHARPONLY=1` the ordinary
+rule is held back at smeared frames (never the first keyframe or a matcher query frame). The end of the log has a line
+`KFSHARP: frames judged ...` (keyframes by rule, suppressed, time between keyframes, share of sharp frames).
+
 | module | what |
 |---|---|
 | `main.rs`, `config.rs`, `brk.rs`, `io.rs` | modes and the frame loop; the switches; the estimator's state; tracks file, observation log, trajectory lines |
 | `points.rs`, `cam.rs`, `nav.rs` | observations, frames, points, the observation function; camera models; inertial prediction and transition |
-| `linearize.rs`, `obs4.rs`, `optimize.rs` | the solve; four observations at a time; `add_frame` with the gate |
+| `linearize.rs`, `obs4.rs`, `optimize.rs`, `gatelog.rs` | the solve; four observations at a time; `add_frame` with the gate; the gate log (`GATELOG`) |
 | `slide.rs`, `elim.rs`, `latents.rs`, `kern.rs`, `qr.rs`, `mat.rs` | the slide, elimination of dense scalars, latents, dense kernels and factorizations |
-| `cal.rs`, `calx.rs` | camera extrinsics; calibration states beyond them |
+| `cal.rs`, `calx.rs`, `cons.rs` | camera extrinsics; calibration states beyond them; consider states (`CONS`) |
 | `start.rs` | start alignment, start rules, the start fix at rest |
 | `pls.rs`, `rs.rs`, `timing.rs`, `rig.rs` | parasitic-light row time; the motion table around a frame's stamp; the observation time of every camera; the rig |
 | `hist.rs`, `histsim.rs`, `mr.rs` | historical keyrigs and their simulation; matcher rigs |
+| `rts.rs`, `smooth.rs` | backward smoothing: the records (`RTS`); the backward pass (`srif smooth`) |
 | `pre/` | the RC pre-integrator (vendored, `pre/CHANGES.md`) and its factor |
 | `lift.rs`, `gauge.rs` | lifted points; gauge diagnostics |
 | `sim.rs`, `rng.rs`, `selftest.rs` | simulation; the C++'s random generator; selftest |
-| `photo/` | the front end: `mod.rs` options and hooks, `track.rs` tracking and new points, `align.rs` alignment, `img.rs` images, `cand.rs` candidates, `lplog.rs` alignment log, `fe_gpu.rs` its GPU path |
+| `photo/` | the front end: `mod.rs` options and hooks, `track.rs` tracking and new points, `align.rs` alignment, `img.rs` images, `cand.rs` candidates, `lplog.rs` alignment log, `renew.rs` template renewal (`PHRENEW`), `fe_gpu.rs` its GPU path |
 | `gpu.rs`, `gsolve.rs`, `gslide.rs`, `dstore.rs` | (feature `cuda`) the GPU switch, solve, slide and the rows resident on the device |
 
 ## Photometric front end (`photo/`)
@@ -168,11 +218,134 @@ a message. The end of the log counts the cross-blurred alignments (`PHXBLUR: cro
 given as `CAM<k>_EXPO`: not done.) The template's patch with margin and the host's smear are kept when a point is made. Measured:
 night +3.4 points of the official score on the two night training recordings, day +1.7 / +0.2
 (`docs/reports/low_light_execution.md`); not the default.
+`PHXBLUR=2` (`align.rs` `xblur_extra`) applies the smallest common blur instead of both: in target pixels a segment v
+has the second moment v v^T / 12; with A from the host's segment (the template's blur) and B from the target's (the
+image's), the least-trace matrix dominating both is D = A + (B - A)+ = B + (A - B)+ ((.)+: the positive part of the
+symmetric 2x2 matrix, at most one positive eigenvalue). The template is smeared with the segment of (B - A)+ (mapped
+to host pixels as in mode 1), the image with that of (A - B)+; parallel segments of 3 and 4 px give one extra of
+sqrt(7) px on the shorter side, perpendicular ones mode 1's segments. The two sides agree in the second moments only
+(a segment kernel is not Gaussian; mode 1 matches them exactly, convolution being commutative). Same trigger and
+patch margin as mode 1; alignments whose two extras are both below 0.05 px are skipped (the plain alignment stays).
+Everything else (data loaded, margin patch, `PHRENEW`, `KFSHARP`) is as with `PHXBLUR=1`. The end-of-run line adds
+the skipped count and the mean lengths of the two extras against the host's and target's segments (mode 1's).
+`PHXBLUR=3` (`align.rs` `xblur_linear`) takes the segments' lengths as adding (not their squares): with h the host's
+segment and t the target's (t replaced by -t when t . h < 0), the common part is c = (s . b) b, b the unit bisector of
+h and t, s the shorter of the two (c = 0 when either is shorter than 1e-6 px); the template is smeared with
+k (t - c) and the image with k (h - c), k = `PHXBK` (1; in (0, 1], a smaller k adds less blur and leaves the two
+sides apart). With k = 1 both sides reach the same end-to-end displacement h + t - c; parallel segments of 3 and 4 px
+give one extra of 1 px on the shorter side, equal segments none, one segment zero mode 1's. Trigger, skip rule and
+end-of-run line as in mode 2.
+
+**Renewing templates** (`PHRENEW=1`; `photo/renew.rs`). Without it a point's template is taken once, from its first
+image. With it, after the solve of a frame, the template of a point aligned in its template's camera (correlation at
+least `PHRENEWZ`, the observation kept by the gate, not found again in this frame, at least `PHRENEWMIN` frames after
+the template was taken) is taken again at the aligned pixel when the smear there is shorter than in the template's
+frame by `PHRENEWSM` px, or (optional, not with a longer smear) the template is `PHRENEWAGE` frames old or its warp is
+far from the identity (`PHRENEWWARP`). The template's view (pixel, rays, camera pose at the solved state and the pixel's
+row time, smear, margin patch of `PHXBLUR`, frame `PPt::tf`) moves to that frame; the point of the estimator does not
+change, and the frame of creation (`PPt::born`: the first frames' epipolar trace, ages, far cap, `LPALOG`) stays.
+Only SLAM cameras; the smear needs the exposures as `PHXBLUR` does (the run stops without them); refused with the GPU
+front end. The end of the log counts the renewals by reason and per point (`PHRENEW: templates renewed ...`).
+
+**New points at a corner-response maximum** (`PHCANDCORN=1`; `cand.rs` `cell_best_r`). Among the pixels of a cell above
+the gradient threshold (the same population as without it) the candidate is the one with the largest smaller
+eigenvalue of the structure tensor of the central differences summed over the template's window (separable box sums);
+what follows (`PHCORN`, the stereo search, the caps, the order of trial by gradient) is unchanged. Not on the GPU path.
+
+**Semantic masks** (`SEMMASK=<file>`, `SEMKILL`; `photo/sem.rs`). The file: one ASCII line
+`SEMMASK1 <cell> <W> <H> <ncam>` (cell size in raw-image pixels, cells per row and per column, cameras), then records
+to the end of the file: frame time stamp in ns (u64 little-endian, the clock of the tracks file's frame times), camera
+index (u8), W x H class ids (u8, row-major; cell (i, j) covers raw pixels x in [j cell, (j + 1) cell), y in
+[i cell, (i + 1) cell); a pixel outside the map counts in the nearest border cell). Records in non-decreasing time; a
+camera may be missing for a frame; a record matches the frame within 5 ms. `sem_frame`, called by `add_frame` right
+after the front end's hook, takes the raw pixel of every observation of the new frame (as the observation log does),
+and a point with one in a killed cell of a matching record is dropped: it goes into the estimator's `dead` set, its
+observations leave the new frame and every frame of the window, the front end drops its template and track state
+(`Photo::drop_pt`: live, on probation, being traced along its epipolar curve, stereo partner pending), and a point
+kept for re-acquisition, anchored, held by a keyrig or re-hosted (`HIST`) is removed at once (as `hist_manage`
+removes a keyrig's point whose template is gone) so that it is never adopted or found again; any other point leaves
+at the next slide. Then the frame is solved without them. A point dropped earlier (by the gate's strikes or by a
+previous map; a corner track's observations keep coming from the tracks file) is left as it is. In the front end the
+candidates of new points of that frame and camera in killed cells are refused before the trial. Matcher observations
+are not touched.
+With `SEMSKYRHO` the sky class is judged instead (far, known, old enough points only), and with `SEMSKYIN` the sky
+cells are split when the file is read into the inside of the sky (only sky within the distance given; the image's dark
+rim and the grid's border do not count against it), dropped and refused outright, and its edge, judged. With
+`SEMDELAY=n` the judgement of a map frame waits n frames per camera record (a labelling network running beside the
+estimator): the frame's observations are kept with their raw pixels, judged when the record is applied with the
+points' state of that frame, and the points to drop are dropped then; candidates are never refused in this mode.
+
+**Live label maps** (`SEMLIVE=<command>`, `SEMEVERY=n`, `SEMSAVE=<file>`; `photo/sem.rs`, `photo/sem_live.rs`). The
+records come from a label-map server running beside the estimator instead of a file (`tools/sem_server.py`, or any
+program that speaks the protocol). The estimator starts `sh -c <command>` at set-up; one worker thread owns the
+child's stdin and stdout, and the estimator exchanges requests and records with it through two channels. The child
+first writes the file's header line (`SEMMASK1 <cell> <W> <H> <ncam>`); then, per request (little-endian: u64 frame
+time in ns, u8 camera, u16 width, u16 height, then width x height bytes of the raw 8-bit image, row-major, in the
+sensor's raw orientation), it writes one record exactly as in the file (u64 time, u8 camera, W x H class ids); EOF on
+its stdin ends it. Map frames are the frames whose index is a multiple of `SEMEVERY` (default 20). At a map frame the
+observations the records will judge are kept as with `SEMDELAY`, and the images of camera 0, then camera 1, are
+submitted (the front end's level-0 images of the frame turned back into 8-bit values; read from the image source when
+the front end did not run on the frame). Two ways of applying the records: with `SEMDELAY=n` (deterministic) the
+record of the k-th camera of map frame F is applied exactly at frame F + (k + 1) n, held if it came earlier and waited
+for there (blocking) if it has not come; no map frame is skipped (at a map frame whose previous map has not all come,
+the estimator waits for it first), and with the same maps the output equals that of `SEMMASK=<file> SEMDELAY=n`.
+Without `SEMDELAY` (asynchronous) the records are applied at the first frame after they arrive, and a map frame that
+falls while the previous map is still being computed is skipped; the output then depends on the timing and is not
+reproducible run to run. No candidate is refused in either mode. The inside of the sky (`SEMSKYIN`) is found per record
+when it arrives. `SEMSAVE=<file>` writes every record received (those still on their way at the end included) to a
+file of the `SEMMASK` format, in arrival order, so that a recording's maps are computed once and reused with
+`SEMMASK`. A child that stops serving mid-run (its output closed, a record that does not answer its request) gives one
+message; the rule then stops acting and the run goes on. At the end of the run, and when the run stops early, the
+child's stdin is closed and the child is waited for. The end adds a line `SEMLIVE: map frames every n frames:
+submitted, skipped while the previous map was being computed, without images; records received (after the last
+frame); latency of a record (submit to arrival, wall clock) mean / largest ms, in frames mean / largest; waits and time
+waited (deterministic); whether the child served to the end; its exit status`, and the `SEMDELAY` line of applied and
+unapplied records also in the asynchronous mode. A server on the GPU needs more virtual address space than `run.sh`'s
+default cap (`MEMCAP`, per process, inherited by the child): CUDA's set-up fails under it (e.g. `MEMCAP=16000`).
+
+**Short tracks on semantic classes** (`SEMSHORT=<list>`, `SEMSHORTAGE=n`, default 10; with `SEMMASK`; `photo/sem.rs`).
+On the classes listed, tracks are kept short instead of being dropped; these classes are never killed (they are
+taken out of `SEMKILL`, which the start line says) and their candidates are not refused. Label: in `photoTrack`, after
+the live points are aligned and the far cap applied, at a frame with a map of camera c, a photometric point or a corner
+track with an observation of c in a cell of a listed class is labelled; a labelled point whose observations of the
+matched cameras are all in other classes loses the label; the new points of such a frame are judged the same way once
+made. Labels persist between maps. Cut: at every frame the front end runs, a labelled point observed in it whose track
+spans n frames, counted from the frame of its first observation by the front end (the frame it was created in,
+probation included; for a corner track the frame it first joined the window) to this frame inclusive, is cut: this
+frame's observation is its last. At the start of the next frame, before the front end, it ends as a track the front
+end loses there ends: its template goes (`drop_pt`; `last_fr` is the cut frame) and its identifier goes into `dead`.
+Its observations in the window stay and are used as those of any track that has ended (admitted with all its
+observations still on the frames, processed into rows when their frames leave). A labelled point is never made
+dormant, so it never becomes a kept, keyrig or re-hosted point and is never found again or identified; a cut point that
+already held a keyrig state leaves when its observations are gone (`hist_manage`, template gone). Successor: in the
+cut frame, before the ordinary new points, a new point with a new identifier is made at the raw pixel of the cut point's
+first observation of the frame (its tracking camera), from this frame's image, through the checks of a new-point
+candidate (template inside the image, position, stereo search) but without the cell occupancy, the per-cell choice and
+gradient threshold, the corner test (`PHCORN`; counted), the far / mono caps and the number of points wanted (it takes
+the cut point's place). It is labelled. The cut frame thus holds the last observation of the cut point and the first
+observation of its successor at the same pixel. One line at the end (`SEMSHORT: ...`): labels given and removed,
+labelled points that ended before their cut, tracks cut (photometric, corner tracks, with a keyrig state), successors
+started / not started, and per cut track the frames spanned and the observations (and their frames) that were in the
+solve, i.e. raw observations of the point while admitted; observations dropped with frames that left before the
+admission are not counted. `SEMSHORTLOG=<file>` writes one line per event (format in `photo/sem.rs`).
 
 **Alignment log** (`LPALOG=<file>`, `LPALOGN=n`; `photo/lplog.rs`): every n-th frame, 20 little-endian f32 per
 alignment that ran (frame, point, camera, host camera, frame of creation, outcome, zncc, rms, gradient matrix, pixel,
 template contrast, distance from the prediction, the Jacobian of the estimator coordinates by the pixel). A
 diagnostic: the estimate does not depend on it.
+
+**Gate log** (`GATELOG=<file>`; `gatelog.rs`, written by the newest-frame gate of `GATEMODE=1` in `optimize.rs`): one
+record of 12 little-endian f32 per observation of the newest frame the gate judges (observations of points on
+probation and of keyrig points outside their gate window are not judged and not written), in the order of the
+frame's observations: 0 frame id, 1 point id (as f32: exact below 2^24), 2 camera, 3 age (frame id minus
+`Pt::born`), 4 raw observations of the point (`refs.len()`), 5 rows of the point, 6-7 the whitened residual the gate
+judges, 8-9 the residual without the direction weight (equal to 6-7 without `PHW2`; with `PHW2GATE=1` 6-7 are these),
+NaN behind the camera, 10 outcome (0 kept, 1 gated by its own residual, 2 removed because another observation of
+its point in the frame was gated), 11 kind (0 photometric, 1 corner track of the tracks file, 2 matcher point, 3 a
+photometric point hosted by a historical keyrig, 4 a corner track hosted by one). The end of the log has a line
+`GATELOG: records ..., the newest-frame gate removed P points (O observations)`; P is the number of distinct
+(frame, point) pairs with outcome 1, O the number of records with outcome 1 or 2. The counter `gated` of `brk done`
+is P plus the observations the gate of the linearization refused. A diagnostic: the estimate does not depend on it.
 
 ## Start (`start.rs`)
 
@@ -201,6 +374,23 @@ seconds and opens them gradually; without it a start can run away when the gyros
 ends with every state, its sigma and its largest correlations; `STATELOG` logs them per frame. Note: the sigmas are
 several times too small on real data, because the residuals are correlated from frame to frame (`RESCORR=1`). Reports:
 `docs/reports/calibration_thermal.md`; not with lifted points.
+
+**Consider states** (`CONS=<tokens>`, `CONSBETA`, `CONSLOG`; `cons.rs`). The calibration blocks named in `CONS` stay
+in the filter with their prior and walk, so their uncertainty widens everything that depends on them, but the filter
+does not update them (the Schmidt filter; `CONSBETA=b` gives them a share b of the update, the partial update of
+Ramos and Brink). Two rules: in a solve they are free and their values are put back after it (the other variables
+take the Schmidt step); and around every slide the marginal of the calibration columns is taken at its start and at
+its end, and the first rows of the dense block are rewritten (in double) so that the considered columns keep the
+covariance and mean they had before the slide, with the rest of the joint (the other columns, and the regression of
+the calibration on them) unchanged. With `CONSBETA > 0` their values then move by that share of what the slide would
+have taught. Columns no row involves (a frame's velocity and biases while its inertial factors are raw) take no part;
+a block that is rank-deficient otherwise is left as it is and counted (`CONSLOG` lines, and one message at the first).
+Known approximations: the prior rows of live points keep what they hold on the considered columns until the point is
+eliminated (then it enters the block and is taken out at that slide; the points of historical keyrigs live long);
+`CONSBETA` is one number for the run; whole tokens only, no directions within a block; the safe start (`CALHOLD`,
+`cal_inflate`, the walk) acts outside the bracket and is kept. Design: `consider_rts_design.md` (estimator
+directory, `report/`). Not with lifted points or on the GPU. Unit tests in `cons.rs` (against the covariance-form
+filter); not yet run on recordings.
 
 ## Inertial model
 
@@ -237,6 +427,16 @@ that wrote it): lines `Q <frame>` (query frames), `S <frame> <n>` (stereo matche
 - **Matcher observation**: the matching pixel of the query frame, an ordinary observation of weight `SIGPX / MRSIG`,
   gated before (`MRGATE`, `MRMINH`, `MRRATIO`, `MRMAXP`) and after the solve like any other (no `HISTGATE` exemption).
   Its weight is a scalar, as for every observation.
+- **Switch by track length** (`MRAUTO=<T>`, `mr.rs` `trk_frame`; off: always active): per frame, after the front end
+  and before the deliveries, the mean age (frame minus the frame the front end made the point in; 0 for a new point)
+  of the front end's photometric points observed in the frame, per camera and over both (a point once), without
+  points found again in this frame; smoothed exponentially over `MRAUTOTAU` s, starting `MRAUTOTAU` s after the first value (at the start every
+  point is young). The rigs are active while the
+  smoothed value over both cameras is below T and turn off above `MRAUTOHYS` x T (not active until the statistic has
+  a value). Not active, `MRAUTORIG=1`: a query frame is still a keyframe and a matcher rig, only its deliveries are
+  suspended; `MRAUTORIG=0`: the frame is taken out of the schedule (a run never active equals a run without `MR`).
+  `TRKLOG=<n>` logs the statistic (and the corner tracks' mean age since first observation); the final lines give
+  frames active / not active, switches and suspended or dropped queries.
 
 **Known gaps** (to be revisited; `docs/parked.md` section B2):
 - the matches are taken as available at the query frame: zero delivery delay (the ceiling of a matcher thread);
@@ -245,7 +445,11 @@ that wrote it): lines `Q <frame>` (query frames), `S <frame> <n>` (stereo matche
 - matcher observations are written as kind 1 in the observation log.
 
 Last measured (LoMa returns only): night +2.7 (inside the run-to-run spread), day -2.5 / -4.9: not the default
-(`docs/reports/low_light_execution.md`).
+(`docs/reports/low_light_execution.md`). With the switch (2026-11-29, `MRAUTO=9 MRAUTOTAU=30`, active in about half
+of the night, almost never by day; 4 samples at night): sequence_4_11 87.0 against 81.8 default and 83.8 always
+active, sequence_4_10 88.2 against 83.7 and 86.3 (overlapping); by day the rigs alone (`MRAUTORIG=1`, deliveries
+suspended) still cost on sequence_1_20 (61.5 against 64.3, 2 samples). The 5 s default smoothing does not separate
+night from day (outputs `experiments/.../real/out/mrauto`).
 
 ## The rig and the observation time (`rig.rs`, `timing.rs`)
 
@@ -304,6 +508,40 @@ records of camera-rgb: byte for byte the files of the Python scripts `rg_cal.py`
 Recommended setting (profile `aria_rgb`; `docs/reports/rgb_camera.md` section 9): better on set 1 than without RGB, five
 study recordings 88.6 against 84.9, about +80 % time per frame. Not the default. Not on the GPU, not with lifted points.
 
+## Backward smoothing (`rts.rs`, `smooth.rs`, `RTS=<file>`)
+
+A smoothed trajectory after the run, at the filter's own linearization points. With `RTS=<file>`, at the end of
+every solve the normal equations at the final estimates (points eliminated) are linearized once more and kept with a
+map of their columns; when a frame leaves in the slide that follows (eliminated, made latents, or adopted as a
+keyrig: then its velocity and biases leave and its pose stays) and when a keyrig is eliminated, its linearized
+conditional given the variables that remain is written: `e0` (the step it would still take) and `S` (how it follows
+the others), with the latents, the considered columns of `CONS` and the variables already recorded from the same
+solve marginalized, in double. The filter's elimination (`POL`, latent compression) is not used for them, and the
+estimate is the same with and without the switch (one more linearization per solve). Every calibration step (the
+walk in `cal_walk`, and the release of the safe start in `cal_inflate`) writes a calibration record as well: the old
+copy of the calibration given the new copy, the keyrigs and the block frames, from the stack the step eliminates the
+old copy from; frame records carry the epoch (newest frame) of their solve. Then
+
+    srif smooth <records> <causal trajectory> <out> [<calibration table>]
+
+reads the records from the last to the first: each smoothed state is its stored state plus `e0 + S dr`, `dr` how far
+the variables it was conditioned on ended from their stored values (the final record starts it; a frame adopted as a
+keyrig takes the keyrig's smoothed pose). The calibration (`RTSCAL`, default 0): none (0); its final value as a
+constant (1); smoothed with its walk, one value per epoch, each calibration record giving the epochs before it (3:
+as recorded; 2: the same, but a state of `calx.rs` under the safe start's hold or opening is carried back unchanged
+through that phase, the other columns of such a record given it). A calibration record without a conditional carries
+the calibration back unchanged (counted). The output has the causal trajectory's lines and format: the smoothed state
+where a frame has a record with a conditional (or is in the window at the end), the causal line otherwise (the frames
+before the start, a frame that left without a solve of the newest frame); the counts go to stderr; the optional
+table has per calibration record the causal and the smoothed entry of every column. Approximate by design: what
+later frames say about a frame only through points that outlive it, or through the latents, is lost (both are
+marginalized in its record; the points of keyrigs are covered, the keyrigs are variables); no covariance. File format
+(version 2): `rts.rs` (about 8 bytes x 15 x the columns of the solve per frame, and 8 bytes x the calibration columns
+x the dense columns per calibration step). Design: `consider_rts_design.md` (estimator directory, `report/`, sections
+3 and 8). Not with lifted points or on the GPU. Unit tests in `rts.rs` and `smooth.rs` (the conditional against dense
+algebra; a linear chain against batch least squares, also with a random-walking parameter in the measurements:
+`RTSCAL=3` equals the batch solution).
+
 ## Single precision, GPU, `.vrs`
 
 `--features f32` makes `Real` f32 (also in the GPU kernels); time stamps, file parsing and formatting, the random
@@ -317,7 +555,8 @@ VRS library, pixel- and trajectory-identical to the PNG folders (`srif/vrs/READM
 
 - Unit tests (`cargo test --lib`, above): Jacobians against central differences (observation, timed cameras,
   keyrigs, points made from a rig's pixels, inertial and calibration columns), the vector paths against the scalar
-  ones, the cross-blurred alignment, the rig's tokens.
+  ones, the cross-blurred alignment, the rig's tokens, the semantic mask file (parser, cell lookup at the borders,
+  time matching).
 - `srif selftest`.
 - The regression suite `srif/regress.sh [quick|full]` (unit tests of every crate in both precisions, 300-frame runs
   of R_01_easy in many configurations against stored references, among them the default itself (run.sh with the Aria

@@ -48,9 +48,13 @@ pub mod cal;
 pub mod calx;
 pub mod cam;
 pub mod config;
+/// (CONS) consider states: calibration columns used with their uncertainty but not updated
+pub mod cons;
 pub mod elim;
 pub mod fmt;
 pub mod gauge;
+/// (GATELOG) the log of the observations the newest-frame gate judges
+pub mod gatelog;
 pub mod gpu;
 pub mod hist;
 pub mod histsim;
@@ -62,6 +66,8 @@ pub mod gsolve;
 pub mod gslide;
 pub mod io;
 pub mod kern;
+/// (KFSHARP) keyframes at sharp frames
+pub mod kfsharp;
 pub mod obs4;
 pub mod latents;
 pub mod lift;
@@ -79,6 +85,8 @@ pub mod prof;
 pub mod qr;
 pub mod rng;
 pub mod rs;
+/// (RTS) backward smoothing, forward side: the conditionals of the leaving frames and keyrigs as records
+pub mod rts;
 /// the rig: N cameras from configuration (rig files, CAM<k>_* keys)
 pub mod rig;
 /// the observation-time path of every camera: offsets, rolling shutters, the motion table of a frame
@@ -86,5 +94,7 @@ pub mod timing;
 pub mod selftest;
 pub mod sim;
 pub mod slide;
+/// (RTS) backward smoothing, backward side: `srif smooth`
+pub mod smooth;
 pub mod start;
 pub mod stats;

@@ -799,7 +799,8 @@ impl Brk {
                     Some(p) => p,
                     None => continue,
                 };
-                let r = match w.obs_r(&h.x, o, p, &p.f) {
+                // (PHW2: predicted - observed without the matrix)
+                let r = match w.obs_r(&h.x, &o.no_m(), p, &p.f) {
                     Some(r) => r / o.w.max(crate::prec!(1e-300, 1e-30)),
                     None => continue,
                 };
@@ -877,7 +878,8 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
     let wk = env("PLSW", 0.0);
     let logp = env_str("PLSLOG").filter(|p| !p.is_empty());
     if !crate::rig::pls_wanted() {
-        return xb_setup(e, d, stamp);
+        xb_setup(e, d, stamp)?;
+        return rn_setup(e, d, stamp);
     }
     // (rig.rs) the cameras of the model: the shift cameras with CAM<k>_PLS (by default cameras 0 and 1)
     let ncam = e.w.tm.n;
@@ -1023,6 +1025,10 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
         }
         eprintln!("PHXBLUR: smear data from the row-time model (its exposures and gyroscope rates)");
     }
+    if e.ph.mode != 0 && e.ph.rn.on && found[0] + found[1] == 0 {
+        eprintln!("PHRENEW: no exposure of camera 0 or 1 ({}/cam0/expo.csv, cam1/expo.csv): the renewal of templates needs the smear of every image", dir);
+        return Err(1);
+    }
     Ok(())
 }
 
@@ -1031,9 +1037,13 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
 /// frame's time (`rates`). Nothing of the row-time model is set up (`Pls::on` stays false: no shift, no shifted
 /// prediction). Without exposures the run stops: the alignment would silently be the plain one.
 fn xb_setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
-    if e.ph.mode == 0 || !e.ph.o.xblur {
+    // (KFSHARP, kfsharp.rs: the predicted smear of the keyframe decision needs the same inputs)
+    let xb = e.ph.mode != 0 && e.ph.o.xblur;
+    let kfs = crate::kfsharp::wanted();
+    if !xb && !kfs {
         return Ok(());
     }
+    let who = if xb { "PHXBLUR" } else { "KFSHARP" };
     let dir = env_str("PHDIR").unwrap_or_default();
     let mut x = XbData { on: true, te: vec![Vec::new(); 2], ..Default::default() };
     let mut found = [0usize; 2];
@@ -1053,7 +1063,7 @@ fn xb_setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
         }
     }
     if found[0] + found[1] == 0 {
-        eprintln!("PHXBLUR: no exposure of camera 0 or 1 ({}, {}; PHDIR={}): the cross-blurred alignment needs the exposure of every image (cam<k>/expo.csv: tools/lamaria_expo.py, or CAM<k>_EXPO=<csv t_ns,exposure_s>)", paths[0], paths[1], dir);
+        eprintln!("{}: no exposure of camera 0 or 1 ({}, {}; PHDIR={}): {} needs the exposure of every image (cam<k>/expo.csv: tools/lamaria_expo.py, or CAM<k>_EXPO=<csv t_ns,exposure_s>)", who, paths[0], paths[1], dir, if xb { "the cross-blurred alignment" } else { "the predicted smear" });
         return Err(1);
     }
     let (om, al) = rates(&d.imu, 5e-3);
@@ -1061,7 +1071,41 @@ fn xb_setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
     x.al = al;
     e.w.pls.alpha = env("PLSALPHA", 1.0) > 0.0;
     e.w.pls.xb = x;
-    eprintln!("PHXBLUR: smear data alone (the row-time model off): exposures loaded for PHXBLUR, frames with exposure cam0 {} cam1 {} of {}; rates from the gyroscope", found[0], found[1], stamp.len());
+    eprintln!("{}: smear data alone (the row-time model off): exposures loaded for {}, frames with exposure cam0 {} cam1 {} of {}; rates from the gyroscope", who, if xb && kfs { "PHXBLUR and KFSHARP" } else { who }, found[0], found[1], stamp.len());
+    Ok(())
+}
+
+/// (PHRENEW with no PLS switch, when `xb_setup` loaded nothing) the smear's inputs alone, as `xb_setup` loads them:
+/// the exposures of cameras 0 and 1 matched to the frames and the gyroscope line. Without exposures the run stops.
+fn rn_setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
+    if e.ph.mode == 0 || !e.ph.rn.on || e.w.pls.xb.on {
+        return Ok(());
+    }
+    let dir = env_str("PHDIR").unwrap_or_default();
+    let mut x = XbData { on: true, te: vec![Vec::new(); 2], ..Default::default() };
+    let mut found = [0usize; 2];
+    for c in 0..2 {
+        let ex = read_expo(&crate::rig::cam_str(c, "EXPO").unwrap_or_else(|| format!("{}/cam{}/expo.csv", dir, c)));
+        let mut j = 0usize;
+        for &t in stamp {
+            while j + 1 < ex.len() && (ex[j + 1].0 - t).abs() <= (ex[j].0 - t).abs() {
+                j += 1;
+            }
+            let ok = !ex.is_empty() && (ex[j].0 - t).abs() < 2e-3;
+            x.te[c].push(if ok { ex[j].1 } else { f64::NAN });
+            found[c] += ok as usize;
+        }
+    }
+    if found[0] + found[1] == 0 {
+        eprintln!("PHRENEW: no exposure of camera 0 or 1 (PHDIR={}: cam<k>/expo.csv, or CAM<k>_EXPO): the renewal of templates needs the smear of every image", dir);
+        return Err(1);
+    }
+    let (om, al) = rates(&d.imu, 5e-3);
+    x.om = om;
+    x.al = al;
+    e.w.pls.alpha = env("PLSALPHA", 1.0) > 0.0;
+    e.w.pls.xb = x;
+    eprintln!("PHRENEW: smear data alone (the row-time model off), frames with exposure cam0 {} cam1 {} of {}; rates from the gyroscope", found[0], found[1], stamp.len());
     Ok(())
 }
 

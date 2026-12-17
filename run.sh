@@ -13,10 +13,13 @@
 # Settings (data, work and output roots, binaries) and the compatibility rule of this repository: tools/paths.sh.
 # Later ENV=val arguments override every setting here (e.g. OMP_NUM_THREADS=4 ITERS=8 PROB=0 MAXF=600 PROF=1 BIN=...).
 # Device profile: on a LaMAria recording the settings of profiles/aria.env are added (calibration states with their
-# safe start, the parasitic-light row time where the recording has expo.csv, the Earth's vertical rate, historical
-# keyrigs), through run_profile.sh; PROFILE=none gives the settings of this file alone, PROFILE=<name or .env file>
-# another profile (PROFILE=aria_rgb: with the RGB camera; PROFILE=aria_v1: the profile before 2026-11-26).
-# TUM-VI sequences get no profile (PROFILE=tumvi is empty).
+# safe start, the parasitic-light row time and the linear cross-blur where the recording has expo.csv, the Earth's
+# vertical rate, historical keyrigs, the elevation sky rule off, the label-map rule's parameters), through
+# run_profile.sh; PROFILE=none gives the settings of this file alone, PROFILE=<name or .env file> another profile
+# (PROFILE=aria_rgb: with the RGB camera; PROFILE=aria_v2: the profile before the linear cross-blur and the label-map
+# rule; PROFILE=aria_v1: the profile before 2026-11-26). TUM-VI sequences get no profile (PROFILE=tumvi is empty).
+# Label maps (profile runs, run_profile.sh): SRIF_SEM=<dir> in the environment adds SEMMASK=<dir>/<seq>.sem when that
+# file exists and no SEMMASK is given; SRIF_SEMDELAY=<n> adds SEMDELAY=<n> unless SEMDELAY is given.
 # Binaries: BIN (estimator, default <bindir>/srif), EVAL (default <bindir>/srif-eval), <bindir> = SRIF_BINDIR
 # (default srif/target/vrs/release). Memory: the run goes through tools/memguard.sh, with a virtual-memory cap of
 # MEMCAP MB (default 6000).
