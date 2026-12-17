@@ -55,6 +55,8 @@ pub mod fmt;
 pub mod gauge;
 /// (GATELOG) the log of the observations the newest-frame gate judges
 pub mod gatelog;
+/// (HEALTHLOG) the per-frame log of the newest frame's correction against its inertial prediction and of its gate
+pub mod healthlog;
 pub mod gpu;
 pub mod hist;
 pub mod histsim;
@@ -83,6 +85,8 @@ pub mod pre;
 pub mod points;
 pub mod prof;
 pub mod qr;
+/// restarts of a run (VIASN, DIVV), the late-start warning (STARTWARN) and the trajectory across segments
+pub mod restart;
 pub mod rng;
 pub mod rs;
 /// (RTS) backward smoothing, forward side: the conditionals of the leaving frames and keyrigs as records

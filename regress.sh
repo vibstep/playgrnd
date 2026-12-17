@@ -7,7 +7,8 @@
 #         (both precisions), 300-frame runs of
 #         LaMAria R_01_easy (complete pipeline: front end + estimator) compared with stored references, among them
 #         the default itself (run.sh with the Aria profile aria_v2, pinned so that its reference holds: `default`;
-#         TUM-VI room1 with run.sh: `default_room1`), the
+#         run.sh with the current Aria profile aria, named explicitly, without label maps: `default_aria`; TUM-VI
+#         room1 with run.sh: `default_room1`), the
 #         simulation, thread-count independence, the GPU paths against the CPU (where a GPU is present).
 #   full: quick + more configurations (TUM-VI room1 in the reference configuration, a second set of calibration
 #         blocks, single precision on the GPU, all GPU stages in the loop, the tracker on the GPU against the CPU).
@@ -57,8 +58,9 @@ case $MODE in quick|full) ;; *) echo "usage: regress.sh [quick|full]"; exit 2;; 
 cd "$(dirname "$0")"; S=$PWD
 . $S/tools/paths.sh
 TH=${THREADS:-4}; REF=$S/regress; O=$S/target/regress_out
-# (the references hold no label maps: run_profile.sh must not add them from the caller's environment)
-unset SRIF_SEM SRIF_SEMDELAY
+# (the references hold no label maps: run_profile.sh must not add them from the caller's environment, and the
+# estimator must not read them from it)
+unset SRIF_SEM SRIF_SEMDELAY SRIF_SEMLIVE SEMMASK SEMDELAY SEMLIVE
 mkdir -p $O $REF $WROOT; rm -f $O/*
 FAILS=""; NPASS=0; MISSING=""
 pass() { echo "  PASS  $1${2:+  ($2)}"; NPASS=$((NPASS + 1)); }
@@ -217,9 +219,11 @@ if [ $MODE = full ]; then
 fi
 
 # the default: run.sh itself, with the start alignment and (on LaMAria) the Aria profile aria_v2 (the profile the
-# reference regress/default.ref was recorded with)
+# reference regress/default.ref was recorded with: `default`) and the current Aria profile aria, named explicitly
+# (`default_aria`; a change of profiles/aria.env changes its result: REGEN=default_aria)
 sec "the default (run.sh, 300 frames, $TH threads)"
 if [ $HAVEL = 1 ]; then runsh default R_01_easy 300 TRACKS=$TRK PROFILE=aria_v2; check default 2e-2; else noL default; fi
+if [ $HAVEL = 1 ]; then runsh default_aria R_01_easy 300 TRACKS=$TRK PROFILE=aria; check default_aria 2e-2; else noL default_aria; fi
 if [ $HAVET = 1 ]; then runsh default_room1 room1 300 TRACKS=$TRKT; check default_room1 2e-2; else noT default_room1; fi
 
 sec "thread-count independence"

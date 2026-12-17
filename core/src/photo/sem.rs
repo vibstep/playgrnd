@@ -69,17 +69,30 @@
 //! are counted apart. A map frame is forgotten once all its records are applied; records due after the last frame are
 //! never applied. Not with SEMSHORT.
 //!
+//! (SEMSTART=<n>, n >= 0; unset: off) No action while the filter starts. The filter has started at frame S, its first
+//! solved frame (with VIA the frame of the alignment, without it the first frame); `add_frame` tells the rule after
+//! the alignment of S, so the hook of S itself runs before the start (`Sem::filter_solved`; a restart of the run
+//! begins with a new estimator and a new rule). A map frame F is acted on only when, at the hook of F, the filter has
+//! started (S < F) and F >= S + n (`start_acts`; n = 0 and n = 1 are the same rule); every other map frame is skipped:
+//! no point is dropped or judged (no class, no far-only sky), no candidate is refused, no SEMSHORT label is given or
+//! removed, no SEMLOG line is written, and with SEMDELAY or SEMLIVE no observation is kept, so that its records are
+//! never applied. The decision is made at F in every mode (from a file without or with SEMDELAY, live), the same one
+//! in each. Live: a map frame skipped is not submitted (no images, no request: the frames submitted are those of the
+//! file mode, and with SEMSAVE only their records are saved). The end adds the frame S and the map frames skipped
+//! with their records (live: the records not requested); a skipped frame is not among the frames matched.
+//!
 //! (SEMLIVE=<command>; SEMEVERY=<n>, default 20; SEMSAVE=<file>) Label maps computed while the estimator runs, by a
 //! label-map server in a child process (`sh -c <command>`, e.g. tools/sem_server.py). Not with SEMMASK, not with
-//! SEMSHORT. The rule's switches (SEMKILL, SEMSKYRHO, SEMSKYAGE, SEMSKYIN, SEMDELAY, SEMLOG) act on its records as on
-//! a file's; the inside of the sky (`split_sky`) is found per record when it arrives. One worker thread (sem_live.rs)
+//! SEMSHORT. The rule's switches (SEMKILL, SEMSKYRHO, SEMSKYAGE, SEMSKYIN, SEMDELAY, SEMSTART, SEMLOG) act on its
+//! records as on a file's; the inside of the sky (`split_sky`) is found per record when it arrives. One worker thread (sem_live.rs)
 //! owns the child's stdin and stdout; the estimator sends it requests and receives the records through two channels.
 //! At set-up the child is started and its header line (the file's) awaited: a malformed header, or a child that ends
 //! before it, stops the run.
 //!   Protocol (little-endian): request: u64 time (ns, the frame's), u8 camera, u16 width, u16 height, then width *
 //!   height bytes, the raw 8-bit image (row-major, the sensor's raw orientation); reply: one record exactly as in the
 //!   file (u64 time, u8 camera, W * H class ids). EOF on its stdin ends the child.
-//!   Map frames: the frames whose index is a multiple of n (`fid % n == 0`). At a map frame (`sem_frame`) the
+//!   Map frames: the frames whose index is a multiple of n (`fid % n == 0`; with SEMSTART those it does not skip). At a
+//!   map frame (`sem_frame`) the
 //!   observations its records will judge are kept as SEMDELAY keeps them, and the images of camera 0, then camera 1,
 //!   are submitted: the front end's images of the frame (its level-0 intensities turned back into the 8-bit values)
 //!   when it ran on this frame, else the images read from the image source (a frame without images is not submitted).
@@ -119,7 +132,8 @@
 //! the frame where the map is applied, x, y the raw pixel of the map frame, class from the record, known, rho, rows,
 //! age, kind, stereo at fid, parallax and baseline NaN, fate, and a 16th column: the map frame.
 //!
-//! Without SEMMASK or SEMLIVE the rule's switches (SEMKILL, SEMSKYRHO, SEMSKYAGE, SEMSKYIN, SEMDELAY) have no effect;
+//! Without SEMMASK or SEMLIVE the rule's switches (SEMKILL, SEMSKYRHO, SEMSKYAGE, SEMSKYIN, SEMDELAY, SEMSTART) have no
+//! effect;
 //! one line says so (a device profile may set them for runs that give a label map). SEMSHORT and SEMLOG stop the run
 //! without a label map, SEMEVERY and SEMSAVE without SEMLIVE.
 use super::sem_live::{Live, Msg, Plan, Rec, Req};
@@ -163,6 +177,8 @@ pub struct Sem {
     pub inside: Vec<Vec<u64>>,
     /// (SEMDELAY) delayed label maps
     pub delay: Delay,
+    /// (SEMSTART) no action while the filter starts
+    pub start: Start,
     /// (SEMLOG=<file>, diagnostic) the observations of the map frames (format at the head of the file)
     pub log: Option<std::sync::Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>>,
     /// (SEMLIVE) the live source of the records (None: the records of SEMMASK's file)
@@ -246,6 +262,51 @@ pub struct Delay {
     pub n_gone: i64,
     /// most map frames pending at once
     pub max_pend: usize,
+}
+
+/// (SEMSTART=<n>) the switch's state and counts
+#[derive(Clone, Debug)]
+pub struct Start {
+    /// frames after the filter's start before a map frame is acted on (-1: off)
+    pub n: i32,
+    /// the frame the filter started at: its first solved frame (-1: not yet; set by `add_frame` after that frame's
+    /// alignment, i.e. after the hook of that frame)
+    pub s: i32,
+    /// map frames skipped; their records (in the live mode: the records not requested)
+    pub n_skip: i64,
+    pub n_skip_rec: i64,
+}
+
+impl Default for Start {
+    fn default() -> Start {
+        Start { n: -1, s: -1, n_skip: 0, n_skip_rec: 0 }
+    }
+}
+
+/// (SEMSTART) the label-map rule acts on map frame `f`, the filter having started at frame `s` (-1: not yet) and
+/// SEMSTART being `n` (-1: off): always when off; else only when the filter started at a frame before `f` (the hook
+/// of a frame runs before its alignment) and `f >= s + n`
+pub fn start_acts(f: i32, s: i32, n: i32) -> bool {
+    n < 0 || (s >= 0 && s < f && f >= s + n)
+}
+
+impl Sem {
+    /// (SEMSTART) the rule acts on map frame `f` (see `start_acts`)
+    #[inline]
+    pub fn acts(&self, f: i32) -> bool {
+        start_acts(f, self.start.s, self.start.n)
+    }
+    /// (SEMSTART; add_frame, at every solved frame `fid`) the filter has started: its first solved frame kept
+    pub fn filter_solved(&mut self, fid: i32) {
+        if self.start.s < 0 {
+            self.start.s = fid;
+        }
+    }
+    /// (SEMSTART) map frame skipped, with `nrec` records
+    fn skip_start(&mut self, nrec: usize) {
+        self.start.n_skip += 1;
+        self.start.n_skip_rec += nrec as i64;
+    }
 }
 
 /// (SEMSKYRHO, SEMSKYAGE) the rule and its counts
@@ -607,7 +668,7 @@ fn cls(v: u8) -> usize {
 }
 
 /// the switches of the rule that have no effect without a label map
-const RULE_KEYS: [&str; 5] = ["SEMKILL", "SEMSKYRHO", "SEMSKYAGE", "SEMSKYIN", "SEMDELAY"];
+const RULE_KEYS: [&str; 6] = ["SEMKILL", "SEMSKYRHO", "SEMSKYAGE", "SEMSKYIN", "SEMDELAY", "SEMSTART"];
 
 /// (no SEMMASK) one line when switches of the rule are set: the rule is inactive
 pub(super) fn inactive_note() {
@@ -693,6 +754,10 @@ pub(super) fn setup(ph: &mut Photo) -> Result<(), String> {
             return Err("SEMDELAY and SEMSHORT: the short tracks are labelled at the map frame itself; set one of them".to_string());
         }
     }
+    // (SEMSTART) no action while the filter starts
+    if let Some(v) = crate::config::env_str("SEMSTART").filter(|v| !v.is_empty()) {
+        s.start.n = v.trim().parse::<i32>().ok().filter(|n| *n >= 0).ok_or_else(|| format!("SEMSTART: '{}' is not an integer >= 0", v))?;
+    }
     if let Some(p) = semlog.as_ref() {
         let f = std::fs::File::create(p).map_err(|e| format!("SEMLOG: cannot write {}: {}", p, e))?;
         s.log = Some(std::sync::Arc::new(std::sync::Mutex::new(std::io::BufWriter::new(f))));
@@ -769,6 +834,13 @@ pub(super) fn setup(ph: &mut Photo) -> Result<(), String> {
             s.delay.n
         );
     }
+    if s.start.n >= 0 {
+        eprintln!(
+            "SEMSTART: on: a map frame F is acted on only when the filter has started at a frame S before F (its first solved frame) and F >= S + {}; the other map frames are skipped (nothing dropped, judged, refused or kept{})",
+            s.start.n,
+            if s.live.is_some() { ", no images submitted" } else { "" }
+        );
+    }
     if let Some(p) = semlog.as_ref() {
         eprintln!("SEMLOG: the observations of the map frames to {}{}", p, if s.delay.n > 0 { " (written when a map is applied)" } else { "" });
     }
@@ -816,7 +888,8 @@ impl Photo {
     /// labels of a map frame, the cuts of this frame; the places of their successors (cut id, camera, raw pixel), in id
     /// order
     pub(super) fn short_cuts(&mut self, w: &Win, pt: &BTreeMap<i32, Pt>, dead: &BTreeSet<i32>, last_fr: &[i32], fid: i32, t: f64, obs: &[Ob]) -> Vec<(i32, usize, V2)> {
-        let oc = self.short_classes(w, dead, t, obs);
+        // (SEMSTART) no labels at a map frame skipped
+        let oc = if self.sem.as_ref().unwrap().acts(fid) { self.short_classes(w, dead, t, obs) } else { Vec::new() };
         let id0 = self.id0;
         // the frame of the first observation: of the front end for its points, of the estimator for a corner track
         let born = |pp: &BTreeMap<i32, super::PPt>, id: i32| -> i32 {
@@ -903,6 +976,9 @@ impl Photo {
     }
     /// (SEMSHORT; photoTrack, at its end) the labels of the new points of a map frame (`obs_new`: their observations)
     pub(super) fn short_label_new(&mut self, w: &Win, dead: &BTreeSet<i32>, fid: i32, t: f64, obs_new: &[Ob]) {
+        if !self.sem.as_ref().unwrap().acts(fid) {
+            return;
+        }
         let oc = self.short_classes(w, dead, t, obs_new);
         if oc.is_empty() {
             return;
@@ -1296,7 +1372,11 @@ fn schedule(fid: i32, n: i32, rec: &[Option<usize>]) -> Vec<(usize, usize, i32, 
 fn sem_delayed(e: &mut Brk, fid: i32, t: f64, obs: &mut Vec<Ob>) {
     let s = e.ph.sem.as_ref().unwrap();
     let rec: Vec<Option<usize>> = (0..2).map(|c| if c < s.ncam { s.find(t, c) } else { None }).collect();
-    if rec.iter().any(|r| r.is_some()) {
+    if rec.iter().any(|r| r.is_some()) && !s.acts(fid) {
+        // (SEMSTART) a map frame skipped: nothing kept, its records never applied
+        let nrec = rec.iter().filter(|r| r.is_some()).count();
+        e.ph.sem.as_mut().unwrap().skip_start(nrec);
+    } else if rec.iter().any(|r| r.is_some()) {
         let recs = schedule(fid, s.delay.n, &rec);
         let id0 = e.ph.id0;
         let kept: Vec<Rem> = judged_obs(e, &rec, obs)
@@ -1631,7 +1711,14 @@ fn sem_live(e: &mut Brk, fid: i32, t: f64, obs: &mut Vec<Ob>) {
         let x = s.live.as_ref().unwrap();
         (x.every, x.det, x.alive, !x.fly.is_empty())
     };
-    match super::sem_live::decide(fid, every, busy, det, alive) {
+    let mut plan = super::sem_live::decide(fid, every, busy, det, alive);
+    if plan != Plan::None && !s.acts(fid) {
+        // (SEMSTART) a map frame skipped: no images submitted, nothing kept (the same decision as from a file)
+        let nrec = s.ncam.min(2);
+        s.skip_start(nrec);
+        plan = Plan::None;
+    }
+    match plan {
         Plan::None => {}
         Plan::Skip => s.live.as_mut().unwrap().n_skip += 1,
         Plan::Submit => live_submit(e, fid, t, obs),
@@ -1685,6 +1772,12 @@ pub fn sem_frame(e: &mut Brk, fid: i32, t: f64, x: &Nav, obs: &mut Vec<Ob>) {
     }
     let rec: Vec<Option<usize>> = (0..2).map(|c| if c < s.ncam { s.find(t, c) } else { None }).collect();
     if rec.iter().all(|r| r.is_none()) {
+        return;
+    }
+    if !s.acts(fid) {
+        // (SEMSTART) a map frame skipped (its candidates were not refused either, track.rs)
+        let nrec = rec.iter().filter(|r| r.is_some()).count();
+        e.ph.sem.as_mut().unwrap().skip_start(nrec);
         return;
     }
     let items: Vec<(i32, usize, f64, f64)> = judged_obs(e, &rec, obs).into_iter().map(|(id, _, r, x, y)| (id, r, x, y)).collect();
@@ -1765,6 +1858,16 @@ pub(super) fn report(ph: &Photo) {
                 s.delay.n_dead,
                 s.delay.n_gone,
                 s.delay.max_pend
+            );
+        }
+        if s.start.n >= 0 {
+            eprintln!(
+                "SEMMASK: (SEMSTART {}) the filter started at frame {}; map frames skipped {} (records {}{}; not among the frames matched)",
+                s.start.n,
+                if s.start.s >= 0 { s.start.s.to_string() } else { "(never)".to_string() },
+                s.start.n_skip,
+                s.start.n_skip_rec,
+                if s.live.is_some() { " not requested" } else { "" }
             );
         }
         if s.sky.in_on {
@@ -2016,6 +2119,39 @@ mod tests {
         assert_eq!(schedule(100, 14, &[Some(12), Some(11)]), vec![(11, 1, 114, false), (12, 0, 128, false)]);
         assert_eq!(schedule(7, 5, &[None, Some(4)]), vec![(4, 1, 12, false)]);
         assert!(schedule(7, 5, &[None, None]).is_empty());
+    }
+
+    #[test]
+    fn start_decision() {
+        // off: every map frame, started or not
+        assert!(start_acts(0, -1, -1) && start_acts(20, 10, -1) && start_acts(0, 0, -1));
+        // not started yet: none
+        for n in [0, 1, 10] {
+            assert!(!start_acts(0, -1, n) && !start_acts(40, -1, n));
+        }
+        // started at 10: from 10 + n on, never at or before the start frame itself
+        assert!(!start_acts(0, 10, 10) && !start_acts(19, 10, 10) && start_acts(20, 10, 10) && start_acts(40, 10, 10));
+        assert!(!start_acts(10, 10, 0) && start_acts(11, 10, 0) && start_acts(20, 10, 0));
+        assert!(!start_acts(20, 10, 11) && start_acts(21, 10, 11));
+        // n = 0 and n = 1 are the same rule
+        for f in 0..50 {
+            for s in -1..30 {
+                assert_eq!(start_acts(f, s, 0), start_acts(f, s, 1), "{} {}", f, s);
+            }
+        }
+        // the state: off by default; the first solved frame is kept
+        let mut s = Sem::default();
+        assert_eq!((s.start.n, s.start.s), (-1, -1));
+        assert!(s.acts(0));
+        s.start.n = 10;
+        assert!(!s.acts(0) && !s.acts(20));
+        s.filter_solved(10);
+        s.filter_solved(11);
+        assert_eq!(s.start.s, 10);
+        assert!(!s.acts(0) && s.acts(20) && s.acts(40));
+        s.skip_start(2);
+        s.skip_start(1);
+        assert_eq!((s.start.n_skip, s.start.n_skip_rec), (2, 3));
     }
 
     #[test]

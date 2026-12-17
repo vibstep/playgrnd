@@ -12,6 +12,8 @@
 //!   VIAT=s       grace time of the start (with VIA): when the alignment is refused at every attempt from one first
 //!                frame the run starts again VIABASE (10) frames later, while that still ends within s seconds of
 //!                the original first frame (main.rs); no pose is written before the first solved frame
+//!   VIASN, STARTWARN, DIVV   the restarts of a start that runs away, the late-start warning and the restart after
+//!                a divergence (main.rs, restart.rs)
 //!   STILL=1      the prior of the first state by a stillness test on the first inertial samples (`still_test`; io.rs):
 //!                still: VEL0, TILT0 as given; moving (or not clearly still): VEL0M (2 m/s), TILT0M (0.05 rad).
 //!                STILLWIN (0.5 s), STILLG (0.2 rad/s: largest angular rate), STILLA (0.3 m/s2: standard deviation of

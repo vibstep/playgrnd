@@ -58,7 +58,7 @@ Profiles (`srif/profiles/`, applied by `srif/run_profile.sh`, which run.sh calls
 
 | profile | what it adds to run.sh |
 |---|---|
-| `aria` | (default on LaMAria) calibration states `CAL=r0t0r1t1i0i1gm` with their safe start, the parasitic-light row time (`PLS=1 ...`, only where `cam0/expo.csv` and `cam1/expo.csv` exist), the Earth's vertical rate (`EARTHLAT` from `aria_latitude.txt`), historical keyrigs `HIST=1 HISTGATE=20` |
+| `aria` | (default on LaMAria) calibration states `CAL=r0t0r1t1i0i1gm` with their safe start, the parasitic-light row time (`PLS=1 ...`, only where `cam0/expo.csv` and `cam1/expo.csv` exist), the Earth's vertical rate (`EARTHLAT` from `aria_latitude.txt`), historical keyrigs `HIST=1 HISTGATE=20`, the start's safety net `VIASN=10`, the tracking-lost rule `TRKPTS=10` |
 | `aria_rgb` | `aria` plus the RGB camera in its recommended setting: `RGB=1 RGBUSE=3 RGBTRY=100 RGBTEMAX=10`, `CAL` + `r2t2i2`, time offset `RGBTD=-2.5` ms and readout `RGBRO=5` ms fixed, the stream's 10 Hz, side data from the `.vrs` (`VRS=1`) |
 | `tumvi` | nothing |
 | `aria_v1` | the profile before 2026-11-26 (with `VIARULE=1` and `build/srif_u5`: the default of that time) |
@@ -77,7 +77,11 @@ default above).
 | `VIA=k` | 0 | align the first k + 1 frames (velocity and tilt from the corner tracks and the inertial samples) before the first solve; run.sh: 10 |
 | `VIAT=s`, `VIAFIT`, `VIASTEP`, `VIAMAX`, `VIABASE` | 0, 6, 5, 19, 10 | grace time: refused alignments start again from a later first frame within s seconds (run.sh: `VIAT=5 VIAFIT=5`); fit threshold (sigma); frames between attempts; last attempt; frames to the next first frame |
 | `VIARULE` | 0 | 1: start at rest only with little parallax and a second sign of standing; 2: also a speed bound `VIAVMAX` (3 m/s) and the plausible candidates kept for the end of the grace time (run.sh: 2) |
-| `VIASN=s`, `VIASNV`, `VIASNK` | 0, 4, 2 | safety net: a speed above `VIASNV` m/s within s seconds of the start restarts the run, at most `VIASNK` times |
+| `VIASN=s`, `VIASNV`, `VIASNK` | 0, 4, 0 | safety net: a speed above `VIASNV` m/s within s seconds of the filter's start restarts the run from that frame and drops what the segment wrote; repeated until a start holds (`VIASNK` > 0: at most that many times per segment); the Aria profile sets `VIASN=10` |
+| `STARTWARN=s` | 10 | a three-line `WARNING:` banner on stderr when the start that holds gives a first pose more than s seconds after the run's first frame (0: off); also writes the segment file |
+| `DIVV=v`, `DIVOK`, `DIVBACK`, `DIVHOLD`, `DIVK` | 0, v/2, 5, 60, 50 | restart after a divergence: a speed above v m/s (or a non-finite state) after the `VIASN` window ends the segment at its last healthy frame (last frame at most `DIVOK` m/s, `DIVBACK` s earlier, at most `DIVHOLD` s back), removes the poses after it, restarts from that frame and splices the new segment on (at most `DIVK` times); segment file `<trajectory>.seg` |
+| `TRKLOST=share`, `TRKMIN`, `TRKWIN`, `TRKSTART`, `TRKSN`, `TRKBACK` | 0, 20, 5, 5, 15, 1 | tracking lost (no speed test): the median over the last `TRKWIN` s of the share of corner tracks the newest-frame gate rejects (all observations when fewer than `TRKMIN` corner tracks are judged; 1 when fewer than `TRKMIN` observations are) above `share`, after the first `TRKSTART` s of a start; within `TRKSN` s of the start the start is discarded as by `VIASN`, later the segment ends `TRKBACK` s before the window and the run restarts as after `DIVV` (`DIVK` shared); needs `GATEMODE=1` |
+| `TRKPTS=N`, `TRKPTSWIN`, `TRKPTSOK`, `TRKPTSLOOK` | 0, 3, 3N, 10 | tracking lost, second criterion: fewer than N well-tracked points at a finite distance (the health log's n_fin: kept in the newest frame, at least `HLAGE` frames old, inverse distance at least `HLRHO`) at every solved frame of the last `TRKPTSWIN` s; otherwise as `TRKLOST` (`TRKSTART`, `TRKSN`, `VIASNK`, `DIVK`), except that after a loss mid-run h is `TRKBACK` s before the start of the low stretch (looked back for from the window's first frame while n_fin < `TRKPTSOK`, at most `TRKPTSLOOK` s; 0: from the window); on alone or with `TRKLOST`, tested after it; the Aria profile sets `TRKPTS=10` |
 | `RESTPH=1`, `RESTW`, `RESTA`, `RESTMAX` | 0, 0.25, 0.5, 10 | after a start at rest, the photometric front end makes and follows no point until the inertial samples of a frame show motion: rate above `RESTW` rad/s or accelerometer sd above `RESTA` m/s2, or `RESTMAX` s have passed |
 | `START=n`, `PHSTART=s`, `INITIT`, `INITITS`, `INITGATE` | 0 | first frame of the run; front end only after s seconds; fewer iterations and another gate during the first seconds |
 | **calibration states** | | |
@@ -108,7 +112,7 @@ default above).
 | `OBSLOG=<file>` | - | the observation log (every observation of every frame; replayable) |
 | `PHCANDCORN=1` | 0 | the new-point candidate of a cell: among its pixels above the gradient threshold, the one of largest corner response (smaller eigenvalue of the structure tensor over the template's window, `PHR`) instead of the strongest gradient; refused with the GPU front end |
 | `SEMMASK=<file>` | - (off) | semantic label maps (a low-resolution map of class ids per frame and camera, written by a separate tool; format in `photo/sem.rs` and section "Photometric front end"): at a frame within 5 ms of a record of camera c, every point observed by c in a cell of a killed class is dropped, with or without rows (its observations leave all frames of the window, it is never observed again, the front end forgets its track, a point kept for re-acquisition or held by a keyrig is removed), before the frame's solve; the new-point candidates of that frame and camera in killed cells are refused. One line at the start, one at the end (`SEMMASK: records read ..., frames matched ..., points dropped with rows / without rows by class, candidates refused`). An unreadable file or bad header stops the run. Needs `PHOTO` and `PHCAL`; refused with the GPU front end |
-| `SEMKILL=<list>` | 1,2,3 | (`SEMMASK`) the killed class ids, comma-separated: 0 other, 1 sky, 2 person, 3 animal, 4 vehicle, 5 vegetation, 6 water (an unknown id in the file counts as 0). Without `SEMMASK` this and the other switches of the rule (`SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`) have no effect, and one start line says the rule is inactive (the Aria profile sets them; the label maps come from `SRIF_SEM`, see the top-level README) |
+| `SEMKILL=<list>` | 1,2,3 | (`SEMMASK`) the killed class ids, comma-separated: 0 other, 1 sky, 2 person, 3 animal, 4 vehicle, 5 vegetation, 6 water (an unknown id in the file counts as 0). Without `SEMMASK` this and the other switches of the rule (`SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`, `SEMSTART`) have no effect, and one start line says the rule is inactive (the Aria profile sets them; the label maps come from `SRIF_SEM`, see the top-level README) |
 | `SEMSHORT=<list>` | - (off) | (`SEMMASK`; without it the run stops) class ids on which only short tracks are allowed: a point labelled at a map frame (an observation in such a cell) is cut when its track spans `SEMSHORTAGE` frames (its observations so far stay and are used; its identifier is never observed again, it is never made dormant or kept), and a successor (new identifier) is started at its pixel in the cut frame. These classes are not killed even when listed in `SEMKILL`, and their candidates are not refused. One line at the start, one at the end. Section "Short tracks on semantic classes" |
 | `SEMSHORTAGE=n` | 10 | (`SEMSHORT`) frames a labelled track may span, counted from the frame of its first observation by the front end (probation included) to the cut frame inclusive; at least 2 |
 | `SEMSHORTLOG=<file>` | - | (`SEMSHORT`, diagnostic) one line per label, cut and successor (format in `photo/sem.rs`) |
@@ -116,6 +120,7 @@ default above).
 | `SEMSKYAGE=n` | 20 | (`SEMSKYRHO`) smallest age (frame minus the frame of the first observation: by the front end for its points, probation included; by the estimator for a corner track) of a sky point dropped |
 | `SEMSKYIN=<px>` | - (off) | (`SEMSKYRHO`; the run stops without it) the inside of the sky dropped outright: a sky cell is inside when every cell whose rectangle lies within px raw pixels of its own (distance between the rectangles, 0 for touching cells) is sky too; cells outside the grid and cells of the image's dark rim (centre more than 300 px from the middle of the grid) do not count as another class. A point observed at a map frame in an inside sky cell is dropped (counted apart), candidates there are refused; the other sky cells (the edge) are judged as `SEMSKYRHO` has it. The start line gives the share of sky cells that are inside, the end adds a `SEMMASK: (SEMSKYIN ...)` line: inside cells, points dropped as inside sky (with rows, without), the edge's judged / far / near / young / unknown, candidates refused in inside cells |
 | `SEMDELAY=n` | 0 (off) | (`SEMMASK`; not with `SEMSHORT`) delayed label maps, as from a labelling network beside the estimator that needs n frames per image: the record of the k-th camera (k = 0, 1 in file order) of a map frame F is applied at frame F + (k + 1) n. At F the raw pixels of the observations it would judge are kept (all point kinds but matcher points, the points made in F included); when it is applied, those of points still alive are judged with the points' state and age of that frame and the points to drop are dropped then. No candidate is refused. The end adds a `SEMMASK: (SEMDELAY ...)` line: records applied and left unapplied at the end, observations kept, points dropped (of them made at the map frame), kept points already dead or gone |
+| `SEMSTART=n` | - (off) | (`SEMMASK` or `SEMLIVE`) no action while the filter starts: a map frame F is acted on only when the filter has started at a frame S before F (S: its first solved frame, the frame of the alignment with `VIA`, else the first frame; the hook of S runs before its alignment) and F >= S + n (n = 0 and n = 1 are the same rule). Every other map frame is skipped: nothing dropped or judged, no candidate refused, no `SEMSHORT` label, no `SEMLOG` line, and with `SEMDELAY` or `SEMLIVE` nothing kept, so its records are never applied; live, it is not submitted (the same decision as from a file, so the deterministic equality with `SEMMASK` and `SEMDELAY` holds). The end adds a `SEMMASK: (SEMSTART ...)` line: the frame S, map frames skipped and their records |
 | `SEMLIVE=<command>` | - (off) | live label maps from a label-map server started as `sh -c <command>` (e.g. `tools/sem_server.py`): one child process, one worker thread; at every `SEMEVERY`-th frame the raw 8-bit images of cameras 0 and 1 are sent to it and its records are applied as a file's would be (all the switches of the rule act on them): with `SEMDELAY=n` exactly at F + (k + 1) n, waiting for a late record (deterministic, the output of `SEMMASK` with the same maps and `SEMDELAY`), without it as soon as they arrive (a map frame is skipped while the previous one is computed; not reproducible run to run). Not with `SEMMASK` or `SEMSHORT`; needs `PHOTO` and `PHCAL`, refused with the GPU front end. A child that ends before its header line or writes a bad one stops the run; one that stops serving mid-run gives one message and the rule stops acting. One line at the start, one at the end (`SEMLIVE: ...`). Section "Live label maps" |
 | `SEMEVERY=n` | 20 | (`SEMLIVE`; without it the run stops) the map frames: frame index a multiple of n |
 | `SEMSAVE=<file>` | - | (`SEMLIVE`; without it the run stops) every record received is also written to a file of the `SEMMASK` format, in arrival order (= time order), for later runs with `SEMMASK` |
@@ -133,6 +138,7 @@ default above).
 | `STRIKEHEAL=k` | 0 (off) | (`GATEMODE=1`, refused otherwise) a point with strikes that the newest-frame gate judged and kept in k consecutive frames in which it judged it has its strike count set back to 0; frames in which the point is not judged (on probation, keyrig points not judged) neither count nor break the run, a strike starts it again. One line at the start, one at the end (strike counts set back to 0) |
 | `SIGSTRIKE=f` | 0 (off) | (`GATEMODE=1`, refused otherwise) an observation of a photometric point (as `SIG2`) whose point has at least one strike when the observation joins its frame has its weight `Ob::w` divided by f; with `SIG2` both factors apply; a point whose count `STRIKEHEAL` set back to 0 is no longer scaled. One line at the start, one at the end (observations given the factor). Refused with `GPU=1` |
 | `GATELOG=<file>` | - | log of the newest-frame gate: 12 f32 per observation it judges (record below; no effect on the estimate) |
+| `HEALTHLOG=<file>`, `HLAGE`, `HLRHO` | -, 10, 0.01 | health log: one text line per solved frame, the newest frame's correction against its inertial prediction, its speed, its gate statistics and the geometry of its points of age at least `HLAGE` frames (finite: inverse distance at least `HLRHO` 1/m) (columns below; no effect on the estimate) |
 | `REACQ`, `PHRELIN`, `PHN`, `PHCAMS`, ... | (C++ defaults) | search for lost points, realignment, points wanted, cameras (`photo/mod.rs` `Opts`) |
 | **keyframes** | | |
 | `KFSHARP=<s>`, `KFSHARPPX` | 0, 1.5 px | a frame is also made a keyframe when at least s seconds have passed since the last keyframe and its predicted smear is at most `KFSHARPPX` (section "The estimator"); needs the exposures as `PHXBLUR` does |
@@ -182,10 +188,10 @@ rule is held back at smeared frames (never the first keyframe or a matcher query
 |---|---|
 | `main.rs`, `config.rs`, `brk.rs`, `io.rs` | modes and the frame loop; the switches; the estimator's state; tracks file, observation log, trajectory lines |
 | `points.rs`, `cam.rs`, `nav.rs` | observations, frames, points, the observation function; camera models; inertial prediction and transition |
-| `linearize.rs`, `obs4.rs`, `optimize.rs`, `gatelog.rs` | the solve; four observations at a time; `add_frame` with the gate; the gate log (`GATELOG`) |
+| `linearize.rs`, `obs4.rs`, `optimize.rs`, `gatelog.rs`, `healthlog.rs` | the solve; four observations at a time; `add_frame` with the gate; the gate log (`GATELOG`); the health log (`HEALTHLOG`) |
 | `slide.rs`, `elim.rs`, `latents.rs`, `kern.rs`, `qr.rs`, `mat.rs` | the slide, elimination of dense scalars, latents, dense kernels and factorizations |
 | `cal.rs`, `calx.rs`, `cons.rs` | camera extrinsics; calibration states beyond them; consider states (`CONS`) |
-| `start.rs` | start alignment, start rules, the start fix at rest |
+| `start.rs`, `restart.rs` | start alignment, start rules, the start fix at rest; restarts (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`), the late-start warning, the trajectory across segments |
 | `pls.rs`, `rs.rs`, `timing.rs`, `rig.rs` | parasitic-light row time; the motion table around a frame's stamp; the observation time of every camera; the rig |
 | `hist.rs`, `histsim.rs`, `mr.rs` | historical keyrigs and their simulation; matcher rigs |
 | `rts.rs`, `smooth.rs` | backward smoothing: the records (`RTS`); the backward pass (`srif smooth`) |
@@ -274,6 +280,9 @@ rim and the grid's border do not count against it), dropped and refused outright
 `SEMDELAY=n` the judgement of a map frame waits n frames per camera record (a labelling network running beside the
 estimator): the frame's observations are kept with their raw pixels, judged when the record is applied with the
 points' state of that frame, and the points to drop are dropped then; candidates are never refused in this mode.
+With `SEMSTART=n` the rule leaves the filter's start alone: a map frame before the filter's first solved frame S, at
+S, or before S + n is skipped entirely (decided at the map frame, in every mode), so that no label map acts on the
+frames of the visual-inertial alignment.
 
 **Live label maps** (`SEMLIVE=<command>`, `SEMEVERY=n`, `SEMSAVE=<file>`; `photo/sem.rs`, `photo/sem_live.rs`). The
 records come from a label-map server running beside the estimator instead of a file (`tools/sem_server.py`, or any
@@ -282,7 +291,8 @@ child's stdin and stdout, and the estimator exchanges requests and records with 
 first writes the file's header line (`SEMMASK1 <cell> <W> <H> <ncam>`); then, per request (little-endian: u64 frame
 time in ns, u8 camera, u16 width, u16 height, then width x height bytes of the raw 8-bit image, row-major, in the
 sensor's raw orientation), it writes one record exactly as in the file (u64 time, u8 camera, W x H class ids); EOF on
-its stdin ends it. Map frames are the frames whose index is a multiple of `SEMEVERY` (default 20). At a map frame the
+its stdin ends it. Map frames are the frames whose index is a multiple of `SEMEVERY` (default 20; with `SEMSTART`
+those it does not skip: a skipped one is not submitted). At a map frame the
 observations the records will judge are kept as with `SEMDELAY`, and the images of camera 0, then camera 1, are
 submitted (the front end's level-0 images of the frame turned back into 8-bit values; read from the image source when
 the front end did not run on the frame). Two ways of applying the records: with `SEMDELAY=n` (deterministic) the
@@ -347,6 +357,40 @@ photometric point hosted by a historical keyrig, 4 a corner track hosted by one)
 (frame, point) pairs with outcome 1, O the number of records with outcome 1 or 2. The counter `gated` of `brk done`
 is P plus the observations the gate of the linearization refused. A diagnostic: the estimate does not depend on it.
 
+**Health log** (`HEALTHLOG=<file>`; `healthlog.rs`, filled in `add_frame` and written by the frame loop of `main.rs`):
+one text line per solved frame, from the frame the filter starts at, written after the frame's solve (including the
+solve repeated after the gate), under three `#` header lines (conventions, geometry conventions, column names). Columns: 1 frame id, 2 time
+(s); 3-19 the correction of the newest frame k against its inertial prediction x_pred, the state of frame k-1 as it
+stood after its own solve propagated to frame k by `predict` with the estimator's inertial samples and model (biases
+of that state, the calibration of the samples `imu_c`, the Earth's rate): this is the value `add_frame` gives the new
+frame before its solve, and it is propagated again from the kept state only if the state of frame k-1 changed after
+its solve (the count is in the end line); 3-5 dth (deg), the world-frame rotation vector with
+R_post = Exp(dth) R_pred; 6 its tilt (deg), the angle between z and Exp(dth) z; 7 its yaw (deg, signed,
+counter-clockwise seen from above), the twist about the world z in Exp(dth) = S Rz(yaw) with S about a horizontal
+axis; 8-10 v_post - v_pred (m/s, world); 11-13 p_post - p_pred (m, world); 14-16 and 17-19 the accelerometer and
+gyroscope biases after the solve of frame k minus those of frame k-1 after its solve; columns 3-19 are NaN on the first
+solved frame of a start (frame k-1 was not solved); 20 |v_post| (m/s); 21-29 the newest-frame gate of the frame
+(`GATEMODE=1`; the quantities of the gate log: the whitened residual the gate judges, before the gate), for all judged
+observations, for the corner tracks of the tracks file (kinds 1 and 4) and for points older than 50 frames (age as in
+the gate log), three numbers each: observations judged, median of |r| over those with a residual, share gated (outcome
+1 or 2); NaN for an empty class (and 0 judged in a frame where the gate did not run). Computed whether or not
+`GATELOG` is set, and also without the log when `TRKLOST` is on (it reads them). 30-45 the geometry of the points
+of the newest frame (`healthlog::geom`, one pass over the frame's observations): the points with an observation left
+in the newest frame after its gate, an age (frame id less the frame the estimator created the point in, as in the gate
+log) of at least `HLAGE` (10) frames and a depth (`Pt::tri`, set by the depth search and the start, or rows in the
+solve), of any kind; X is the point's position in the body frame of the newest frame's state after its solve, at the
+current estimates of the point and its host (the frame's stamp; the moved pose of the rolling shutter is not
+applied). 30 n_all, their number; 31 n_fin, those with an inverse distance of at least `HLRHO` (0.01 1/m); 32 n_bad,
+those with an inverse distance at most 0 or not finite (the rest, n_all - n_fin - n_bad, are farther than 1/`HLRHO`);
+over the n_fin points: 33-35 the quartiles of |X| (m, linear interpolation); 36-38 s1 >= s2 >= s3, the square roots of
+the eigenvalues of the covariance (divided by n) of X about its mean (m); 39-41 b1 >= b2 >= b3, the same for the unit
+bearings X / |X|; 42 the angle (deg, 0 to 90) between the first principal axis of X and the velocity in the body frame
+(NaN below 0.05 m/s); 43 the angle between that axis and the mean bearing; 36-43 NaN when n_fin < 5; 44 n_st, the
+n_fin points observed by two or more cameras in the newest frame, and 45 d_st, their median |X|; a median or quartile
+of an empty set is NaN. Column 31 alone is also computed without the log when `TRKPTS` is on (`healthlog::n_fin`,
+the same count). A restart (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`) adds a line `# restart at frame <i> (<rule>)` and the
+file goes on. The end of the log has a line `HEALTHLOG: lines ...`. A diagnostic: the estimate does not depend on it.
+
 ## Start (`start.rs`)
 
 **Alignment** (`VIA`, `VIAT`, `VIAFIT`): nothing is solved for the first k frames; at frame k the velocity and tilt of
@@ -354,7 +398,68 @@ the first frame are fitted to the corner tracks and the inertial samples; a refu
 frames later, and with the grace time from a later first frame (no pose is written before the filter starts).
 **Start rules** (`VIARULE`): rule 1 starts at rest only with little parallax and a slow fit or a quiet accelerometer;
 rule 2 adds a speed bound and keeps the plausible candidates for the end of the grace time. `VIASN` is a safety net
-that restarts a run whose speed runs away right after the start. Report: `docs/reports/startup.md`.
+that restarts a run whose speed runs away right after the start, until a start holds (what the discarded start wrote
+is dropped, so the trajectory begins later). Report: `docs/reports/startup.md`.
+
+**Late start** (`STARTWARN`, 10 s). When the start that holds gives a first pose later than that after the run's
+first frame, three lines `WARNING: ...` on stderr say how late the trajectory begins and how many restarts the start
+took; printed once the start can no longer be undone (after the `VIASN` window, or at the end of the run).
+
+**Restart after a divergence** (`DIVV=v`, off; `restart.rs`). After the `VIASN` window of a segment (at any time
+without `VIASN`), a filter speed above v m/s or a non-finite state at frame i ends the segment. Its last healthy
+frame h is the last frame with a speed of at most `DIVOK` (v / 2), moved `DIVBACK` (5) s earlier, never before the
+segment's first pose and never more than `DIVHOLD` (60) s before i. The poses after h are removed (the last
+`DIVHOLD` seconds of lines are held back while `DIVV` is on), and the run starts again from frame i with a new
+estimator, alignment, grace time and `VIASN` window, at most `DIVK` (50) times. The new segment is spliced onto
+the trajectory by a rotation about the vertical and a translation: its first pose at the position of the pose at h
+(the motion in the gap is unknown), its heading that of the attitude at h carried over the gap by the gyroscope
+(less the bias at h). Log lines `DIV: ...`; the file `<trajectory>.seg` lists the start and the segments (first and
+last pose, yaw and translation, tilt disagreement at the splice, poses kept and removed, end, gap). `STATELOG`,
+`FRAMETIMES` and `RTS` are made again at every restart and cover the last segment only.
+
+Both speed tests (`VIASN`, `DIVV`) assume a walking carrier, whose healthy filter speed stays well below the
+thresholds; they are not suited to a platform that moves fast (a vehicle), where the thresholds would have to be
+chosen for its speeds or the rules left off.
+
+**Tracking lost** (`TRKLOST=share`, off; `restart.rs`, tested in `main.rs` after `VIASN` and `DIVV`; the first rule
+that fires at a frame acts). A restart rule that does not look at the speed. Per solved frame, q is the share of the
+corner tracks that the newest-frame gate rejects (outcome 1 or 2 of the gate log, the value of the health log) when at
+least `TRKMIN` (20) of them were judged, else the share of all judged observations when at least `TRKMIN` were judged,
+else 1 (nothing to judge); frames in which the gate did not run are left out. Tracking is lost at frame i when the
+median of q over the frames of the last `TRKWIN` (5) seconds exceeds the share; the window must lie after the first
+`TRKSTART` (5) seconds from the frame the filter started at in the segment (the earliest declaration is
+`TRKSTART + TRKWIN` seconds after a start), and its frames must span at least 80 % of `TRKWIN`. Within `TRKSN` (15) s
+of the filter's start the start was not held: it is discarded as `VIASN` discards it (what the segment wrote is
+dropped, the run starts again from frame i; counted with the start's restarts, bounded by `VIASNK`). Later the
+segment ends as at a divergence, except for its last kept frame h: the frame `TRKBACK` (1) s before the window's first
+frame, never before the segment's first pose; the poses after h are removed, the run starts again from frame i and
+the new segment is spliced on as after `DIVV`, the restarts counted against `DIVK` together with those of `DIVV`.
+While `TRKLOST` is on, trajectory lines are held back for the longer of `TRKWIN + TRKBACK + 1` s and `DIVHOLD` (with
+`DIVV`), and all lines of a segment for its first `TRKSN` seconds. Log lines `TRKLOST: ...` (the parameters, every
+declaration, a summary `TRKLOST: done`); in the segment file a segment that ended so has the end `lost`, its
+`div_frame` is i and its `div_speed` column the window's median share. Needs the newest-frame gate (`GATEMODE=1`).
+
+**Tracking lost, points** (`TRKPTS=N`, off; the Aria profile sets `TRKPTS=10`; `restart.rs`, tested in `main.rs` after `TRKLOST`). A second criterion
+for the same restart: per solved frame, n_fin is the number of points kept in the newest frame (after its gate), at
+least `HLAGE` (10) frames old, with a depth and a valid inverse distance of at least `HLRHO` (0.01 1/m) (column 31 of
+the health log, computed for the rule with or without the log). Tracking is lost at frame i when n_fin < N at every
+solved frame of the last `TRKPTSWIN` (3) seconds, the window lying after the first `TRKSTART` seconds from the
+filter's start in the segment and its frames spanning at least 80 % of `TRKPTSWIN`. What follows is that of
+`TRKLOST`: within `TRKSN` s of the start the start is discarded (bounded by `VIASNK`), later the segment ends and the
+run restarts (bounded by `DIVK`). Its h is placed from the start of the low stretch, not from the window: from the
+window's first frame the rule walks back over the segment's solved frames while n_fin < `TRKPTSOK` (3 x N; at least
+N), at most `TRKPTSLOOK` (10) s and never before the frame the filter started at; the earliest frame reached is L
+(the window's first frame when the frame before it is at or above `TRKPTSOK`), and h is the frame `TRKBACK` s before
+L. A count that comes back above N for a few frames ends the declaration's window but not the low stretch.
+`TRKPTSLOOK=0` places h from the window's first frame. `TRKLOST` and `TRKPTS` can be on alone or together; at a frame
+the first that fires acts (`VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`). Lines are held back for the longer of `DIVHOLD`
+(with `DIVV`) and W + `TRKBACK` + 1 s, W the longest reach of the rules that are on (`TRKWIN`;
+`TRKPTSWIN + TRKPTSLOOK`). Log lines `TRKPTS: ...` (parameters, every declaration with the window's largest n_fin and,
+for a loss mid-run, the low stretch's first frame L); the summary line is
+`TRKPTS: done` (`TRKLOST+TRKPTS: done`, with the counts per rule, when both are on). In the segment file such a
+segment ends `lost` with the window's largest n_fin in `div_speed`; with `TRKPTS` on every segment line has a 14th
+column `lost_by` after `gap_s` (`share`, `points`, or `-` for the other ends) and the `# start` line counts the start's
+restarts per rule. The gate is not needed.
 
 **Start fix at rest** (`RESTPH=1`). When the filter starts at rest (no parallax, or a quiet accelerometer at the end
 of the grace time), the photometric front end makes and follows no point until a frame's inertial samples show

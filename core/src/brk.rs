@@ -104,6 +104,9 @@ pub struct Brk {
     /// not moved since (no photometric points); 2: released. `rest_t`: time of the frame the filter started at rest
     pub rest_ph: u8,
     pub rest_t: f64,
+    /// (HEALTHLOG, healthlog.rs) the last solved frame's state, the newest frame's prediction and gate statistics (a
+    /// diagnostic: nothing of the estimate reads it)
+    pub hl: crate::healthlog::Frame,
     /// buffers kept between calls (no state)
     pub scratch: Scratch,
     /// (during a solve) the layout of the active points and the buffers of the linearization
@@ -166,6 +169,7 @@ impl Brk {
             via_pool: Vec::new(),
             rest_ph: 0,
             rest_t: 0.0,
+            hl: Default::default(),
             scratch: Scratch::default(),
             sv: Solve::default(),
             #[cfg(feature = "cuda")]

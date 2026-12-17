@@ -8,16 +8,18 @@ This folder holds everything needed to build it, fetch a recording, run it and e
 
 ## Baselines
 
-This is baseline **n.2** (2026-12-05), the consolidation of the Aria profile. Over n.1 the profile `aria` adds the
-linear cross-blurred alignment (`PHXBLUR=3`, where the recording has exposures), switches the elevation sky rule off
-(`SKYEL=-100`) and carries the label-map rule (people, animals and water dropped; the inside of the sky dropped, its
-edge only for far points), which acts when label maps are given, from a file (`SEMMASK`, `SRIF_SEM`) or computed
-during the run (`SEMLIVE`, `tools/sem_server.py`; section "Settings"). The profile of n.1 is kept as `aria_v2`. New
-switches, off by default: consider states (`CONS`), backward smoothing (`RTS`, `srif smooth`), and several of the
-front end, the gate and the keyrigs.
+This is baseline **n.3** (2026-12-06): n.2 with start fixes and a tracking-lost rule. Over n.2 the profile `aria`
+keeps the label-map rule away from the filter's start (`SEMSTART=20`), turns the start's safety net on (`VIASN=10`:
+a start whose speed runs away is discarded and tried again), keeps the elevation sky rule where a run has no label
+map (`RP_NEEDS_SEM`), and ends a segment when tracking is lost by the count of well-tracked points at a finite
+distance (`TRKPTS=10`). The estimator restarts and splices the new segment onto the trajectory, listing the segments
+in `<trajectory>.seg`; further restart rules (`DIVV`, `TRKLOST`) and a per-frame health log (`HEALTHLOG`) are
+switches, off by default.
 
 Earlier baselines:
 
+- n.2 (2026-12-05): the consolidated Aria profile: linear cross-blurred alignment, the elevation sky rule off, the
+  label-map rule (maps from a file or computed live); the profile before kept as `aria_v2`.
 - n.1 (2026-11-28): the first version; its Aria profile (calibration states with their safe start, parasitic-light
   row time, the Earth's vertical rate, historical keyrigs) is now `aria_v2`.
 
@@ -214,16 +216,21 @@ and a warning is printed; everything else works the same.
 
 **Profiles** (`profiles/*.env`, applied by `run_profile.sh`): `KEY=value` lines added after `run.sh`'s settings.
 `aria`: calibration states with their safe start, the parasitic-light row time and the linear cross-blurred alignment
-(both where the recording has exposures), the Earth's vertical rate, historical keyrigs, the elevation sky rule off,
-and the parameters of the label-map rule (people, animals and water dropped; the inside of the sky dropped, its edge
-only for far points), which act only when a label map is given. `aria_v2` and `aria_v1` are earlier versions of the
+(both where the recording has exposures), the Earth's vertical rate, historical keyrigs, the parameters of the
+label-map rule (people, animals and water dropped; the inside of the sky dropped, its edge only for far points; no
+action until 20 frames after the filter has started, `SEMSTART`), which act only when a label map is given, the
+elevation sky rule off where a label map is given (without one `run.sh`'s elevation rule stays: `RP_NEEDS_SEM`),
+the start's safety net (`VIASN=10`: a start whose speed runs away within 10 s is discarded and tried again), and the
+tracking-lost rule (`TRKPTS=10`: when fewer than 10 well-tracked points at a finite distance are kept over 3 s, a
+start not held is discarded and tried again, later the segment ends and the run restarts; the segments are listed in
+`<trajectory>.seg`). `aria_v2` and `aria_v1` are earlier versions of the
 Aria profile, kept so that their runs stay reproducible. The RGB camera profile (`PROFILE=aria_rgb`) remains an option
 to enable on demand. All switches: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
 
 **Label maps** (`SEMMASK`; format in [core/README.md](core/README.md)) are written by a separate tool, one file per
 recording. `run_profile.sh` takes them from the environment: with `SRIF_SEM=<dir>`, a run on `<seq>` gets
 `SEMMASK=<dir>/<seq>.sem` when that file exists and the caller gives no `SEMMASK`; without the file the run goes on
-without label maps (the profile's rule is then inactive, one log line says so). `SRIF_SEMDELAY=<n>` adds
+without label maps (the profile's rule is then inactive and the elevation sky rule takes its place, one log line says so). `SRIF_SEMDELAY=<n>` adds
 `SEMDELAY=<n>` (label maps applied n frames per map late, as from a labelling network running beside the estimator)
 unless the caller gives `SEMDELAY`.
 
@@ -238,7 +245,8 @@ wrapper script that sets the interpreter, its library path and the two variables
 `exec python -I tools/sem_server.py` is the usual command. Computing a recording's maps once and reusing them:
 `run.sh <tag> <seq> SEMLIVE=<wrapper> SEMDELAY=<n> SEMSAVE=<dir>/<seq>.sem` writes every map received to a file of the
 `SEMMASK` format; later runs read it with `SRIF_SEM=<dir>` (or `SEMMASK=<dir>/<seq>.sem`) and `SEMDELAY=<n>`, and with
-the same `SEMDELAY` give the same output as the live run. Live runs: `SEMLIVE=<wrapper> SEMDELAY=<n>` applies each map
+the same `SEMDELAY` give the same output as the live run (`SEMSTART=<n>`, which keeps the rule away from the filter's
+start, also skips the submission of those map frames, so a file saved with it lacks their maps). Live runs: `SEMLIVE=<wrapper> SEMDELAY=<n>` applies each map
 at a fixed frame and waits for a late one (reproducible); without `SEMDELAY` each map is applied when it arrives (not
 reproducible run to run). `SRIF_SEMLIVE=<wrapper>` in the environment makes `run_profile.sh` add
 `SEMLIVE=<wrapper>` when the caller gives neither `SEMMASK` nor `SEMLIVE` and `SRIF_SEM` gave no file. A server on

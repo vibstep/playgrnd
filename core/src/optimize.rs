@@ -563,6 +563,36 @@ impl Brk {
                 predict(&self.w.g, &self.w.fr.back().unwrap().x, imu, self.w.sa, self.w.sg, Some(&mut cov))
             };
             f.linv = M15::from_column_slice(whiten(&dynm(&cov)).as_slice());
+            if crate::healthlog::on() {
+                // (HEALTHLOG) the prediction from the previous frame's state after its solve: the value just made when
+                // that state is unchanged since (bit for bit), else the same propagation from the kept state
+                let b = self.w.fr.back().unwrap();
+                self.hl.pred = match self.hl.prev {
+                    Some((pid, px)) if pid == b.id => {
+                        let same = px.p == b.x.p && px.v == b.x.v && px.ba == b.x.ba && px.bg == b.x.bg && px.r == b.x.r;
+                        if same {
+                            Some((px, f.x))
+                        } else {
+                            crate::healthlog::count_again();
+                            let xp = if self.w.x.raw_on || self.w.x.comp_on() {
+                                predict(&self.w.g, &px, &self.w.imu_c(&f.imu), self.w.sa, self.w.sg, None)
+                            } else {
+                                predict(&self.w.g, &px, imu, self.w.sa, self.w.sg, None)
+                            };
+                            Some((px, xp))
+                        }
+                    }
+                    _ => None,
+                };
+            }
+        }
+        if crate::healthlog::stats_on() {
+            // (HEALTHLOG, TRKLOST) the gate statistics of this frame, until the gate gives them
+            self.hl.gate = crate::healthlog::no_gate();
+            self.hl.gate_ran = false;
+            if self.w.fr.is_empty() {
+                self.hl.pred = None;
+            }
         }
         if self.w.tm.on && self.w.tm.has_any(id) {
             // (timing.rs) the body's motion around the new frame's stamp, from its predicted state (for the front end
@@ -794,6 +824,11 @@ impl Brk {
                 return;
             }
         }
+        // (SEMSTART, photo/sem.rs) the filter has started: the label-map rule learns its first solved frame (the frame
+        // of the alignment with VIA, else the first frame)
+        if let Some(s) = self.ph.sem.as_mut() {
+            s.filter_solved(id);
+        }
         // (VINIT) the velocity of the first frame from its stereo points, before the first solves
         if cfg.v_init > 0 && !self.vinit_done && self.w.fr.len() >= 2 && self.w.fr.len() <= 1 + cfg.v_init as usize && self.w.fr[0].t == self.w.x.t_first {
             self.vinit_done = self.vel_init();
@@ -814,6 +849,9 @@ impl Brk {
             let (mut w2g, mut g2) = ([0i64; 4], [0i64; 2]);
             let glog = crate::gatelog::on();
             let mut recs: Vec<[f32; 12]> = Vec::new();
+            // (HEALTHLOG, TRKLOST) per judged observation: |r| (NaN without a residual), point, corner track, age
+            let hlog = crate::healthlog::stats_on();
+            let mut hrec: Vec<(f64, i32, bool, i32)> = Vec::new();
             // (STRIKEHEAL) the points with strikes judged in this frame
             let mut jd: BTreeSet<i32> = BTreeSet::new();
             for o in &h.obs {
@@ -858,6 +896,11 @@ impl Brk {
                 if cfg.strike_heal > 0 && self.strikes.get(&o.id).map_or(false, |&s| s > 0) {
                     jd.insert(o.id);
                 }
+                if hlog {
+                    // (kinds 1 and 4 of GATELOG: the tracks file's corner tracks)
+                    let corner = !self.mr.is_pt(o.id) && o.id < self.ph.id0;
+                    hrec.push((rr.map_or(f64::NAN, |r| f64::from(r.norm())), o.id, corner, age));
+                }
                 if glog {
                     let kind = if self.mr.is_pt(o.id) {
                         2
@@ -898,6 +941,12 @@ impl Brk {
                     }
                 }
                 crate::gatelog::write(&recs);
+            }
+            if hlog {
+                // (HEALTHLOG) gated: outcome 1 or 2 of GATELOG (its point is in `bad`)
+                let ob: Vec<(f64, bool, bool, i32)> = hrec.iter().map(|&(r, pid, c, a)| (r, bad.contains(&pid), c, a)).collect();
+                self.hl.gate = crate::healthlog::gate_stats(&ob);
+                self.hl.gate_ran = true;
             }
             for k in 0..4 {
                 self.st.w2g[k] += w2g[k];

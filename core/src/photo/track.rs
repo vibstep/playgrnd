@@ -1842,8 +1842,8 @@ impl Photo {
             };
             if hc_n < 2 {
                 // (SEMMASK, sem.rs) a frame with a label map of this camera: no new point in a cell of a killed class
-                // (SEMDELAY, SEMLIVE: none refused; the map arrives later)
-                if let Some(s) = self.sem.as_mut().filter(|s| s.delay.n == 0 && s.live.is_none()) {
+                // (SEMDELAY, SEMLIVE: none refused; the map arrives later. SEMSTART: none at a map frame skipped)
+                if let Some(s) = self.sem.as_mut().filter(|s| s.delay.n == 0 && s.live.is_none() && s.acts(f.id)) {
                     if let Some(r) = s.find(f.t, hc_n) {
                         let (n0, mut nin) = (cand.len(), 0i64);
                         cand.retain(|c| match s.refusal(r, f64::from(c.x), f64::from(c.y)) {

@@ -40,15 +40,24 @@ fn main() {
 }
 
 /// what `run_from` returns, plus the frame to start again from, when the alignment asks for a later
-/// first frame (VIAT)
+/// first frame (VIAT), when the start ran away (VIASN) or after a divergence (DIVV)
 const RESTART_CODE: i32 = 1 << 24;
+
+/// what crosses a restart of `run_from` (restart.rs)
+struct Carry {
+    /// (VIAT) the first frame of the first attempt of this start: the grace time counts from it
+    origin: usize,
+    /// (VIASN) restarts made by the safety net in the current segment
+    sn_n: i32,
+    /// the trajectory file, the lines held back, the segments
+    traj: srif::restart::Traj,
+}
 
 fn run() -> i32 {
     let mut attempt = 0;
-    // (VIAT) the first frame of the first attempt: the grace time counts from it
-    let mut origin = usize::MAX;
+    let mut c = Carry { origin: usize::MAX, sn_n: 0, traj: srif::restart::Traj::from_env() };
     loop {
-        let code = run_from(attempt, &mut origin);
+        let code = run_from(attempt, &mut c);
         if code < RESTART_CODE {
             return code;
         }
@@ -57,7 +66,7 @@ fn run() -> i32 {
     }
 }
 
-fn run_from(attempt: i32, origin: &mut usize) -> i32 {
+fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let argc = args.len();
     let mode = if argc > 1 { args[1].as_str() } else { "" };
@@ -105,7 +114,6 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
     let (stamp_s, stamp_f): (Vec<i64>, Vec<f64>);
     let mut sim_raw = Vec::new();
     let mut sim_truth: Option<srif::calx::CalVals> = None;
-    let mut out: Option<std::io::BufWriter<std::fs::File>> = None;
     let mut spin_truth: Option<srif::histsim::SpinTruth> = None;
     if mode == "sim" && (argc >= 6 || (spin && argc >= 5)) {
         let r = if spin {
@@ -153,7 +161,13 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         last_fr = r.last_fr;
         stamp_s = r.stamp_s;
         stamp_f = r.stamp_f;
-        out = std::fs::File::create(&args[4]).ok().map(std::io::BufWriter::new);
+        // the trajectory file: made again at every restart of the first segment (what it held is dropped); the
+        // segments after a divergence (DIVV) append to it
+        if c.traj.seg() == 0 {
+            c.traj.out = None;
+            c.traj.out = std::fs::File::create(&args[4]).ok().map(std::io::BufWriter::new);
+            c.traj.path = args[4].clone();
+        }
     } else {
         eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest | srif smooth <records> <causal trajectory> <out>");
         return 2;
@@ -304,11 +318,15 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
     // (START) the first frame of this run; the trajectory lines are held back until the frames before the
     // first one can be filled in, and while the alignment is pending (VIA)
     let start = if mode == "real" { ((env("START", 0.0) as i32).max(0) as usize).min(t_frames.saturating_sub(1)) } else { 0 };
-    let mut held: Vec<String> = Vec::new();
-    // (VIAT: nothing is filled in backwards)
-    let mut fill_done = start == 0 || cfg.via_t > 0.0;
-    if *origin == usize::MAX {
-        *origin = start;
+    let mut held: Vec<srif::restart::Rec> = Vec::new();
+    // (VIAT: nothing is filled in backwards; nor after a divergence, DIVV: the gap stays empty)
+    let mut fill_done = start == 0 || cfg.via_t > 0.0 || c.traj.seg() > 0;
+    if c.origin == usize::MAX {
+        c.origin = start;
+    }
+    if attempt == 0 && t_frames > 0 {
+        // (STARTWARN) the run's first frame
+        c.traj.run_first = (start, stamp[start]);
     }
     if cfg.via > 0 && cfg.via_t > 0.0 && t_frames > 0 {
         // is this the last start the grace time allows? (the last attempt of the next one would end beyond it)
@@ -318,18 +336,62 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
             la += cfg.via_step;
         }
         let end_next = (start + cfg.via_base + la).min(t_frames - 1);
-        e.via_final = start + cfg.via_base + la >= t_frames || stamp[end_next] - stamp[*origin] > f64::from(cfg.via_t) + 1e-3;
+        e.via_final = start + cfg.via_base + la >= t_frames || stamp[end_next] - stamp[c.origin] > f64::from(cfg.via_t) + 1e-3;
     }
     if attempt > 0 || start > 0 {
         eprintln!("START: attempt {} from frame {} (t {})", attempt, start, g(stamp[start], 12));
     }
-    // (VIASN) the safety net (off by default): seconds after the filter's start, speed, restarts allowed,
-    // restarts made (passed on through the environment), time of the filter's start
+    // (VIASN) the safety net (off by default): seconds after the filter's start, speed, restarts allowed in a
+    // segment (0: no limit), restarts made (Carry), time of the filter's start
     let sn_t = f64::from(env("VIASN", 0.0));
     let sn_v = env("VIASNV", 4.0);
-    let sn_k = env("VIASNK", 2.0) as i32;
-    let sn_n = env("VIASNN", 0.0) as i32;
+    let sn_k = env("VIASNK", 0.0) as i32;
+    let sn_n = c.sn_n;
     let mut sn_on: Option<f64> = None;
+    // (DIVV, restart.rs) the restart after a divergence; the frame of the old stop
+    let div = c.traj.div;
+    // (TRKLOST, TRKPTS, restart.rs) tracking lost: the frame the filter started at in this segment, (frame, time, q)
+    // of its solved frames with a gate (the last TRKWIN seconds and a little more), (frame, time, n_fin) of its
+    // solved frames (the last TRKPTSWIN seconds and a little more), a spent limit already logged
+    let trk = c.traj.trk;
+    let mut trk_on: Option<(usize, f64)> = None;
+    let mut trk_fr: std::collections::VecDeque<(usize, f64, f64)> = std::collections::VecDeque::new();
+    let mut pts_fr: std::collections::VecDeque<(usize, f64, f64)> = std::collections::VecDeque::new();
+    let mut trk_spent = false;
+    if let (Some(tc), 0, true) = (trk, attempt, trk.map_or(false, |tc| tc.share_on())) {
+        if cfg.gate_mode != 1 || !(cfg.gate > 0.0) {
+            eprintln!("TRKLOST: needs the newest-frame gate (GATEMODE=1, GATE > 0): it reads the gate's share of rejected tracks");
+            return 1;
+        }
+        eprintln!(
+            "TRKLOST: tracking lost when the median over the last {} s (TRKWIN) of q exceeds {} (q per solved frame: the share of the corner tracks the newest-frame gate rejects when at least {} (TRKMIN) were judged, else that of all observations judged when at least {}, else 1); the window after the first {} s (TRKSTART) from the frame the filter started at; within {} s (TRKSN) of it the start is discarded (limit VIASNK {}), later the segment ends {} s (TRKBACK) before the window's first frame and the run restarts from the frame of the declaration (limit DIVK {}, shared with DIVV); tested after VIASN and DIVV",
+            g6(tc.win),
+            g6(tc.share),
+            g6(tc.min),
+            g6(tc.min),
+            g6(tc.start),
+            g6(tc.sn),
+            if sn_k > 0 { sn_k.to_string() } else { "0: none".to_string() },
+            g6(tc.back),
+            tc.k
+        );
+    }
+    if let (Some(tc), 0, true) = (trk, attempt, trk.map_or(false, |tc| tc.pts_on())) {
+        eprintln!(
+            "TRKPTS: tracking lost when n_fin < {} at every solved frame of the last {} s (TRKPTSWIN) (n_fin: the points kept in the newest frame, at least HLAGE frames old, with an inverse distance of at least HLRHO, the health log's column 31); the window after the first {} s (TRKSTART) from the frame the filter started at; within {} s (TRKSN) of it the start is discarded (limit VIASNK {}), later the segment ends {} s (TRKBACK) before the first frame of the low stretch (from the window's first frame back while n_fin < {} (TRKPTSOK), at most {} s (TRKPTSLOOK)) and the run restarts from the frame of the declaration (limit DIVK {}, shared with DIVV); tested after VIASN, DIVV{}",
+            g6(tc.pts),
+            g6(tc.pts_win),
+            g6(tc.start),
+            g6(tc.sn),
+            if sn_k > 0 { sn_k.to_string() } else { "0: none".to_string() },
+            g6(tc.back),
+            g6(tc.pts_ok),
+            g6(tc.pts_look),
+            tc.k,
+            if tc.share_on() { " and TRKLOST" } else { "" }
+        );
+    }
+    let mut stopped: Option<usize> = None;
     for i in start..t_frames {
         let t0 = Instant::now();
         if cal_impose {
@@ -337,6 +399,13 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         }
         e.want_cal_cov = calx_on && (i % cal_cov_n == 0 || i + 1 == t_frames);
         e.add_frame(i as i32, stamp[i], &d.imu[i], &all_obs[i]);
+        if e.via_state != 0 && srif::healthlog::on() {
+            // (HEALTHLOG) the line of a solved frame; its state after the solve is the next frame's starting point
+            let x = e.w.fr.back().unwrap().x;
+            let geo = srif::healthlog::geom(&e.w, &e.pt);
+            srif::healthlog::line(i, stamp[i], &e.hl, &x, &geo);
+            e.hl.prev = Some((i as i32, x));
+        }
         if e.via_rebase {
             // (VIAT) no alignment from this first frame: start again VIABASE frames later
             let next = (start + cfg.via_base).min(t_frames - 1);
@@ -347,22 +416,129 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
                     None => std::env::remove_var("VIACARRY"),
                 }
             }
-            eprintln!("VIA: no alignment from frame {} ({} s after the first start); starting again from frame {}", start, g6(stamp[start] - stamp[*origin]), next);
+            eprintln!("VIA: no alignment from frame {} ({} s after the first start); starting again from frame {}", start, g6(stamp[start] - stamp[c.origin]), next);
+            if c.traj.seg() == 0 {
+                c.traj.start_rebase += 1;
+            }
             return RESTART_CODE + next as i32;
         }
         if sn_t > 0.0 && e.via_state != 0 && i > start {
             // (VIASN=s) the safety net: within s seconds of the filter's start a speed above VIASNV
-            // (4 m/s; no start of the start test exceeds 2.5 m/s in its first 10 s) means a wrong start: the run
-            // starts again from this frame (a new grace time from here; everything written so far is dropped:
-            // the trajectory then begins later), at most VIASNK (2) times
+            // (4 m/s; a walking carrier) means a wrong start: the run starts again from this frame (a new grace time
+            // from here; what this segment wrote is dropped: the trajectory then begins later), until a start holds
+            // (at most VIASNK times in a segment when VIASNK > 0)
             let t_on = *sn_on.get_or_insert(stamp[i]);
             let v = e.w.fr.back().unwrap().x.v.norm();
-            if stamp[i] - t_on <= sn_t && !(v <= sn_v) && sn_n < sn_k && i + 1 < t_frames {
+            if stamp[i] - t_on <= sn_t && !(v <= sn_v) && (sn_k <= 0 || sn_n < sn_k) && i + 1 < t_frames {
                 std::env::remove_var("VIACARRY");
-                std::env::set_var("VIASNN", (sn_n + 1).to_string());
-                *origin = usize::MAX;
-                eprintln!("VIASN: |v| {} m/s at frame {} ({} s after the filter started): implausible, starting again from frame {} (restart {} of at most {})", g6(v), i, g6(stamp[i] - t_on), i, sn_n + 1, sn_k);
+                c.sn_n += 1;
+                c.origin = usize::MAX;
+                c.traj.restart_segment(None);
+                let lim = if sn_k > 0 { format!("of at most {}", sn_k) } else { "of the segment; no limit".to_string() };
+                eprintln!("VIASN: |v| {} m/s at frame {} ({} s after the filter started): implausible, starting again from frame {} (restart {} {})", g6(v), i, g6(stamp[i] - t_on), i, sn_n + 1, lim);
+                srif::healthlog::restart(i, "VIASN");
                 return RESTART_CODE + i as i32;
+            }
+        }
+        // (VIASN) its window has passed (or there is none): the start can no longer be undone
+        let sn_open = sn_t <= 0.0 || sn_on.map_or(false, |t_on| stamp[i] - t_on > sn_t);
+        if let (Some(dc), true) = (div, e.via_state != 0 && i > start && sn_open) {
+            // (DIVV) a divergence: speed above DIVV or a non-finite state; the segment ends at its last healthy frame
+            // and the run starts again from this frame (restart.rs)
+            let xb = e.w.fr.back().unwrap().x;
+            let v = xb.v.norm();
+            let finite = xb.p.iter().chain(xb.v.iter()).chain(xb.r.iter()).all(|a| a.is_finite());
+            if !(v <= dc.v) || !finite {
+                if c.traj.restarts < dc.k && i + 1 < t_frames {
+                    c.traj.diverge(i, stamp[i], v, finite);
+                    std::env::remove_var("VIACARRY");
+                    c.origin = usize::MAX;
+                    c.sn_n = 0;
+                    srif::healthlog::restart(i, "DIVV");
+                    return RESTART_CODE + i as i32;
+                } else if !c.traj.spent_logged && i + 1 < t_frames {
+                    c.traj.spent_logged = true;
+                    eprintln!("DIV: |v| {} m/s at frame {}: the DIVK {} restarts are used up; the run goes on (the stop at |p| > 1e5 remains)", g6(v), i, dc.k);
+                }
+            }
+        }
+        if let (Some(tc), true) = (trk, e.via_state != 0) {
+            // (TRKLOST) tracking lost: the median over the last TRKWIN seconds of the share of rejected tracks;
+            // (TRKPTS) n_fin below TRKPTS at every solved frame of the last TRKPTSWIN seconds. TRKLOST is tested
+            // first; the first that fires acts
+            let t_on = trk_on.get_or_insert((i, stamp[i])).1;
+            let mut decl = None;
+            if tc.share_on() {
+                if e.hl.gate_ran {
+                    trk_fr.push_back((i, stamp[i], srif::restart::trk_q(&e.hl.gate, tc.min)));
+                }
+                while trk_fr.front().map_or(false, |r| r.1 < stamp[i] - tc.win - 1.0) {
+                    trk_fr.pop_front();
+                }
+                if trk_fr.back().map_or(false, |r| r.0 == i) {
+                    decl = srif::restart::trk_test(trk_fr.make_contiguous(), t_on, &tc);
+                }
+            }
+            if tc.pts_on() {
+                pts_fr.push_back((i, stamp[i], srif::healthlog::n_fin(&e.w, &e.pt) as f64));
+                // (the window and the look-back of a loss mid-run, and one second)
+                while pts_fr.front().map_or(false, |r| r.1 < stamp[i] - tc.pts_keep()) {
+                    pts_fr.pop_front();
+                }
+                if decl.is_none() {
+                    decl = srif::restart::trk_pts_test(pts_fr.make_contiguous(), t_on, &tc);
+                }
+            }
+            if let (Some(d), true) = (decl, i + 1 < t_frames) {
+                let on = trk_on.unwrap().0;
+                let (name, what) = (d.rule.name(), d.rule.what());
+                if srif::restart::trk_start_not_held(stamp[i], t_on, tc.sn) {
+                    // (a) the start was not held: discarded as a VIASN restart discards it
+                    if sn_k <= 0 || sn_n < sn_k {
+                        std::env::remove_var("VIACARRY");
+                        c.sn_n += 1;
+                        c.origin = usize::MAX;
+                        c.traj.restart_segment(Some(d.rule));
+                        let lim = if sn_k > 0 { format!("of at most {} (VIASNK)", sn_k) } else { "of the segment; no limit".to_string() };
+                        eprintln!(
+                            "{}: frame {} (t {}, {} s after the filter started at frame {}): start not held, {} {} over the {} frames from frame {}; starting again from frame {} (restart {} {})",
+                            name,
+                            i,
+                            g(stamp[i], 12),
+                            g6(stamp[i] - t_on),
+                            on,
+                            what,
+                            g6(d.val),
+                            d.n,
+                            d.w0.0,
+                            i,
+                            sn_n + 1,
+                            lim
+                        );
+                        srif::healthlog::restart(i, name);
+                        return RESTART_CODE + i as i32;
+                    } else if !trk_spent {
+                        trk_spent = true;
+                        eprintln!("{}: frame {}: start not held ({} {}), but the VIASNK {} restarts of the segment are used up; the start stands", name, i, what, g6(d.val), sn_k);
+                    }
+                } else if c.traj.restarts < tc.k {
+                    // (b) lost mid-run: the segment ends TRKBACK seconds before the window (TRKPTS: before the first
+                    // frame of the low stretch, looked back for from the window's first frame), the run starts again
+                    // here
+                    let mut d = d;
+                    if d.rule == srif::restart::TrkRule::Pts {
+                        d.low0 = srif::restart::trk_pts_low_start(pts_fr.make_contiguous(), d.w0, t_on, tc.pts_ok, tc.pts_look);
+                    }
+                    c.traj.lose(i, stamp[i], &d);
+                    std::env::remove_var("VIACARRY");
+                    c.origin = usize::MAX;
+                    c.sn_n = 0;
+                    srif::healthlog::restart(i, name);
+                    return RESTART_CODE + i as i32;
+                } else if !c.traj.spent_logged {
+                    c.traj.spent_logged = true;
+                    eprintln!("{}: frame {}: tracking lost ({} {}), but the DIVK {} restarts are used up; the run goes on", name, i, what, g6(d.val), tc.k);
+                }
             }
         }
         if e.want_cal_cov && e.cal_cov.nrows() == e.w.n_cal {
@@ -419,37 +595,42 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
             }
             let _ = writeln!(fl, "{} {:.4} {:.4} {:.4} {} {}{}", i, t_solve, t_slide, t_all, e.w.k, npts, stages);
         }
-        if let Some(o) = out.as_mut() {
-            let line = io::traj_line(stamp[i], &x, nobs, npts, e.st.n_gate, total);
+        if c.traj.out.is_some() {
+            use srif::restart::Rec;
+            let line = Rec { fi: i, t: stamp[i], x, nobs, npts, ngate: e.st.n_gate, total };
             if !fill_done && (i + 1 >= start + cfg.ninit || i + 1 == t_frames) {
                 // (START) the frames before the first one, backwards from its estimate now (the start-up window)
                 fill_done = true;
                 if e.w.fr[0].id == start as i32 {
                     let xs = srif::start::back_fill(&e.w.g, &d.imu, start, &e.w.fr[0].x);
                     for (k, xk) in xs.iter().enumerate() {
-                        let _ = o.write_all(io::traj_line(stamp[k], xk, 0, 0, 0, 0.0).as_bytes());
+                        c.traj.emit(Rec { fi: k, t: stamp[k], x: *xk, nobs: 0, npts: 0, ngate: 0, total: 0.0 }, &d.imu, &e.w.g);
                     }
                 }
             }
             if e.via_state == 1 && cfg.via_t > 0.0 {
                 // (VIAT) the trajectory starts at the first solved frame
                 held.clear();
-                eprintln!("VIA: the filter starts at frame {} ({} s after the first start)", i, g6(stamp[i] - stamp[*origin]));
+                eprintln!("VIA: the filter starts at frame {} ({} s after the first start)", i, g6(stamp[i] - stamp[c.origin]));
             } else if e.via_state == 1 {
                 // (VIA) the frames before the alignment: their lines again, from the states it left in the window
                 for (hl, f) in held.iter_mut().rev().zip(e.w.fr.iter().rev().skip(1)) {
-                    *hl = io::traj_line(f.t, &f.x, 0, 0, 0, 0.0);
+                    *hl = Rec { fi: f.id.max(0) as usize, t: f.t, x: f.x, nobs: 0, npts: 0, ngate: 0, total: 0.0 };
                 }
             }
             if !fill_done || e.via_state == 0 {
                 held.push(line);
             } else {
                 for l in held.drain(..) {
-                    let _ = o.write_all(l.as_bytes());
+                    c.traj.emit(l, &d.imu, &e.w.g);
                 }
-                let _ = o.write_all(line.as_bytes());
+                c.traj.emit(line, &d.imu, &e.w.g);
             }
         }
+        // (DIVV, TRKLOST, TRKPTS) the held lines older than the hold time are written; (STARTWARN) the start is judged
+        // once it holds: after the VIASN window and (TRKLOST, TRKPTS) the TRKSN window
+        let trk_open = trk.map_or(true, |tc| trk_on.map_or(false, |(_, t)| stamp[i] - t > tc.sn));
+        c.traj.after_frame(stamp[i], sn_open && trk_open);
         if mode == "sim" && sim_dbg && i < 20 && i as i32 % sim_dbg_n == 0 {
             // (SIMDBG: the first frames too, outside the statistics)
             let er = boxminus(&d.truth[i], &x);
@@ -522,18 +703,23 @@ fn run_from(attempt: i32, origin: &mut usize) -> i32 {
         }
         if !x.p.norm().is_finite() || x.p.norm() > 1e5 {
             eprintln!("brk diverged at frame {}", i);
+            stopped = Some(i);
             break;
         }
     }
-    if let Some(o) = out.as_mut() {
-        for l in held.drain(..) {
-            let _ = o.write_all(l.as_bytes());
-        }
-        let _ = o.flush();
+    for l in held.drain(..) {
+        c.traj.emit(l, &d.imu, &e.w.g);
     }
+    // the held lines, the file flushed, (STARTWARN) the banner if still due, (DIVV) the segment file and the summary
+    c.traj.finish(match stopped {
+        Some(i) => srif::restart::End::Stop(i),
+        None => srif::restart::End::Data,
+    });
     // (RTS) the final record: the frames and keyrigs still present, the calibration (the file is flushed here: the
     // process ends with `exit`, which runs no destructor)
     e.rts_final();
+    // (HEALTHLOG) flushed, one line
+    srif::healthlog::done();
     if let Some(sl) = state_log.as_mut() {
         let _ = sl.flush();
     }

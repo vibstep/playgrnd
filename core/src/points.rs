@@ -493,6 +493,22 @@ impl Win {
         let xh = self.host_fr(p).map(|hf| if host_lin && hf.blk { &hf.lin } else { &hf.x });
         self.obs_res_at(x, o, p, f, xh, &self.tc, want, jac)
     }
+    /// (HEALTHLOG, healthlog.rs) rho times the point's position in the body frame of the state `x`, at the current
+    /// estimates of the point and its host (the model of `obs_res_at` at the frame's stamp, without the moved pose of
+    /// timing.rs): R' (R_chart m + rho (c_origin - p)); its direction is the point's bearing from the body origin when
+    /// rho > 0
+    pub fn pt_body_rho(&self, x: &Nav, p: &Pt) -> V3 {
+        let f = &p.f;
+        let xh = self.host_fr(p).map(|hf| &hf.x);
+        let m = V3::new(f[0], f[1], 1.0);
+        let ca = match xh {
+            Some(h) => h.p + h.r * self.tc[p.hcam],
+            None => p.ca,
+        };
+        let body = (p.moved || self.cfg.body_chart || p.bc) && xh.is_some();
+        let rw = if body { xh.unwrap().r * p.ra } else { p.ra };
+        x.r.transpose() * (rw * m + f[2] * (ca - x.p))
+    }
     /// residual only, at the current estimate of the host
     pub fn obs_r(&self, x: &Nav, o: &Ob, p: &Pt, f: &V3) -> Option<V2> {
         self.obs_res(x, o, p, f, false, 0, None)

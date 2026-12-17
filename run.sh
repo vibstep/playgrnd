@@ -14,7 +14,8 @@
 # Later ENV=val arguments override every setting here (e.g. OMP_NUM_THREADS=4 ITERS=8 PROB=0 MAXF=600 PROF=1 BIN=...).
 # Device profile: on a LaMAria recording the settings of profiles/aria.env are added (calibration states with their
 # safe start, the parasitic-light row time and the linear cross-blur where the recording has expo.csv, the Earth's
-# vertical rate, historical keyrigs, the elevation sky rule off, the label-map rule's parameters), through
+# vertical rate, historical keyrigs, the elevation sky rule off, the label-map rule's parameters, the start's safety
+# net VIASN, the tracking-lost rule TRKPTS), through
 # run_profile.sh; PROFILE=none gives the settings of this file alone, PROFILE=<name or .env file> another profile
 # (PROFILE=aria_rgb: with the RGB camera; PROFILE=aria_v2: the profile before the linear cross-blur and the label-map
 # rule; PROFILE=aria_v1: the profile before 2026-11-26). TUM-VI sequences get no profile (PROFILE=tumvi is empty).

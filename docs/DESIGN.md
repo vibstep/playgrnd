@@ -72,7 +72,8 @@ Terms used throughout:
   latents; the `LAT` directions (C 0, S 30) that couple most to the points are kept (section 3).
 
 The loop over the frames is `run_from` in `main.rs`; `run` around it restarts from a later first frame when the
-start alignment asks for it (section 7).
+start alignment asks for it, when the start runs away (`VIASN`), after a divergence (`DIVV`) or when tracking is
+lost (`TRKLOST`, `TRKPTS`) (section 7); what crosses a restart is in `restart.rs`.
 
 Where: `srif/core/src/main.rs`: `run`, `run_from`; `srif/core/src/brk.rs`: `Brk` (split into `w: Win`, read-only in
 the parallel loops, and `pt`, the points); `srif/core/src/points.rs`: `Ob`, `Fr`, `Pt`, `Win`; `srif/core/src/io.rs`:
@@ -329,8 +330,94 @@ first frame for the end of the grace time (`via_pool`, `via_fallback`).
 
 **Grace time** (`VIAT=5`). When every attempt from one first frame is refused, `main.rs` starts the whole run again
 `VIABASE` (10) frames later, while its last attempt still ends within `VIAT` seconds of the original first frame.
-No pose is written before the first solved frame. **Safety net** (`VIASN=s`, off): a speed above `VIASNV` (4 m/s)
-within s seconds of the start restarts the run, at most `VIASNK` (2) times.
+No pose is written before the first solved frame. **Safety net** (`VIASN=s`, C off; P `VIASN=10`): a speed above `VIASNV` (4 m/s)
+within s seconds of the filter's start restarts the run from that frame (new estimator, alignment and grace time)
+and drops what the segment wrote, so the trajectory begins later. It is repeated until a start holds; `VIASNK` > 0
+bounds the restarts of one segment (default 0: no limit). **Late start** (`STARTWARN=s`, 10; 0: off): when the start
+that holds gives a first pose more than s seconds after the run's first frame, a three-line banner `WARNING: ...`
+on stderr gives the delay and the number of restarts (grace time, safety net). It is printed once the start can no
+longer be undone (the `VIASN` window has passed, or the run ended), and the segment file below is then written too.
+
+**Restart after a divergence** (`DIVV=v`, off). After the `VIASN` window of a segment (at any time without
+`VIASN`), a filter speed above v m/s or a non-finite state at frame i ends the segment:
+
+1. last healthy frame h: the last frame before i with a speed of at most `DIVOK` (v / 2), moved `DIVBACK` (5 s)
+   earlier; never before the segment's first pose, never more than `DIVHOLD` (60 s) before i (then the frame at
+   i - `DIVHOLD`, said in the log). The poses after h are removed: while `DIVV` is on, the last `DIVHOLD` seconds
+   of trajectory lines (and all of a segment whose `VIASN` window is open) are held back and can still be removed;
+2. the run starts again from frame i (`RESTART_CODE`: new `Brk`, alignment, grace time; the `VIASN` window applies
+   to the new segment, and its discarded starts are dropped as above while earlier segments keep their poses), at
+   most `DIVK` (50) times; after that the stop at |p| > 1e5 is the last resort;
+3. splice: the new segment is written in the frame of the trajectory so far by a rotation about the vertical and a
+   translation, constant for the segment. Its first pose goes to the position of the pose at h (the motion during
+   the gap is unknown and not filled in); its yaw is that of the attitude at h carried to its first frame with the
+   gyroscope samples less the gyroscope bias at h (and less the Earth's rate when that is modelled). Both worlds are
+   gravity aligned, so yaw and translation are the only free quantities (`restart::best_yaw`: the rotation about z
+   of largest trace); the tilt left between the two attitudes is logged and flagged above 3 deg. A later segment
+   splices onto the spliced trajectory the same way.
+
+Log lines `DIV: ...` per event and a summary at the end (segments, poses kept and removed, total gap). The segment
+file `<trajectory>.seg` (with `DIVV`, `TRKLOST` or `TRKPTS`, or after a late-start warning): a comment header, a line `# start ...`
+(frame, delay, restarts before it) and one line per segment (first and last pose, yaw and translation, tilt at the
+splice, poses kept and removed, how it ended, the gap to the next one). The per-run files that are made again at
+every restart (`STATELOG`, `FRAMETIMES`, `RTS`) cover only the last segment.
+
+Both speed tests assume a walking carrier: a healthy filter stays well below `VIASNV` and `DIVV`, a diverging one
+passes them within seconds. They are not suited to a platform that moves fast (a vehicle); there the thresholds
+would have to be set for its speeds, or the rules left off.
+
+**Tracking lost** (`TRKLOST=share`, off). A restart rule without a speed test. What announces a failure, at a wrong
+start and at a divergence later alike, is that the corner tracks (tracked without the estimator) stop fitting: the
+newest-frame gate rejects most of them for many seconds. Per solved frame q is the share of the corner tracks the gate
+rejects (outcome 1 or 2 of the gate log; the value of the health log), when at least `TRKMIN` (20) were judged; else
+the share of all judged observations, when at least `TRKMIN` were judged; else 1 (nothing to judge). Frames in which
+the gate did not run are left out. Tracking is lost at frame i when the median of q over the frames of the last
+`TRKWIN` (5) s exceeds the share; the window lies after the first `TRKSTART` (5) s from the frame the filter started
+at in the segment, so the earliest declaration is `TRKSTART + TRKWIN` s after a start, and its frames must span at
+least 80 % of `TRKWIN`. The median makes the rule indifferent to single bad frames (a blur, a burst of rejections
+after a turn).
+
+1. within `TRKSN` (15) s of the filter's start: the start was not held. It is discarded as the safety net discards
+   one (the segment's lines dropped, the run started again from frame i, counted with the start's restarts in the
+   banner and the segment file, bounded by `VIASNK`); the segment's lines are held back for its first `TRKSN` s;
+2. later: the segment ends as at a divergence, but its last kept frame h is the frame `TRKBACK` (1) s before the
+   window's first frame (never before the segment's first pose): the rejections began at about the window's start,
+   a little before the median passed the share. The poses after h are removed, the run starts again from frame i
+   and the new segment is spliced on as above; the restarts count against `DIVK` with those of `DIVV`. Lines are held
+   back for the longer of `TRKWIN + TRKBACK + 1` s and `DIVHOLD` (with `DIVV`).
+
+**Tracking lost, points** (`TRKPTS=N`, C off; P `TRKPTS=10`). A second criterion for the same restart: a healthy filter keeps
+points that have been tracked for a while and sit at a finite distance; a wrong start or a runaway keeps almost none,
+also once its residuals look normal again. Per solved frame n_fin is the number of points kept in the newest frame
+(after its gate), at least `HLAGE` (10) frames old, with a depth and a valid inverse distance of at least `HLRHO`
+(0.01 1/m): the n_fin of the health log (`healthlog::n_fin`, the count `healthlog::geom` reports), computed for the
+rule with or without the log. Tracking is lost at frame i when n_fin < N at every solved frame of the last
+`TRKPTSWIN` (3) s; the window obeys the conventions above (after the first `TRKSTART` s from the filter's start in
+the segment, its frames spanning at least 80 % of `TRKPTSWIN`), and a declaration is followed as above: within
+`TRKSN` s the start is discarded, later the segment ends. Requiring every frame of the window (not a median) keeps
+single frames with few points (a turn, a blur) from adding up to a declaration; but it also means that a count that
+comes back to N or a little above for a few frames restarts the window, so the window can begin seconds after the
+counts collapsed. After a loss mid-run h is therefore placed from the start of the low stretch, found with a higher
+level: from the window's first frame the rule walks back over the segment's solved frames while n_fin <
+`TRKPTSOK` (3 x N; at least N), at most `TRKPTSLOOK` (10) s and never before the frame the filter started at. The
+earliest frame reached is L (the window's first frame when the frame before it is already at or above `TRKPTSOK`),
+and h is the frame `TRKBACK` s before L (`restart::trk_pts_low_start`, then `trk_choose_h` with L's time); the
+log line of the loss gives L next to the window's first frame. `TRKPTSLOOK=0` places h from the window's first
+frame. The declaration and a start not held are not affected. `TRKLOST` and `TRKPTS` can be on alone or together;
+lines are held back for the longer of `DIVHOLD` (with `DIVV`) and W + `TRKBACK` + 1 s, W the longest reach of the
+rules that are on (`TRKWIN`; `TRKPTSWIN + TRKPTSLOOK`), so that h is still held when it is chosen (were it not, h
+would be the oldest pose of the segment still held). The rule does not need the gate.
+It assumes a scene with points within 1 / `HLRHO` of the camera; a recording that stays for seconds without such
+points (open spaces, a platform that moves fast) will be cut there.
+
+The rules are tested in the order `VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`; the first that fires at a frame acts. Log
+lines `TRKLOST: ...` and `TRKPTS: ...` (parameters, declarations, summary; with both on the summary is
+`TRKLOST+TRKPTS: done` with the counts per rule); in the segment file such a segment ends `lost`, with i in
+`div_frame` and in `div_speed` the window's median share (`TRKLOST`) or its largest n_fin (`TRKPTS`); with `TRKPTS`
+on every segment line has a 14th column `lost_by` after `gap_s` (`share`, `points`, `-` for the other ends) and the
+`# start` line counts the start's restarts per rule. The gate statistics are computed for `TRKLOST` with or without
+the health log; it needs `GATEMODE=1`. That rule assumes that a healthy filter keeps most of the corner tracks; the
+threshold is a property of the scene and the tracker as much as of the filter.
 
 **Start at rest fix** (`RESTPH=1`, off). After a start at rest, the photometric front end makes and follows no
 points until a frame's samples show motion (rate minus gyro bias above `RESTW` 0.25 rad/s, or accelerometer sd
@@ -347,9 +434,13 @@ Measured: 35 of 189 starts ran away before the alignment, 0 of 191 with it ([sta
 
 Where: `srif/core/src/start.rs`: `via`, `via_gn`, `via_cost`, `via_depth`, `via_set`, `via_prior`, `via_fallback`,
 `rest_hold_on`, `rest_hold_step`, `att_at`, `back_fill`; `srif/core/src/optimize.rs` `add_frame` (`via_state`);
-`srif/core/src/main.rs` (`RESTART_CODE`, held trajectory lines, `VIASN`).
+`srif/core/src/main.rs` (`RESTART_CODE`, `Carry`, held trajectory lines, the `VIASN`, `DIVV`, `TRKLOST` and `TRKPTS` tests);
+`srif/core/src/restart.rs` (`Traj`: the trajectory across restarts, `choose_h`, `propagate_att`, `best_yaw`, `splice`,
+the segment file; `TrkCfg`, `trk_q`, `trk_test`, `trk_pts_test`, `trk_pts_low_start`, `trk_start_not_held`, `trk_choose_h`, `Traj::lose`).
 Switches: `VIA`, `VIAT`, `VIAFIT`, `VIARULE`, `VIASTEP`, `VIAMAX`, `VIABASE`, `VIAPAR`, `VIASCALE`, `VIAVMAX`,
-`VIASN`, `RESTPH`, `START`; diagnostics `VIADBG`, `VIADIAG`, `STDIAG`; not recommended `STILL`, `VINIT`, `PHSTART`.
+`VIASN`, `VIASNV`, `VIASNK`, `STARTWARN`, `DIVV`, `DIVOK`, `DIVBACK`, `DIVHOLD`, `DIVK`, `TRKLOST`, `TRKMIN`,
+`TRKWIN`, `TRKPTS`, `TRKPTSWIN`, `TRKPTSOK`, `TRKPTSLOOK`, `TRKSTART`, `TRKSN`, `TRKBACK`, `RESTPH`, `START`;
+diagnostics `VIADBG`, `VIADIAG`, `STDIAG`; not recommended `STILL`, `VINIT`, `PHSTART`.
 More: [startup.md](reports/startup.md) sections 4, 10, 11; [init_survey.md](reports/init_survey.md).
 
 ## 8. The photometric front end
@@ -411,6 +502,12 @@ judged as `SEMSKYRHO` has it. `SEMDELAY=<n>` (off) models a labelling network th
 needs n frames per image: the map of the k-th camera of a map frame F arrives at frame F + (k + 1) n; the raw pixels
 of F's observations are kept until then, judged with the points' state of the arrival frame, and the points to drop
 are dropped then; no candidate is refused in this mode.
+`SEMSTART=<n>` (off) keeps the rule away from the filter's start: a map frame F is acted on only when the filter has
+started at a frame S before F (its first solved frame: the alignment's frame with `VIA`, whose hook runs before the
+alignment) and F >= S + n; any other map frame is skipped whole (nothing dropped, judged, refused or remembered, so its
+records are never applied). A point removed while the alignment is pending changes the visual-inertial alignment
+itself. The decision is taken at the map frame in every mode, the same from a file and live (a skipped map frame is not
+submitted), so the deterministic live mode still equals the file with `SEMDELAY`.
 `SEMLOG=<file>` (diagnostic, no effect on the estimate) writes one line per observation of each map frame before any
 drop, with its class, the point's inverse distance and age, and the measured parallax and baseline to its host view.
 `SEMLIVE=<command>` (off; `photo/sem_live.rs`) computes the maps while the estimator runs, with the same mechanism as
@@ -452,8 +549,8 @@ Where: `srif/core/src/photo/mod.rs`: `Opts` (every switch with its C default), `
 `photo/img.rs`, `photo/cand.rs`, `photo/lplog.rs` (same directory).
 Switches: `PHOTO`, `PHN`, `PHCAMS`, `PHSTEREO`, `PHXFOLLOW`, `PHLEV`, `PHZ`, `PHMAXD`, `PHMAXR`, `PHFAR`, `PHCORN`,
 `PHSML`, `PHMIN`, `SKYEL`, `PHRELIN` (realign after the solve, off), `PHXBLUR`, `LPALOG`, `OBSLOG`, `PHVRS`, `SEMMASK`,
-`SEMKILL`, `SEMSHORT`, `SEMSHORTAGE`, `SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`, `SEMLIVE`, `SEMEVERY`, `SEMSAVE`,
-`SEMLOG`.
+`SEMKILL`, `SEMSHORT`, `SEMSHORTAGE`, `SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`, `SEMSTART`, `SEMLIVE`, `SEMEVERY`,
+`SEMSAVE`, `SEMLOG`.
 More: [frontend.md](reports/frontend.md), [low_light_execution.md](reports/low_light_execution.md), `srif/vrs/README.md`.
 
 ## 9. Re-acquisition: historical keyrigs
@@ -728,9 +825,10 @@ More: `srif/core/README.md` ("How the work is done", "Single precision"); `srif/
   `ROUNDING=1` accepts rounding differences on another machine; `REGEN=1` rewrites the references. Most of its runs
   use run.sh's settings **without** the start alignment and without the Aria profile (`ref`) and variations of them
   (`nolat7`, `fej0`, `lift*`, `onecam`, `cal`, `calfg`, `fixed`: the estimator on `ref`'s observation log with
-  `PHOTO=0`; full mode adds TUM-VI `room1`). Two runs go through `srif/run.sh` itself and test the default: `default`
+  `PHOTO=0`; full mode adds TUM-VI `room1`). Three runs go through `srif/run.sh` itself and test the default: `default`
   (R_01_easy with the Aria profile `aria_v2`, pinned so that its reference stays valid: start alignment, calibration
-  start, row time, Earth's rotation, keyrigs) and
+  start, row time, Earth's rotation, keyrigs), `default_aria` (R_01_easy with the current Aria profile `aria`, named
+  explicitly, without label maps) and
   `default_room1` (TUM-VI room1). Without the recordings R_01_easy and room1 the runs on them
   are skipped and the suite ends with `REGRESS INCOMPLETE`. The tracks of all these runs are stored in
   `srif/regress/tracks/` (the first 300 frames of the files the references were recorded with).
@@ -744,7 +842,7 @@ More: [one_crate.md](reports/one_crate.md) (how this crate was checked bit for b
 | topic | what to know | where |
 |---|---|---|
 | Running | `srif/run.sh <tag> <seq> [ENV=val ...]`: estimator and evaluation on a tracks file made by `srif/tracks.sh`; outputs `<work>/out/<seq>_<tag>.{txt,log,sum,rpe,obs}`. A LaMAria recording is one with a folder `<data>/lamaria/<seq>/raw`, anything else a TUM-VI sequence. Later `ENV=val` override everything (`BIN=`, `MAXF=`, `PROFILE=`). Data root, work root, binaries: `srif/tools/paths.sh` and [srif/README.md](../README.md) "Settings"; download and evaluation helpers `get_tumvi.sh`, `get_lamaria.sh`, `eval_tumvi.sh`, `eval_lamaria.sh` | `srif/run.sh`, `srif/README.md` |
-| Profiles | `KEY=value` lines added after run.sh's settings; `RP_*` keys resolved per recording (`RP_LAMARIA_ONLY`, `RP_NEEDS_EXPO`, `RP_LATTAB`, `RP_CALMEANDIR`); `aria` (default on LaMAria), `aria_rgb` (the RGB camera, on demand), `tumvi` (empty), `aria_v2`, `aria_v1` (earlier Aria profiles); `PROFILE=none`; label maps from `SRIF_SEM`, `SRIF_SEMDELAY`, `SRIF_SEMLIVE` | `srif/run_profile.sh`, `srif/profiles/` |
+| Profiles | `KEY=value` lines added after run.sh's settings; `RP_*` keys resolved per recording (`RP_LAMARIA_ONLY`, `RP_NEEDS_EXPO`, `RP_NEEDS_SEM`, `RP_LATTAB`, `RP_CALMEANDIR`); `aria` (default on LaMAria), `aria_rgb` (the RGB camera, on demand), `tumvi` (empty), `aria_v2`, `aria_v1` (earlier Aria profiles); `PROFILE=none`; label maps from `SRIF_SEM`, `SRIF_SEMDELAY`, `SRIF_SEMLIVE` | `srif/run_profile.sh`, `srif/profiles/` |
 | Batch, score | `batch.sh <jobs file>` runs run.sh lines in parallel; `score.sh <tag>` computes LaMAria's official score with the benchmark's code | `srif/batch.sh`, `srif/score.sh` |
 | Building | `TARGET=vrs srif/build.sh build --release -p srif -p srif-track -p srif-vrs -p srif-eval --features srif/vrs,srif-track/vrs`: the binaries the run scripts take (`srif/target/vrs/release/`); cargo inside the memory guard (`srif/tools/memguard.sh`), `TARGET=<name>` per builder (default `target/main`); features `vrs`, `f32`, `cuda`. run.sh also caps virtual memory (`MEMCAP`, 6000 MB) | `srif/build.sh`, `srif/core/Cargo.toml` |
 | Tracks file | from `srif-track` (via `srif/tracks.sh`): header `S` focal, `E`/`E1` extrinsics, `C` cameras, `I` initial state, `N` noise densities; per frame `F t ni no`, segments `dt w a`, corners `id cam x y` (normalized) | `srif/track/README.md`, `srif/core/src/io.rs` |
@@ -761,7 +859,8 @@ Every source file of `srif/core/src` (paths relative to it), and one line per si
 
 | file | role | section |
 |---|---|---|
-| `main.rs` | modes, the loop over the frames, restarts of the start, final log lines | 1, 7 |
+| `main.rs` | modes, the loop over the frames, restarts of the start and after a divergence, final log lines | 1, 7 |
+| `restart.rs` | what crosses a restart: the trajectory file and held lines, segments, splice, late-start warning | 7 |
 | `lib.rs` | `Real` (f64 or f32), `prec!`, `tol`, the module list | 14 |
 | `config.rs` | the solver's switches in one struct (`Config::from_env`) | 2-4 |
 | `brk.rs` | `Brk`: window, points, dense block, start state, scratch buffers | 1 |
@@ -787,7 +886,7 @@ Every source file of `srif/core/src` (paths relative to it), and one line per si
 | `photo/img.rs` | images: PNG, `.vrs`, JPEG of the RGB stream, pyramid | 8, 12 |
 | `photo/cand.rs` | candidate pixels for new points | 8 |
 | `photo/lplog.rs` | alignment log (`LPALOG`) | 8 |
-| `photo/sem.rs` | semantic masks (`SEMMASK`): file, matching, points dropped; far-only sky (`SEMSKYRHO`), its inside split off (`SEMSKYIN`); delayed maps (`SEMDELAY`); live maps (`SEMLIVE`: requests, records applied); short tracks (`SEMSHORT`) | 8 |
+| `photo/sem.rs` | semantic masks (`SEMMASK`): file, matching, points dropped; far-only sky (`SEMSKYRHO`), its inside split off (`SEMSKYIN`); delayed maps (`SEMDELAY`); no action while the filter starts (`SEMSTART`); live maps (`SEMLIVE`: requests, records applied); short tracks (`SEMSHORT`) | 8 |
 | `photo/sem_live.rs` | (`SEMLIVE`) the label-map server's child process, its worker thread, the protocol, the map frames | 8 |
 | `photo/fe_gpu.rs` | the front end on the GPU (feature `cuda`) | 14 |
 | `hist.rs` | historical keyrigs: keep, anchor, adopt, thin; points from a rig's pixels | 9, 13 |

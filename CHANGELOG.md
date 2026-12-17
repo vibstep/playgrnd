@@ -4,6 +4,44 @@ The baselines of the estimator, newest first. A baseline is a state of the estim
 (`profiles/aria.env`) with which full-length runs on LaMAria were made. Switches called "off" are in the binary but
 not in a profile. Every switch: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
 
+## n.3 (2026-12-06)
+
+n.2 with start fixes and a tracking-lost rule in the Aria profile; the estimator restarts and keeps segments.
+
+Profile (`aria`)
+- `SEMSTART=20`: the label-map rule takes no action until 20 frames after the filter has started (a label map
+  applied before the visual-inertial alignment removed tracks the alignment needed, and the start went wrong).
+- `VIASN=10`: the start's safety net: a filter speed above 4 m/s within 10 s of the start discards that start and
+  starts again from that frame, until a start holds.
+- The elevation sky rule stays where a run has no label map: new profile key `RP_NEEDS_SEM` (run_profile.sh) drops
+  the listed keys when no label map is given, so `SKYEL=-100` only applies with label maps and run.sh's `SKYEL=3`
+  stays otherwise.
+- `TRKPTS=10`: tracking is lost when fewer than 10 well-tracked points at a finite distance (at least 10 frames old,
+  inverse distance at least 0.01 1/m) are kept at every solved frame of the last 3 s. Within 15 s of a start the
+  start is discarded and tried again; later the segment ends and the run restarts.
+
+Estimator (new switches, off unless the profile sets them)
+- Restarts and segments (`restart.rs`): `DIVV=v` (with `DIVOK`, `DIVBACK`, `DIVHOLD`, `DIVK`) restarts after a
+  divergence (a speed above v m/s, or a non-finite state): the poses after the last healthy frame are removed, the
+  run starts again and the new segment is spliced onto the trajectory by a rotation about the vertical and a
+  translation (position held over the gap, heading carried by the gyroscope). New output `<trajectory>.seg`: the
+  start and one line per segment.
+- Tracking lost without a speed test: `TRKLOST=share` (with `TRKMIN`, `TRKWIN`, `TRKSTART`, `TRKSN`, `TRKBACK`), by
+  the median share of corner tracks the newest-frame gate rejects; `TRKPTS=N` (with `TRKPTSWIN`, `TRKPTSOK`,
+  `TRKPTSLOOK`), by the count of well-tracked points at a finite distance.
+- `VIASN` repeats until a start holds (`VIASNK` now 0 by default: no limit; it was 2) and drops what a discarded
+  start wrote. `STARTWARN=s` (10 s, on): a warning when the trajectory begins more than s seconds after the first
+  frame.
+- `SEMSTART=n` for the label-map rule, also with live maps (a skipped map frame is not submitted).
+- `HEALTHLOG=<file>` (`HLAGE`, `HLRHO`): a per-frame diagnostic (the newest frame's correction against its inertial
+  prediction, the speed, the gate's statistics, the geometry of the points); no effect on the estimate.
+
+Tests and docs
+- regress.sh: a new pinned check `default_aria` (R_01_easy with the current profile, reference
+  `regress/default_aria.ref`); `default` stays on `aria_v2`; the label-map variables of the caller's environment are
+  unset.
+- docs/DESIGN.md section 7 and core/README.md: restarts, tracking lost, health log.
+
 ## n.2 (2026-12-05)
 
 The consolidation of the Aria profile. The profile of n.1 is kept as `aria_v2`.

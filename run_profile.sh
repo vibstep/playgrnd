@@ -16,6 +16,11 @@
 #                                      line, else run.sh's <data>/lamaria/<seq>/raw)
 #                RP_LATTAB=<file>      (relative to srif/profiles) EARTHLAT=<latitude of the recording, else the '*'
 #                                      line> on a LaMAria recording; nothing elsewhere
+#                RP_NEEDS_SEM=<p1,p2,..> keys starting with one of these prefixes are dropped when the run has no
+#                                      label map (no SEMMASK or SEMLIVE on the command line or in the environment,
+#                                      none from SRIF_SEM or SRIF_SEMLIVE); e.g. SKYEL: the profile switches the
+#                                      elevation sky rule off because the label-map rule takes its place, and
+#                                      without a label map run.sh's elevation rule stays
 #   [ENV=val]  last, override everything (BIN=, MAXF=, OMP_NUM_THREADS=, OBSLOG=/dev/null, ...).
 # Label maps (core/README.md, SEMMASK) from the environment, for any profile:
 #   SRIF_SEM=<dir>       SEMMASK=<dir>/<seq>.sem when that file exists and SEMMASK is not given (command line or
@@ -26,11 +31,11 @@
 # Binary: BIN of the command line, else the default binary of run.sh (<bindir>/srif, tools/paths.sh).
 # The resolved switches are printed to stderr before run.sh starts.
 S=$(cd "$(dirname "$0")" && pwd); . $S/tools/paths.sh
-[ $# -ge 3 ] || { sed -n '2,27p' "$0"; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,32p' "$0"; exit 2; }
 prof=$1; tag=$2; seq=$3; shift 3
 case $prof in */*|*.env) pf=$prof;; *) pf=$S/profiles/$prof.env;; esac
 [ -s "$pf" ] || { echo "run_profile.sh: no profile $pf"; exit 2; }
-kv=(); calmeandir=; needexpo=; lattab=; lamonly=
+kv=(); calmeandir=; needexpo=; lattab=; lamonly=; needsem=
 while IFS= read -r ln || [ -n "$ln" ]; do
   ln=${ln%%#*}; ln=$(echo "$ln" | tr -d '[:space:]')
   [ -z "$ln" ] && continue
@@ -39,6 +44,7 @@ while IFS= read -r ln || [ -n "$ln" ]; do
     RP_NEEDS_EXPO=*) needexpo=${ln#*=};;
     RP_LATTAB=*) lattab=${ln#*=};;
     RP_LAMARIA_ONLY=*) lamonly=${ln#*=};;
+    RP_NEEDS_SEM=*) needsem=${ln#*=};;
     RP_*) echo "run_profile.sh: unknown key $ln"; exit 2;;
     *=*) kv+=("$ln");;
     *) echo "run_profile.sh: not KEY=value: $ln"; exit 2;;
@@ -73,7 +79,11 @@ if [ -n "${SRIF_SEM:-}" ] && [ -z "$semgiven" ]; then
   else note+=("no label maps $SRIF_SEM/$seq.sem"); fi
 fi
 if [ -n "${SRIF_SEMLIVE:-}" ] && [ -z "$semgiven" ] && [ -z "$livegiven" ] && [ -z "$semfile" ]; then
-  kv+=("SEMLIVE=$SRIF_SEMLIVE"); note+=("live label maps SEMLIVE=$SRIF_SEMLIVE")
+  kv+=("SEMLIVE=$SRIF_SEMLIVE"); note+=("live label maps SEMLIVE=$SRIF_SEMLIVE"); livegiven=1
+fi
+if [ -n "$needsem" ] && [ -z "$semgiven" ] && [ -z "$livegiven" ] && [ -z "$semfile" ]; then
+  # the run has no label map: what the profile sets only because the label-map rule takes its place is dropped
+  for p in ${needsem//,/ }; do drop $p; done; note+=("no label maps: ${needsem//,/* }* off")
 fi
 if [ -n "${SRIF_SEMDELAY:-}" ] && [ -z "$delgiven" ]; then kv+=("SEMDELAY=$SRIF_SEMDELAY"); note+=("SEMDELAY=$SRIF_SEMDELAY"); fi
 echo "run_profile.sh $prof $seq: ${note[*]}; BIN=$bin; ${kv[*]}" >&2
