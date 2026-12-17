@@ -6,6 +6,7 @@
 //!   srif sim <seed> <T> <N> <L> [near|mid|far]              simulated data (sliding.cpp), errors and NEES
 //!   srif selftest                                           the elimination against dense algebra
 //!   srif smooth <records> <causal trajectory> <out>         backward smoothing of a run made with RTS=<records>
+//!   srif bridge <tracks.txt> <trajectory> <out>             the gaps of a run of several segments bridged (bridge.rs)
 use srif::Real;
 use srif::brk::Brk;
 use srif::cal::{self, CalSet};
@@ -51,11 +52,14 @@ struct Carry {
     sn_n: i32,
     /// the trajectory file, the lines held back, the segments
     traj: srif::restart::Traj,
+    /// (OBSLOG) the length of the observation log kept by the restarts that kept a segment: every start of the next
+    /// segment continues the log from there (0: the log is made again, as in the first segment)
+    obs_keep: u64,
 }
 
 fn run() -> i32 {
     let mut attempt = 0;
-    let mut c = Carry { origin: usize::MAX, sn_n: 0, traj: srif::restart::Traj::from_env() };
+    let mut c = Carry { origin: usize::MAX, sn_n: 0, traj: srif::restart::Traj::from_env(), obs_keep: 0 };
     loop {
         let code = run_from(attempt, &mut c);
         if code < RESTART_CODE {
@@ -80,31 +84,18 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     if mode == "smooth" {
         return srif::smooth::main(&args);
     }
+    // (bridge.rs) the gaps of a run of several segments bridged with the filter's inertial model
+    if mode == "bridge" {
+        return srif::bridge::main(&args);
+    }
     // (rig.rs) the cameras of the rig: from the CAM<k>_* keys, else from today's switches; the states a rig file
     // asks for (CAM<k>_STATES) go into CAL as tokens
     let rig = match srif::rig::Rig::load(mode == "sim" || mode == "spin", std::env::var("RIG").ok().filter(|s| !s.is_empty() && s != "none")) {
         Ok(r) => r,
         Err(c) => return c,
     };
-    if attempt == 0 && (rig.from_file.is_some() || srif::rig::any_cam_key()) {
-        eprintln!("{}", rig.describe());
-        let mut cal = env_str("CAL").unwrap_or_default();
-        let n0 = cal.len();
-        for (k, c) in rig.cams.iter().enumerate() {
-            if srif::rig::cam_str(k, "STATES").is_none() {
-                continue;
-            }
-            for (on, tok) in c.st.iter().zip(["r", "t", "i", "oc", "ro"]) {
-                let t = format!("{}{}", tok, k);
-                if *on && !cal.contains(&t) {
-                    cal += &format!(",{}", t);
-                }
-            }
-        }
-        if cal.len() != n0 {
-            std::env::set_var("CAL", &cal);
-            eprintln!("RIG: CAL={}", cal);
-        }
+    if attempt == 0 {
+        srif::rig::cal_tokens(&rig);
     }
     let mut g_in = Inertial::new(env("GRAVITY", 9.81));
     let d: Data;
@@ -169,7 +160,7 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
             c.traj.path = args[4].clone();
         }
     } else {
-        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest | srif smooth <records> <causal trajectory> <out>");
+        eprintln!("usage: brk real <tracks.txt> <observations|-> <out.txt> | brk sim <seed> <T> <N> <L> [near|mid|far] | brk selftest | srif smooth <records> <causal trajectory> <out> | srif bridge <tracks.txt> <trajectory> <out>");
         return 2;
     }
     let d = Arc::new(d);
@@ -260,9 +251,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     if let Err(c) = e.mr_setup() {
         return c;
     }
-    // (RTS=<file>, rts.rs) the records of the backward smoothing (the file is made again at every restart of the
-    // start, VIAT / VIASN)
-    if let Err(c) = e.rts_setup() {
+    // (RTS=<file>, rts.rs) the records of the backward smoothing (the file is made again at every restart; a restart
+    // after a divergence or a loss keeps the ended segment's records first, `rts_end_segment`)
+    if let Err(c) = e.rts_setup(attempt == 0) {
         return c;
     }
     let mut spin_log = srif::histsim::SpinLog::new(spin_truth.as_ref());
@@ -281,7 +272,8 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         let vals: Vec<&str> = (0..e.w.n_cal).filter(|a| e.w.x.value(*a).is_some()).map(|a| nm[a].as_str()).collect();
         let _ = writeln!(sl, "# t th0(3) ta0(3) th1(3) ta1(3) ba(3) bg(3) | {} | sd: {}", vals.join(" "), nm.join(" "));
     }
-    // ---- hook of the photometric front end
+    // ---- hook of the photometric front end (OBSLOG: continued from what the restarts that kept a segment left)
+    e.ph.obs_base = c.obs_keep;
     if mode == "real" && !photo::photo_setup(&mut e, &stamp) {
         return 1;
     }
@@ -451,6 +443,11 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
             if !(v <= dc.v) || !finite {
                 if c.traj.restarts < dc.k && i + 1 < t_frames {
                     c.traj.diverge(i, stamp[i], v, finite);
+                    let k = c.traj.seg() - 1;
+                    e.rts_end_segment(k, &c.traj.segs[k].xf);
+                    if let Some(n) = photo::obs_log_cut(&mut e, c.traj.segs[k].last.map(|x| x.0 as i32)) {
+                        c.obs_keep = n;
+                    }
                     std::env::remove_var("VIACARRY");
                     c.origin = usize::MAX;
                     c.sn_n = 0;
@@ -530,6 +527,11 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                         d.low0 = srif::restart::trk_pts_low_start(pts_fr.make_contiguous(), d.w0, t_on, tc.pts_ok, tc.pts_look);
                     }
                     c.traj.lose(i, stamp[i], &d);
+                    let k = c.traj.seg() - 1;
+                    e.rts_end_segment(k, &c.traj.segs[k].xf);
+                    if let Some(n) = photo::obs_log_cut(&mut e, c.traj.segs[k].last.map(|x| x.0 as i32)) {
+                        c.obs_keep = n;
+                    }
                     std::env::remove_var("VIACARRY");
                     c.origin = usize::MAX;
                     c.sn_n = 0;
@@ -716,8 +718,10 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         None => srif::restart::End::Data,
     });
     // (RTS) the final record: the frames and keyrigs still present, the calibration (the file is flushed here: the
-    // process ends with `exit`, which runs no destructor)
-    e.rts_final();
+    // process ends with `exit`, which runs no destructor); after a restart that kept a segment, the last segment's
+    // map before it
+    let last = c.traj.seg();
+    e.rts_final(if last > 0 { Some((last, &c.traj.segs[last].xf)) } else { None });
     // (HEALTHLOG) flushed, one line
     srif::healthlog::done();
     if let Some(sl) = state_log.as_mut() {

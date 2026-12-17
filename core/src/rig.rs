@@ -401,6 +401,32 @@ pub fn any_cam_key() -> bool {
     std::env::vars().any(|(k, _)| k.starts_with("CAM") && k.as_bytes().get(3).is_some_and(|c| c.is_ascii_digit()) && k.contains('_'))
 }
 
+/// (once per process, before the calibration is set up) with a rig file or a CAM<k>_* key: the rig's line is printed and
+/// the states the rig asks for (CAM<k>_STATES) go into CAL as tokens
+pub fn cal_tokens(rig: &Rig) {
+    if !(rig.from_file.is_some() || any_cam_key()) {
+        return;
+    }
+    eprintln!("{}", rig.describe());
+    let mut cal = env_str("CAL").unwrap_or_default();
+    let n0 = cal.len();
+    for (k, c) in rig.cams.iter().enumerate() {
+        if cam_str(k, "STATES").is_none() {
+            continue;
+        }
+        for (on, tok) in c.st.iter().zip(["r", "t", "i", "oc", "ro"]) {
+            let t = format!("{}{}", tok, k);
+            if *on && !cal.contains(&t) {
+                cal += &format!(",{}", t);
+            }
+        }
+    }
+    if cal.len() != n0 {
+        std::env::set_var("CAL", &cal);
+        eprintln!("RIG: CAL={}", cal);
+    }
+}
+
 /// CAL tokens of the time offset of camera k: `oc<k>`, and `tc` (RGB=1: camera 2)
 pub fn cal_tok_offset(s: &str, k: usize) -> bool {
     s.contains(&format!("oc{}", k)) || (k == 2 && s.contains("tc"))

@@ -49,6 +49,7 @@ Command line (the run scripts call `real`):
     srif dump <tracks.txt> <observations> <out tracks.txt>
     srif selftest
     srif smooth <records> <causal trajectory> <out> [<cal>]  # backward smoothing of a run made with RTS=<records>
+    srif bridge <tracks.txt> <trajectory> <out>               # the gaps of a run of several segments bridged (srif/bridge.sh)
 
 Threads: `OMP_NUM_THREADS` (the rayon pool). Results do not depend on the number of threads (fixed chunks, fixed
 summation order). The run's log (stderr) ends with the counters, the calibration states with their sigmas, and "time
@@ -109,7 +110,7 @@ default above).
 | `RGBDIAG=1` | 0 | one log line: the RGB residuals of the newest frames by motion blur (no effect on the estimate) |
 | **front end** | | |
 | `PHOTO` | 0 | 1: photometric points next to the corner tracks (run.sh: 1); 2: instead of them |
-| `OBSLOG=<file>` | - | the observation log (every observation of every frame; replayable) |
+| `OBSLOG=<file>` | - | the observation log (every observation of every frame; replayable); across a restart that keeps a segment it goes on, the lines of the frames after the segment's last kept frame cut off (section "Restart after a divergence") |
 | `PHCANDCORN=1` | 0 | the new-point candidate of a cell: among its pixels above the gradient threshold, the one of largest corner response (smaller eigenvalue of the structure tensor over the template's window, `PHR`) instead of the strongest gradient; refused with the GPU front end |
 | `SEMMASK=<file>` | - (off) | semantic label maps (a low-resolution map of class ids per frame and camera, written by a separate tool; format in `photo/sem.rs` and section "Photometric front end"): at a frame within 5 ms of a record of camera c, every point observed by c in a cell of a killed class is dropped, with or without rows (its observations leave all frames of the window, it is never observed again, the front end forgets its track, a point kept for re-acquisition or held by a keyrig is removed), before the frame's solve; the new-point candidates of that frame and camera in killed cells are refused. One line at the start, one at the end (`SEMMASK: records read ..., frames matched ..., points dropped with rows / without rows by class, candidates refused`). An unreadable file or bad header stops the run. Needs `PHOTO` and `PHCAL`; refused with the GPU front end |
 | `SEMKILL=<list>` | 1,2,3 | (`SEMMASK`) the killed class ids, comma-separated: 0 other, 1 sky, 2 person, 3 animal, 4 vehicle, 5 vegetation, 6 water (an unknown id in the file counts as 0). Without `SEMMASK` this and the other switches of the rule (`SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`, `SEMDELAY`, `SEMSTART`) have no effect, and one start line says the rule is inactive (the Aria profile sets them; the label maps come from `SRIF_SEM`, see the top-level README) |
@@ -159,8 +160,14 @@ default above).
 | **lifted points** | | |
 | `LIFT`, `FEJ`, `LROW`, `RELIN`, `GAUGE`, `ONECAM` | 0, 0, ... | lifted points and where their Jacobians are taken; gauge diagnostics; one camera only |
 | **backward smoothing** | | |
-| `RTS=<file>` | - | records for the backward smoothing: at every frame or keyrig that leaves, its conditional given what remains, from the solve's normal equations (section "Backward smoothing"); the estimate is unchanged; not with `LIFT` or `GPU=1` |
+| `RTS=<file>` | - | records for the backward smoothing: at every frame or keyrig that leaves, its conditional given what remains, from the solve's normal equations (section "Backward smoothing"); with restarts that keep a segment, the records of each ended segment k in `<file>.seg<k>`; the estimate is unchanged; not with `LIFT` or `GPU=1` |
 | `RTSCAL` | 0 | (`srif smooth`) the calibration: 0 held at its value of each record; 1 carried back as its final value; 2 smoothed with its walk, the safe start's hold and opening carried through unchanged; 3 smoothed with its walk everywhere as recorded |
+| **bridging** (`srif bridge`, section "Bridging the gaps of a run") | | |
+| `BRGCDELAY`, `BRGBBACK` | 15 s, 0 s | the far end c: this long after the next segment's first pose; the near end b: this long before the previous segment's last kept pose |
+| `BRGDROP`, `BRGDROPLEN` | auto, 120 s | segments left out: `auto` (inner segments shorter than `BRGDROPLEN`), `none`, or a list of indices `i,j` |
+| `BRGCAL`, `BRGCALTAB`, `BRGCALCOL` | interp, -, c | the inertial calibration states across a gap: `interp` (linear in time between b and c), `hold` (b's values), `off`; the calibration table of `srif smooth` they are read from (none: as `off`, with a warning); its causal (`c`) or smoothed (`s`) column |
+| `BRGITER`, `BRGMAXIT`, `BRGTOL` | 20, 20, 1e-4 m | the iterate written (1: the single linearized pass); the most iterations; the largest position change that ends them (single precision: 1e-3 m) |
+| `BRGSEG` | `<trajectory>.seg` | the segment file |
 | **computation** | | |
 | `GPU=1`, `GPUSTAGES`, `GPURES`, `GPUMIX`, `PHPRE` | 0 | (feature `cuda`) the front end, solve and slide on the device |
 | `SIMD=0`, `ROWCHUNKS=0`, `ELIMSEQ=1` | on | the scalar forms of the vector paths; one factorization of a stack of rows; sequential elimination (other rounding) |
@@ -195,6 +202,7 @@ rule is held back at smeared frames (never the first keyframe or a matcher query
 | `pls.rs`, `rs.rs`, `timing.rs`, `rig.rs` | parasitic-light row time; the motion table around a frame's stamp; the observation time of every camera; the rig |
 | `hist.rs`, `histsim.rs`, `mr.rs` | historical keyrigs and their simulation; matcher rigs |
 | `rts.rs`, `smooth.rs` | backward smoothing: the records (`RTS`); the backward pass (`srif smooth`) |
+| `bridge.rs` | the gaps of a run of several segments bridged with the inertial model, the segments joined (`srif bridge`) |
 | `pre/` | the RC pre-integrator (vendored, `pre/CHANGES.md`) and its factor |
 | `lift.rs`, `gauge.rs` | lifted points; gauge diagnostics |
 | `sim.rs`, `rng.rs`, `selftest.rs` | simulation; the C++'s random generator; selftest |
@@ -414,8 +422,15 @@ estimator, alignment, grace time and `VIASN` window, at most `DIVK` (50) times. 
 the trajectory by a rotation about the vertical and a translation: its first pose at the position of the pose at h
 (the motion in the gap is unknown), its heading that of the attitude at h carried over the gap by the gyroscope
 (less the bias at h). Log lines `DIV: ...`; the file `<trajectory>.seg` lists the start and the segments (first and
-last pose, yaw and translation, tilt disagreement at the splice, poses kept and removed, end, gap). `STATELOG`,
-`FRAMETIMES` and `RTS` are made again at every restart and cover the last segment only.
+last pose, yaw and translation, tilt disagreement at the splice, poses kept and removed, end, gap). `STATELOG` and
+`FRAMETIMES` are made again at every restart and cover the last segment only. `RTS` keeps the records of every
+ended segment (section "Backward smoothing"). `OBSLOG` goes on across a restart that keeps a segment: the lines of
+the frames after h (up to the frame of the restart) are cut off, and the next segment continues the file; what a
+discarded start of a later segment wrote is cut off as well (a discarded start of the first segment makes the file
+again, as before). It ends with the observations of every frame of every segment in increasing frame order, each
+frame once; the frames a segment processes before its first pose (the start's alignment) keep their lines, as in a
+run of one segment. `HEALTHLOG`, `GATELOG` and `LPALOG` are opened once per process and log every attempt
+(`HEALTHLOG` marks each restart with a comment line).
 
 Both speed tests (`VIASN`, `DIVV`) assume a walking carrier, whose healthy filter speed stays well below the
 thresholds; they are not suited to a platform that moves fast (a vehicle), where the thresholds would have to be
@@ -638,14 +653,90 @@ through that phase, the other columns of such a record given it). A calibration 
 the calibration back unchanged (counted). The output has the causal trajectory's lines and format: the smoothed state
 where a frame has a record with a conditional (or is in the window at the end), the causal line otherwise (the frames
 before the start, a frame that left without a solve of the newest frame); the counts go to stderr; the optional
-table has per calibration record the causal and the smoothed entry of every column. Approximate by design: what
+table has per calibration record the causal and the smoothed entry of every column.
+
+Runs of several segments (restarts after a divergence or a loss of tracking, `<trajectory>.seg` with more than one
+segment): such a restart keeps the ended segment k's records as `<file>.seg<k>` with the map of the segment's world
+into the trajectory's frame at full precision (the segment file prints it rounded), and the next segment writes
+`<file>` anew (files `<file>.seg<k>` of an earlier run are removed when the run starts). `srif smooth` then smooths
+each segment with its own records (`<records>.seg<k>`, `<records>` for the last) and maps its smoothed states into
+the trajectory's frame by that map before writing them, on the lines of the segment's time range only. An ended
+segment has no final record, and its records go on past its last kept frame h up to the frame of the declaration:
+its pass is cut at the record with which h left the window or was adopted as a keyrig, every record after it is
+ignored, and the pass starts there as if the run had ended at that record's solve (h takes its stored state plus
+`e0`, every variable of the record's R its stored value, which also becomes the smoothed state of a frame of R whose
+time is known from the file). When h's record has no conditional or is missing, the pass starts from the frame record
+with a conditional of the latest frame before h (stderr says so). `RTSCAL` 1 to 3 take the calibration of the cut
+record as the final one; the optional table has a part per segment (`# segment k`; `srif bridge` reads the inertial
+calibration states across the gaps from it, section "Bridging the gaps of a run"). A missing `<records>.seg<k>`
+leaves that segment causal. A run of one segment writes the same records and gives the same output as before; the
+records of a run of several segments carry a record kind (6, the map) that earlier binaries do not read. Approximate by design: what
 later frames say about a frame only through points that outlive it, or through the latents, is lost (both are
 marginalized in its record; the points of keyrigs are covered, the keyrigs are variables); no covariance. File format
 (version 2): `rts.rs` (about 8 bytes x 15 x the columns of the solve per frame, and 8 bytes x the calibration columns
 x the dense columns per calibration step). Design: `consider_rts_design.md` (estimator directory, `report/`, sections
 3 and 8). Not with lifted points or on the GPU. Unit tests in `rts.rs` and `smooth.rs` (the conditional against dense
 algebra; a linear chain against batch least squares, also with a random-walking parameter in the measurements:
-`RTSCAL=3` equals the batch solution).
+`RTSCAL=3` equals the batch solution; the pass of an ended segment, cut at a frame's record, equals the batch
+solution of what the filter knew at that record's solve).
+
+## Bridging the gaps of a run (`bridge.rs`, `srif bridge`)
+
+    srif bridge <tracks.txt> <trajectory> <out>
+    srif/bridge.sh <tag> <seq> [KEY=value ...]       # on <out dir>/<seq>_<tag>.txt in the environment of run.sh
+
+A run of several segments (`<trajectory>.seg`: restarts after a divergence or a loss of tracking, each segment in its
+own world placed by the restart's splice) is joined into one trajectory in one world: every gap is bridged with the
+inertial samples alone, conditioned exactly on both ends, and the next segment (with all later ones) is rotated about
+the vertical and translated onto the bridge's end. The causal trajectory and the smoothed one of `srif smooth` both
+work (the smoothed one has the same `.seg`).
+
+**The model is the filter's.** The setup is the one of `srif real` (`io::load_rig`, `timing::setup`, `calx::load_raw`,
+`cal::setup`) from the same environment, without images and label maps: the inertial samples of every frame interval
+and their time convention (the tracks file, or the raw samples cut at the time offsets with `IMURAW`), the noise
+densities (the tracks file's `N` line times `NOISE`, `NA`, `NG`), the bias walks `BAW`, `BGW`, gravity `GRAVITY`, the
+Earth's rate `EARTH*`, the pre-integrator `PREINT`; every frame interval is integrated by `nav::predict` and
+`nav::transition` with the samples compensated by the calibration (`Win::imu_c`). `srif/bridge.sh` gives the bridge the
+environment that `run.sh` gives the run (it runs `run.sh` itself, with `tools/bridge_bin.sh` in place of the estimator
+binary, the evaluation off and a temporary output directory); give it the run's own arguments. The
+log (`<out>.log` with bridge.sh) prints the inertial settings, to be checked against the run's log. Output keys of the
+run (`OBSLOG`, `HEALTHLOG`, `RTS`, the other `*LOG` keys) are ignored: no file of the run is written.
+
+**One bridge.** b is the previous segment's last kept pose h, or `BRGBBACK` seconds before it; c is `BRGCDELAY`
+seconds after the next segment's first pose c0 (at most 1 s before its end). Frames 0 .. N: b, the frames between (the
+previous segment's lines after b, the recording's frames of the gap, the next segment's lines up to c), c. Known
+exactly: the full state at b; at c, from the next segment's state in its own world, what does not depend on that
+world: the velocity in the body frame (3), the direction of gravity in the body frame (2: its components along two
+directions orthogonal to it), the two biases (6), 11 conditions; no prior at either end. The estimate is the most
+probable trajectory given the samples, the noise densities and the bias walks: an iterated smoother. At the current
+trajectory xh (first: predicted forward from b), per interval f_k = predict(xh_k) with its covariance Q_k, Phi_k the
+transition at xh_k, d_k = xh_{k+1} [-] f_k; forward m_{k+1} = Phi_k m_k - d_k, P_{k+1} = Phi_k P_k Phi_k' + Q_k from
+m_0 = 0, P_0 = 0; at N r = z - h(xh_N) - H m_N, S = H P_N H', lambda_N = H' S^-1 r; backward lambda_k = Phi_k'
+lambda_{k+1}, delta_k = m_k + P_k lambda_k, xh_k <- xh_k [+] delta_k. P is never inverted; the smoother's algebra is in
+double. The iterations stop when the largest position change is below `BRGTOL`, at most `BRGMAXIT`; `BRGITER=1`
+writes the first iterate (the single linearized pass), the iterations still run for the comparison. At the first
+iterate, chi2 = r' S^-1 r (11 degrees of freedom) tests the two ends against each other. The placement's covariance is
+the posterior at c, P_N - P_N H' S^-1 H P_N, projected on the position and the heading (rotation about the vertical).
+
+**Calibration across the gap** (`BRGCAL`). The inertial calibration states of the run (`CAL` tokens `gm`, `am`, `td`,
+`ta` and the further RC fields) are read from the table of `srif smooth` (`BRGCALTAB`; the part of the segment of b and
+of the segment of c, the last row at or before the time; `BRGCALCOL=s` the smoothed column), and every frame interval
+uses them at its middle: interpolated linearly in time between b and c (`interp`), b's values (`hold`), or none
+(`off`). Without a table, or when the table has no values for an end, the gap is bridged with `off` (a warning; the
+`.brg` says `off!`). The values used at b and c are printed. `CALMEAN` is not supported.
+
+**Output.** `<out>`: one line per frame from the first pose to the last, the format of the trajectory (lines not
+changed are copied as they are): the segments' lines, moved; per gap the bridge-only lines (the bridge's state,
+0 observations, 0 points, 0 gated, the run time of h); the lines of the next segment between c0 and c, and with
+`BRGBBACK` the previous segment's lines after b, carry the bridge's state and keep their counts (replaced). Segments
+left out (`BRGDROP`) have no lines; a trajectory of one segment is copied. `<out>.brg`: one line per bridge, the
+columns in its header (the first 19 are: gap t_b t_c0 t_c line_first line_last n len_s disp_h disp_z yaw_deg sd_h
+sd_yaw_deg nis res_v res_g replaced dropped flag; `nis` is the chi2 above; then t_h, replaced_b, the iterations, the
+first iterate against the last, the placement's standard deviations and correlations, the tilt and velocity left at c
+after the move, the bias residuals, the calibration mode). Unit tests in `bridge.rs` (noise-free samples: the truth and
+the far world's heading and translation; noisy samples: the end conditions hold, the gap closer to the truth than the
+forward integration; one pass against the conditional mean by dense algebra; a gyroscope matrix changing across the
+gap: `interp` recovers the truth, `hold` does not; the table's reading).
 
 ## Single precision, GPU, `.vrs`
 

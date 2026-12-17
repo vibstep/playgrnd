@@ -25,7 +25,20 @@
 //! where a frame has a record with a conditional (or is in the final window), the causal line otherwise. The
 //! optional 4th argument: one line per calibration record (prev epoch, time, step; per calibration column the stored
 //! (causal) entry of `dense_delta` and the smoothed one; nan for a column not in the record).
-use crate::rts::{self, CalRecord, Final, Nav64, RVar, Rec, Record, KIND_ADOPT, KIND_KEYRIG, SUB_RELEASE, VK_CAL, VK_FRAME};
+//!
+//! A run of several segments (`<causal trajectory>.seg` with more than one segment line; rts.rs, restart.rs): each
+//! segment k is smoothed with its own records, `<records>.seg<k>` for an ended segment and `<records>` for the last,
+//! and its smoothed states are mapped into the trajectory's frame by the segment's map as the run applied it (the kind
+//! 6 record; `restart::Yaw::apply` in `Real`, so a state equal to the causal one gives the causal line) and written on
+//! the lines of the segment's time range (first to last kept pose) only. An ended segment's records go on past its
+//! last kept frame h up to the frame of the declaration and have no final record: its pass is cut (`run_cut`,
+//! `find_cut`) at the record with which h left the window or was adopted as a keyrig, the records after it are
+//! ignored, and the pass starts there as if the run had ended at that record's capture (`Smoother::seed`: every
+//! variable of its R at its stored value, h at `state [+] e0`). Without a conditional of h's own, it starts from the
+//! frame record with a conditional of the latest frame before h. RTSCAL 1 to 3 take the cut record's calibration as
+//! the final one (columns not in its R, the considered ones, are never used). A missing `<records>.seg<k>`, or one
+//! without the segment's map, leaves the segment causal. With one segment the pass and its output are as before.
+use crate::rts::{self, CalRecord, Final, Nav64, RVar, Rec, Record, SegXf, KIND_ADOPT, KIND_KEYRIG, SUB_RELEASE, VK_CAL, VK_FRAME};
 use std::collections::BTreeMap;
 
 /// a line of the calibration table: prev epoch, time, step, the columns, their stored and smoothed entries
@@ -76,6 +89,10 @@ pub struct Smoother {
     pub n_cal_flag_cols: usize,
     pub flagged: Vec<bool>,
     pub n_epoch_bad: usize,
+    /// (a run of several segments) the map of the segment's world into the trajectory's frame (kind 6 record)
+    pub xf: Option<SegXf>,
+    /// (an ended segment) starts from a cut record (`seed`)
+    pub n_seed: usize,
 }
 
 /// dr of the variables of R: frames and keyrigs their smoothed value minus the stored one (none: zero, counted in
@@ -85,8 +102,9 @@ fn dr_of(frames: &BTreeMap<i32, (Nav64, bool)>, keyrigs: &BTreeMap<i32, (Nav64, 
     for v in rvars {
         if v.kind == VK_CAL {
             for (q, &j) in v.comps.iter().enumerate() {
+                // (a column without a value: NaN in the start of an ended segment, `Smoother::seed`)
                 let d = match (cal.and_then(|c| c.get(j as usize)), v.vals.get(q)) {
-                    (Some(&c), Some(&s)) => c - s,
+                    (Some(&c), Some(&s)) if !c.is_nan() => c - s,
                     _ => 0.0,
                 };
                 dr.push(d);
@@ -147,6 +165,8 @@ impl Smoother {
             n_cal_flag_cols: 0,
             flagged: Vec::new(),
             n_epoch_bad: 0,
+            xf: None,
+            n_seed: 0,
         }
     }
     pub fn apply(&mut self, r: &Rec) {
@@ -155,7 +175,43 @@ impl Smoother {
             Rec::Frame(rec) => self.step(rec),
             Rec::Cal(c) => self.cal_step(c),
             Rec::Names(n) => self.names = n.clone(),
+            Rec::Xf(x) => self.xf = Some(*x),
         }
+    }
+    /// The start of the backward pass of an ended segment at its cut record `rec` (a frame record with a
+    /// conditional), as if the run had ended at the record's capture: every variable of its R takes the value stored
+    /// in the R list (frames, keyrigs, calibration entries: the role of the final record; a frame of R whose time is in
+    /// `times` gets that value as its smoothed state), then the record itself is applied with dr = 0 (its frame takes
+    /// `state [+] e0`). Calibration columns not in the R list (the considered ones, which no record conditions on) are
+    /// NaN.
+    pub fn seed(&mut self, rec: &Record, times: &BTreeMap<i32, f64>) {
+        self.n_seed += 1;
+        let ncal = rec.rvars.iter().filter(|v| v.kind == VK_CAL).flat_map(|v| v.comps.iter()).map(|&j| j as usize + 1).max().unwrap_or(0);
+        let mut cal = vec![f64::NAN; ncal];
+        for v in &rec.rvars {
+            match v.kind {
+                VK_CAL => {
+                    for (q, &j) in v.comps.iter().enumerate() {
+                        if let Some(&x) = v.vals.get(q) {
+                            cal[j as usize] = x;
+                        }
+                    }
+                }
+                VK_FRAME => {
+                    self.frames.insert(v.id, (v.nav, true));
+                    if let Some(&t) = times.get(&v.id) {
+                        self.out.insert(v.id, (t, v.nav));
+                    }
+                }
+                _ => {
+                    self.keyrigs.insert(v.id, (v.nav, true));
+                }
+            }
+        }
+        self.cal = cal.clone();
+        self.calv = cal;
+        self.cal_lo = None;
+        self.step(rec);
     }
     fn start(&mut self, f: &Final) {
         self.n_final += 1;
@@ -337,6 +393,359 @@ fn cal_table(sm: &Smoother) -> String {
     o
 }
 
+// ---- runs of several segments
+
+/// what the backward pass of an ended segment needs of a record before reading it in full
+#[derive(Clone, Copy, Debug)]
+pub struct Head {
+    pub kind: u32,
+    pub id: i32,
+    pub t: f64,
+    pub valid: bool,
+    pub epoch: i32,
+}
+/// where the backward pass of an ended segment starts
+#[derive(Clone, Copy, Debug)]
+pub struct Cut {
+    /// the cut record's position in the file (0: the first record) and its frame, time, epoch
+    pub pos: usize,
+    pub id: i32,
+    pub t: f64,
+    pub epoch: i32,
+    /// the record of frame h itself (false: h's record has no conditional or is missing, the last valid frame record
+    /// before h in time is taken)
+    pub own: bool,
+    /// h's record was found without a conditional
+    pub h_invalid: bool,
+    /// records after the cut, ignored
+    pub ignored: usize,
+}
+/// The cut of an ended segment whose last kept frame h has time `t_h` (matched as the trajectory prints a time, 12
+/// digits): the record with which h left the window or was adopted as a keyrig (`heads` in file order) when it has a
+/// conditional; else the frame record with a conditional of the latest frame before h. None: no such record.
+pub fn find_cut(heads: &[Head], t_h: f64) -> Option<Cut> {
+    let key = crate::fmt::g(t_h, 12);
+    let leaves = |h: &Head| h.kind == rts::KIND_LEAVE || h.kind == KIND_ADOPT;
+    let own = heads.iter().rposition(|h| leaves(h) && crate::fmt::g(h.t, 12) == key);
+    let (pos, is_own) = match own {
+        Some(p) if heads[p].valid => (p, true),
+        _ => {
+            let mut best: Option<usize> = None;
+            for (p, h) in heads.iter().enumerate() {
+                if leaves(h) && h.valid && h.t < t_h && best.map_or(true, |b| h.t >= heads[b].t) {
+                    best = Some(p);
+                }
+            }
+            (best?, false)
+        }
+    };
+    let h = heads[pos];
+    Some(Cut { pos, id: h.id, t: h.t, epoch: h.epoch, own: is_own, h_invalid: own.is_some() && !is_own, ignored: heads.len() - 1 - pos })
+}
+/// The backward pass of an ended segment over its record file `r`: an index pass (the records' heads, the frame times,
+/// the segment's map), the cut (`find_cut`), then the records from the cut back to the first, the cut record by
+/// `Smoother::seed`, every record after it ignored. None for the cut: no record to start from (nothing smoothed).
+pub fn run_cut<R: std::io::Read + std::io::Seek>(r: &mut R, mode: u8, keep_cal: bool, t_h: f64) -> Result<(Smoother, Option<Cut>, usize), String> {
+    let mut heads: Vec<Head> = Vec::new();
+    let mut times: BTreeMap<i32, f64> = BTreeMap::new();
+    let mut xf: Option<SegXf> = None;
+    let n = rts::read_rev(r, |rec| match rec {
+        Rec::Frame(x) => {
+            times.entry(x.id).or_insert(x.t);
+            heads.push(Head { kind: x.kind, id: x.id, t: x.t, valid: x.valid, epoch: x.epoch });
+        }
+        Rec::Xf(x) => {
+            xf = Some(x);
+            heads.push(Head { kind: rts::KIND_XF, id: -1, t: f64::NAN, valid: false, epoch: -1 });
+        }
+        Rec::Final(f) => {
+            for &(id, t, _) in &f.frames {
+                times.entry(id).or_insert(t);
+            }
+            heads.push(Head { kind: rts::KIND_FINAL, id: -1, t: f64::NAN, valid: false, epoch: -1 });
+        }
+        Rec::Cal(c) => heads.push(Head { kind: rts::KIND_CAL, id: -1, t: c.t, valid: c.valid, epoch: c.prev }),
+        Rec::Names(_) => heads.push(Head { kind: rts::KIND_NAMES, id: -1, t: f64::NAN, valid: false, epoch: -1 }),
+    })?;
+    heads.reverse();
+    let mut sm = Smoother::new(mode);
+    sm.keep_cal = keep_cal;
+    sm.xf = xf;
+    let cut = match find_cut(&heads, t_h) {
+        Some(c) => c,
+        None => return Ok((sm, None, n)),
+    };
+    let mut j = 0usize;
+    r.seek(std::io::SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    rts::read_rev(r, |rec| {
+        let pos = n - 1 - j;
+        j += 1;
+        if pos > cut.pos {
+            return;
+        }
+        match (&rec, pos == cut.pos) {
+            (Rec::Frame(x), true) => sm.seed(x, &times),
+            (Rec::Xf(_), _) => {}
+            _ => sm.apply(&rec),
+        }
+    })?;
+    Ok((sm, Some(cut), n))
+}
+
+/// a segment line of `<trajectory>.seg`: index, first and last kept pose (frame, time as printed), yaw (deg) and
+/// translation as printed
+#[derive(Clone, Debug)]
+struct SegLine {
+    seg: usize,
+    first: Option<(i64, String)>,
+    last: Option<(i64, String)>,
+    yaw_deg: f64,
+    tau: [f64; 3],
+}
+/// the segment lines of the segment file (None: no file)
+fn read_seg_file(path: &str) -> Option<Result<Vec<SegLine>, String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let tok: Vec<&str> = line.split_whitespace().collect();
+        if tok.len() < 14 {
+            return Some(Err(format!("{}: a segment line of {} fields: {}", path, tok.len(), line)));
+        }
+        let pose = |f: &str, t: &str| -> Option<(i64, String)> { f.parse::<i64>().ok().map(|f| (f, t.to_string())) };
+        let num = |s: &str| s.parse::<f64>().unwrap_or(f64::NAN);
+        out.push(SegLine {
+            seg: match tok[0].parse() {
+                Ok(k) => k,
+                Err(_) => return Some(Err(format!("{}: segment index {}", path, tok[0]))),
+            },
+            first: pose(tok[1], tok[2]),
+            last: pose(tok[3], tok[4]),
+            yaw_deg: num(tok[5]),
+            tau: [num(tok[6]), num(tok[7]), num(tok[8])],
+        });
+    }
+    for (k, s) in out.iter().enumerate() {
+        if s.seg != k {
+            return Some(Err(format!("{}: segment {} on line {} of the segments", path, s.seg, k)));
+        }
+    }
+    Some(Ok(out))
+}
+
+/// one segment's smoothed states for the lines of its time range [t0, t1]
+struct SegOut {
+    t0: f64,
+    t1: f64,
+    by_t: BTreeMap<String, (f64, Nav64)>,
+    yaw: crate::restart::Yaw,
+    lines_sm: usize,
+    lines_causal: usize,
+}
+
+/// `srif smooth` on a run of several segments (`<causal trajectory>.seg` with more than one segment): every segment
+/// with its own records (`<records>.seg<k>` for the ended ones, `<records>` for the last), its smoothed states mapped
+/// into the trajectory's frame by the segment's map as the run applied it (kind 6 record)
+fn main_segments(args: &[String], mode: u8, segs: &[SegLine]) -> i32 {
+    let last = segs.len() - 1;
+    let keep_cal = args.len() > 5;
+    let mut outs: Vec<SegOut> = Vec::new();
+    let mut table = String::new();
+    let (mut tot_rec, mut tot_valid, mut tot_invalid, mut tot_missing) = (0usize, 0usize, 0usize, 0usize);
+    eprintln!("smooth: {} segments ({}.seg); RTSCAL {}", segs.len(), args[3], mode);
+    for s in segs {
+        let k = s.seg;
+        let (Some(first), Some(lastp)) = (s.first.clone(), s.last.clone()) else {
+            eprintln!("smooth: segment {}: no pose kept, nothing to smooth", k);
+            continue;
+        };
+        let (t0, t1) = (first.1.parse::<f64>().unwrap_or(f64::NAN), lastp.1.parse::<f64>().unwrap_or(f64::NAN));
+        let path = if k == last { args[2].clone() } else { rts::seg_file_name(&args[2], k) };
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("smooth: segment {}: cannot open {} ({}): the segment stays causal", k, path, e);
+                continue;
+            }
+        };
+        let res = if k == last {
+            let mut sm = Smoother::new(mode);
+            sm.keep_cal = keep_cal;
+            rts::read_rev(&mut f, |r| sm.apply(&r)).map(|n| (sm, None, n))
+        } else {
+            run_cut(&mut f, mode, keep_cal, t1)
+        };
+        let (sm, cut, nrec) = match res {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("smooth: segment {}: {}: {}: the segment stays causal", k, path, e);
+                continue;
+            }
+        };
+        // the segment's map: exactly as the run applied it (the segment file prints it rounded)
+        let yaw = match sm.xf {
+            Some(x) if x.seg as usize == k => {
+                let dpsi = x.psi.to_degrees() - s.yaw_deg;
+                let dtau = ((x.tau[0] - s.tau[0]).powi(2) + (x.tau[1] - s.tau[1]).powi(2) + (x.tau[2] - s.tau[2]).powi(2)).sqrt();
+                eprintln!(
+                    "smooth: segment {}: map {} (the segment file's rounded values differ by {} deg in yaw, {} m in translation)",
+                    k,
+                    if x.ident { "identity".to_string() } else { format!("yaw {} deg, translation {} {} {} m", crate::fmt::g(x.psi.to_degrees(), 17), crate::fmt::g(x.tau[0], 17), crate::fmt::g(x.tau[1], 17), crate::fmt::g(x.tau[2], 17)) },
+                    crate::fmt::g6(dpsi),
+                    crate::fmt::g6(dtau)
+                );
+                x.yaw()
+            }
+            Some(x) => {
+                eprintln!("smooth: segment {}: {} holds the map of segment {}: the segment stays causal", k, path, x.seg);
+                continue;
+            }
+            // (the first segment keeps its own world: no map needed)
+            None if k == 0 => crate::restart::Yaw::identity(),
+            None => {
+                eprintln!("smooth: segment {}: {} holds no map of the segment's world (records of an earlier binary?): the segment stays causal", k, path);
+                continue;
+            }
+        };
+        match (&cut, k == last) {
+            (_, true) => {
+                if sm.n_final == 0 {
+                    eprintln!("smooth: segment {}: {} has no final record (a run that did not end?): the variables still present at its end are taken as not moved", k, path);
+                }
+            }
+            (None, false) => {
+                eprintln!("smooth: segment {}: {} has no frame record with a conditional at or before its last kept frame {} (t {}): the segment stays causal", k, path, lastp.0, lastp.1);
+                continue;
+            }
+            (Some(c), false) => {
+                if c.own && i64::from(c.id) != lastp.0 {
+                    eprintln!("smooth: segment {}: the record at the time of the last kept frame is of frame {}, the segment file says {}", k, c.id, lastp.0);
+                }
+                if !c.own {
+                    eprintln!(
+                        "smooth: segment {}: the record of its last kept frame {} (t {}) {}: the pass starts from the last frame record with a conditional before it, frame {} (t {}); the frames in between keep their causal lines unless they were variables of that record",
+                        k,
+                        lastp.0,
+                        lastp.1,
+                        if c.h_invalid { "has no conditional" } else { "is missing" },
+                        c.id,
+                        crate::fmt::g(c.t, 12)
+                    );
+                }
+            }
+        }
+        if keep_cal {
+            table.push_str(&format!("# segment {}\n", k));
+            table.push_str(&cal_table(&sm));
+        }
+        let by_t: BTreeMap<String, (f64, Nav64)> = sm.out.values().map(|&(t, x)| (crate::fmt::g(t, 12), (t, x))).collect();
+        eprintln!(
+            "smooth: segment {}: {} records ({} with a conditional, {} without, final {}{}), variables without a smoothed value {}, smoothed states {}",
+            k,
+            nrec,
+            sm.n_valid,
+            sm.n_invalid,
+            sm.n_final,
+            match &cut {
+                Some(c) => format!(
+                    "; cut at the record of frame {} (t {}, epoch {}{}), {} records after it ignored",
+                    c.id,
+                    crate::fmt::g(c.t, 12),
+                    c.epoch,
+                    if c.own { ", the last kept frame" } else { "" },
+                    c.ignored
+                ),
+                None => String::new(),
+            },
+            sm.n_missing,
+            by_t.len()
+        );
+        tot_rec += nrec;
+        tot_valid += sm.n_valid;
+        tot_invalid += sm.n_invalid;
+        tot_missing += sm.n_missing;
+        outs.push(SegOut { t0, t1, by_t, yaw, lines_sm: 0, lines_causal: 0 });
+    }
+    let text = match std::fs::read_to_string(&args[3]) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("smooth: cannot read {}: {}", args[3], e);
+            return 1;
+        }
+    };
+    let mut o = String::with_capacity(text.len() + 1024);
+    let (mut n_sm, mut n_causal, mut n_outside) = (0usize, 0usize, 0usize);
+    for line in text.lines() {
+        let tok: Vec<&str> = line.split_whitespace().collect();
+        let tl = tok.first().and_then(|t0| t0.parse::<f64>().ok());
+        let seg = tl.and_then(|tl| outs.iter_mut().find(|s| s.t0 <= tl && tl <= s.t1));
+        let s = match (seg, tok.first()) {
+            (Some(sg), Some(t0)) => {
+                let l = sg.by_t.get(*t0).and_then(|&(t, x)| smoothed_line_xf(&tok, t, &x, &sg.yaw));
+                match l {
+                    Some(_) => sg.lines_sm += 1,
+                    None => sg.lines_causal += 1,
+                }
+                l
+            }
+            _ => {
+                n_outside += 1;
+                None
+            }
+        };
+        match s {
+            Some(l) => {
+                o.push_str(&l);
+                n_sm += 1;
+            }
+            None => {
+                o.push_str(line);
+                o.push('\n');
+                n_causal += 1;
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(&args[4], o) {
+        eprintln!("smooth: cannot write {}: {}", args[4], e);
+        return 1;
+    }
+    if keep_cal {
+        if let Err(e) = std::fs::write(&args[5], table) {
+            eprintln!("smooth: cannot write {}: {}", args[5], e);
+            return 1;
+        }
+    }
+    let per: Vec<String> = outs.iter().map(|s| format!("{}/{}", s.lines_sm, s.lines_causal)).collect();
+    eprintln!(
+        "smooth: {} records in {} files ({} with a conditional, {} without), variables without a smoothed value {}, RTSCAL {}; lines smoothed {}, causal {} (per segment smoothed/causal: {}; outside every segment {})",
+        tot_rec,
+        outs.len(),
+        tot_valid,
+        tot_invalid,
+        tot_missing,
+        mode,
+        n_sm,
+        n_causal,
+        per.join(" "),
+        n_outside
+    );
+    0
+}
+
+/// `smoothed_line` with the state mapped into the trajectory's frame first (`Yaw::apply` in `Real`, as the run)
+fn smoothed_line_xf(tok: &[&str], t: f64, x: &Nav64, yaw: &crate::restart::Yaw) -> Option<String> {
+    if tok.len() != 21 {
+        return None;
+    }
+    let nobs: usize = tok[17].parse().ok()?;
+    let npts: usize = tok[18].parse().ok()?;
+    let n_gate: i64 = tok[19].parse().ok()?;
+    let total: f64 = tok[20].parse().ok()?;
+    Some(crate::io::traj_line(t, &yaw.apply(&x.to_nav()), nobs, npts, n_gate, total))
+}
+
 /// `srif smooth <records> <causal trajectory> <out> [<calibration table>]`; RTSCAL=0 .. 3 (default 0)
 pub fn main(args: &[String]) -> i32 {
     if args.len() < 5 {
@@ -349,6 +758,15 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     }
     let mode = m as u8;
+    // (a run of several segments: each with its own records)
+    match read_seg_file(&format!("{}.seg", args[3])) {
+        Some(Ok(segs)) if segs.len() > 1 => return main_segments(args, mode, &segs),
+        Some(Err(e)) => {
+            eprintln!("smooth: {}", e);
+            return 1;
+        }
+        _ => {}
+    }
     let mut f = match std::fs::File::open(&args[2]) {
         Ok(f) => f,
         Err(e) => {
@@ -596,6 +1014,169 @@ mod tests {
                 assert_eq!(x.r, Matrix3::identity());
             }
         }
+    }
+
+    /// The chain of `chain_equals_batch` with the values of R in each record at the filter's estimate at the capture
+    /// (as in the estimator, where the capture is at the solve's final estimates; the left states stay away from the
+    /// solution): the record file, the batch solution of the first n states with the measurements of those states
+    /// only (`batch(n)`), and the filter's estimate of x_k at step k
+    struct CutChain {
+        file: Vec<u8>,
+        tn: usize,
+        batch: Box<dyn Fn(usize) -> DVector<f64>>,
+        filt: Vec<Vector3<f64>>,
+    }
+    fn cut_chain(invalid: Option<usize>) -> CutChain {
+        let mut s = 31u64;
+        let tn = 12usize;
+        let w = spd3(&mut s);
+        let q: Vec<Matrix3<f64>> = (0..tn).map(|_| spd3(&mut s)).collect();
+        let z: Vec<Vector3<f64>> = (0..tn).map(|k| v3(&mut s) + Vector3::new(0.3 * k as f64, 0.0, 0.0)).collect();
+        let lam0 = spd3(&mut s);
+        let m0 = v3(&mut s);
+        let xbar: Vec<Vector3<f64>> = (0..tn).map(|_| 2.0 * v3(&mut s)).collect();
+        let (wb, qb, zb) = (w, q.clone(), z.clone());
+        let batch = move |n: usize| -> DVector<f64> {
+            let nn = 3 * n;
+            let mut hb = DMatrix::<f64>::zeros(nn, nn);
+            let mut hv = DVector::<f64>::zeros(nn);
+            put(&mut hb, 0, 0, &lam0);
+            let l0m = -(lam0 * m0);
+            for i in 0..3 {
+                hv[i] += l0m[i];
+            }
+            for k in 0..n {
+                put(&mut hb, 3 * k, 3 * k, &qb[k]);
+                let qz = -(qb[k] * zb[k]);
+                for i in 0..3 {
+                    hv[3 * k + i] += qz[i];
+                }
+                if k > 0 {
+                    put(&mut hb, 3 * (k - 1), 3 * (k - 1), &wb);
+                    put(&mut hb, 3 * k, 3 * k, &wb);
+                    put(&mut hb, 3 * (k - 1), 3 * k, &(-wb));
+                    put(&mut hb, 3 * k, 3 * (k - 1), &(-wb));
+                }
+            }
+            hb.try_inverse().unwrap() * (-hv)
+        };
+        let mut file: Vec<u8> = Vec::new();
+        rts::write_header(&mut file).unwrap();
+        let mut lam = lam0 + q[0];
+        let mut eta = -(lam0 * m0) - q[0] * z[0];
+        let mut filt = vec![-(lam.try_inverse().unwrap() * eta)];
+        for k in 1..tn {
+            let mut h = DMatrix::<f64>::zeros(6, 6);
+            put(&mut h, 0, 0, &(lam + w));
+            put(&mut h, 0, 3, &(-w));
+            put(&mut h, 3, 0, &(-w));
+            put(&mut h, 3, 3, &(w + q[k]));
+            let hz = -(q[k] * z[k]);
+            let hh = DVector::from_iterator(6, (0..6).map(|i| if i < 3 { eta[i] } else { hz[i - 3] }));
+            // the estimate of x_k at this step (the minimum over both states)
+            let hee = Matrix3::from_fn(|i, j| h[(i, j)]);
+            let her = Matrix3::from_fn(|i, j| h[(i, 3 + j)]);
+            let hrr = Matrix3::from_fn(|i, j| h[(3 + i, 3 + j)]);
+            let hi = hee.try_inverse().unwrap();
+            let he = Vector3::new(hh[0], hh[1], hh[2]);
+            let lam_k = hrr - her.transpose() * hi * her;
+            let eta_k = hz - her.transpose() * hi * he;
+            let xk = -(lam_k.try_inverse().unwrap() * eta_k);
+            filt.push(xk);
+            let lin = DVector::from_iterator(6, (0..6).map(|i| if i < 3 { xbar[k - 1][i] } else { xk[i - 3] }));
+            let g = &h * &lin + &hh;
+            let (e0, sm) = conditional(&h, &g, &[0, 1, 2], &[3, 4, 5], &[]).unwrap();
+            let valid = invalid != Some(k - 1);
+            let rec = Record {
+                kind: KIND_LEAVE,
+                id: (k - 1) as i32,
+                epoch: k as i32,
+                t: 0.1 * (k - 1) as f64,
+                valid,
+                ecomps: vec![0, 1, 2],
+                state: at(&xbar[k - 1]),
+                e0: if valid { e0.iter().copied().collect() } else { vec![] },
+                rvars: if valid { vec![RVar { kind: VK_FRAME, id: k as i32, comps: vec![0, 1, 2], nav: at(&xk), vals: vec![] }] } else { vec![] },
+                s: if valid { srow(&sm) } else { vec![] },
+            };
+            rts::write_rec(&mut file, KIND_LEAVE, &rec.encode()).unwrap();
+            lam = lam_k;
+            eta = eta_k;
+        }
+        let fin = Final { frames: vec![((tn - 1) as i32, 0.1 * (tn - 1) as f64, at(&filt[tn - 1]))], keyrigs: vec![], cal: vec![] };
+        rts::write_rec(&mut file, rts::KIND_FINAL, &fin.encode()).unwrap();
+        CutChain { file, tn, batch: Box::new(batch), filt }
+    }
+    /// An ended segment: the pass cut at the record of frame m (made at the capture of step m + 1) equals the batch
+    /// least-squares solution of the problem the filter knew at that capture (states and measurements 0 .. m + 1), and
+    /// equals, bit for bit, the existing pass over the records up to it closed by a final record of the values at that
+    /// capture; the records after the cut are ignored. Then the fallbacks: frame m's record without a conditional,
+    /// and a time of h without a record of its own, both start from the frame record of the frame before.
+    #[test]
+    fn cut_equals_batch_at_capture() {
+        let ch = cut_chain(None);
+        let tn = ch.tn;
+        for m in [0usize, 4, 7, tn - 2] {
+            let (sm, cut, n) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, 0.1 * m as f64).unwrap();
+            assert_eq!(n, tn);
+            let cut = cut.unwrap();
+            assert_eq!((cut.id, cut.epoch, cut.own, cut.h_invalid, cut.ignored), (m as i32, (m + 1) as i32, true, false, tn - 1 - m));
+            assert_eq!((sm.n_valid, sm.n_invalid, sm.n_missing, sm.n_final, sm.n_seed), (m + 1, 0, 0, 0, 1));
+            let xb = (ch.batch)(m + 2);
+            // the states 0 .. m smoothed, m + 1 its value at the capture (in the out map: its time is in the file)
+            assert_eq!(sm.out.len(), m + 2);
+            for k in 0..=m + 1 {
+                let x = sm.out[&(k as i32)].1;
+                for i in 0..3 {
+                    let b = xb[3 * k + i];
+                    assert!((x.p[i] - b).abs() < 1e-6 * (1.0 + b.abs()), "cut {} state {} component {}: smoothed {} batch {}", m, k, i, x.p[i], b);
+                }
+            }
+            // the existing pass over the records up to the cut and a final record of the values at the capture
+            let mut part: Vec<u8> = Vec::new();
+            let mut pos = 0usize;
+            rts::write_header(&mut part).unwrap();
+            let mut recs: Vec<Record> = Vec::new();
+            rts::read_rev(&mut std::io::Cursor::new(ch.file.clone()), |r| {
+                if let Rec::Frame(x) = r {
+                    recs.push(x);
+                }
+            })
+            .unwrap();
+            recs.reverse();
+            for r in recs.iter().filter(|r| r.id as usize <= m) {
+                rts::write_rec(&mut part, KIND_LEAVE, &r.encode()).unwrap();
+                pos += 1;
+            }
+            assert_eq!(pos, m + 1);
+            let fin = Final { frames: vec![((m + 1) as i32, 0.1 * (m + 1) as f64, at(&ch.filt[m + 1]))], keyrigs: vec![], cal: vec![] };
+            rts::write_rec(&mut part, rts::KIND_FINAL, &fin.encode()).unwrap();
+            let mut sf = Smoother::new(0);
+            rts::read_rev(&mut std::io::Cursor::new(part), |r| sf.apply(&r)).unwrap();
+            assert_eq!(sf.out.len(), sm.out.len());
+            for (id, (t, x)) in &sf.out {
+                let (t2, y) = sm.out[id];
+                assert_eq!((*t, x.p, x.r, x.v), (t2, y.p, y.r, y.v), "cut {} state {}", m, id);
+            }
+        }
+        // frame 5's record without a conditional: the pass starts from frame 4's record (its capture: step 5)
+        let ch = cut_chain(Some(5));
+        let (sm, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, 0.5).unwrap();
+        let cut = cut.unwrap();
+        assert_eq!((cut.id, cut.own, cut.h_invalid, cut.ignored), (4, false, true, tn - 1 - 4));
+        let xb = (ch.batch)(6);
+        for k in 0..=5 {
+            let x = sm.out[&(k as i32)].1;
+            assert!((x.p - Vector3::new(xb[3 * k], xb[3 * k + 1], xb[3 * k + 2])).amax() < 1e-6 * (1.0 + xb.amax()), "fallback state {}", k);
+        }
+        // no record at the time of h (between frames 6 and 7): the record of frame 6
+        let ch = cut_chain(None);
+        let (_, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, 0.65).unwrap();
+        let cut = cut.unwrap();
+        assert_eq!((cut.id, cut.own, cut.h_invalid), (6, false, false));
+        // nothing at or before h: no cut
+        let (_, cut, _) = run_cut(&mut std::io::Cursor::new(ch.file.clone()), 0, false, -1.0).unwrap();
+        assert!(cut.is_none());
     }
 
     /// what the forward pass of `cal_chain` leaves: the record file, the batch solution ([c_0 .. c_T-1 | x_0 ..

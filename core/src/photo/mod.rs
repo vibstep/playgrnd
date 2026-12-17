@@ -456,6 +456,11 @@ pub struct Photo {
     /// points found again in the newest frame (kind 2 in the log)
     pub(crate) re_now: BTreeSet<i32>,
     pub(crate) obs_log: Option<std::io::BufWriter<std::fs::File>>,
+    /// (OBSLOG) the file, and the length it is cut back to and continued from (main.rs, before `photo_setup`: 0 in
+    /// the first segment of a run, the file is made again as before; after a restart that kept a segment, the length
+    /// `obs_log_cut` left)
+    pub(crate) obs_path: String,
+    pub obs_base: u64,
     /// the writer thread of the observation log (started at the first frame with observations): the lines are
     /// formatted there (the projections to pixels and the printing cost about 1 ms per frame)
     pub(crate) obs_thr: Option<ObsLogThread>,
@@ -669,7 +674,24 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     ph.mode = env("PHOTO", 0.0) as i32;
     ph.pre_id = -1;
     if let Some(p) = env_str("OBSLOG") {
-        ph.obs_log = std::fs::File::create(p).ok().map(std::io::BufWriter::new);
+        ph.obs_log = if ph.obs_base == 0 {
+            std::fs::File::create(&p).ok().map(std::io::BufWriter::new)
+        } else {
+            // (a segment after a restart that kept the one before: the log continues from what that restart kept;
+            // what a discarded start of this segment wrote is cut off)
+            use std::io::Seek;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .and_then(|mut f| {
+                    f.set_len(ph.obs_base)?;
+                    f.seek(std::io::SeekFrom::Start(ph.obs_base))?;
+                    Ok(f)
+                })
+                .ok()
+                .map(std::io::BufWriter::new)
+        };
+        ph.obs_path = p;
     }
     let o = &mut ph.o;
     o.sky_el = env("SKYEL", -100.0);
@@ -1137,7 +1159,7 @@ pub fn photo_after(e: &mut Brk) {
         if let Some(log) = ph.obs_log.take() {
             // (the full-size models of the cameras 2 ..: the front end's, else (front end off: a replay) the calibration file's)
             let kbf: Vec<Kb> = (0..crate::MAXCAM).map(|c| if c < ph.kbf.len() && ph.kbf[c].fx > 0.0 { ph.kbf[c] } else { w.tm.c[c].kb.unwrap_or_default() }).collect();
-            ph.obs_thr = Some(ObsLogThread::start(log, ph.kb, kbf, w.cam));
+            ph.obs_thr = Some(ObsLogThread::start(log, ph.obs_base, ph.kb, kbf, w.cam));
         }
     }
     let mut lines: Vec<(i32, usize, V2, u8)> = Vec::with_capacity(h.obs.len());
@@ -1170,17 +1192,38 @@ pub fn photo_after(e: &mut Brk) {
     }
 }
 
+/// a writer that counts the bytes it passes on
+struct Counted<W: Write> {
+    w: W,
+    n: u64,
+}
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let k = self.w.write(b)?;
+        self.n += k as u64;
+        Ok(k)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.flush()
+    }
+}
 /// The observation log written by a thread of its own: per frame the observations (id, camera, measured whitened
-/// coordinates, kind) are sent; the thread projects them to pixels and prints the lines, in the order received
+/// coordinates, kind) are sent; the thread projects them to pixels and prints the lines, in the order received. It
+/// returns the file offset at which each frame's lines begin (for `obs_log_cut`).
 pub(crate) struct ObsLogThread {
     tx: Option<std::sync::mpsc::Sender<(i32, Vec<(i32, usize, V2, u8)>)>>,
-    h: Option<std::thread::JoinHandle<()>>,
+    h: Option<std::thread::JoinHandle<Vec<(i32, u64)>>>,
+    /// (after `finish`) the frames and the offsets their lines begin at
+    marks: Vec<(i32, u64)>,
 }
 impl ObsLogThread {
-    fn start(mut log: std::io::BufWriter<std::fs::File>, kb: [Kb; 2], kbf: Vec<Kb>, cam: crate::cam::Camera) -> ObsLogThread {
+    fn start(log: std::io::BufWriter<std::fs::File>, base: u64, kb: [Kb; 2], kbf: Vec<Kb>, cam: crate::cam::Camera) -> ObsLogThread {
         let (tx, rx) = std::sync::mpsc::channel::<(i32, Vec<(i32, usize, V2, u8)>)>();
         let h = std::thread::spawn(move || {
+            let mut log = Counted { w: log, n: base };
+            let mut marks: Vec<(i32, u64)> = Vec::new();
             for (fid, v) in rx {
+                marks.push((fid, log.n));
                 for (id, c, z, kind) in v {
                     // (an auxiliary camera: pixels of its image at full size; the same format for every camera index)
                     let (px, ok) = if c < 2 { kb[c].proj(&cam.unproject(&z)) } else if c < kbf.len() && kbf[c].fx > 0.0 { kbf[c].proj(&cam.unproject(&z)) } else { (V2::zeros(), false) };
@@ -1190,8 +1233,9 @@ impl ObsLogThread {
                 }
             }
             let _ = log.flush();
+            marks
         });
-        ObsLogThread { tx: Some(tx), h: Some(h) }
+        ObsLogThread { tx: Some(tx), h: Some(h), marks: Vec::new() }
     }
     fn send(&self, fid: i32, v: Vec<(i32, usize, V2, u8)>) {
         if let Some(tx) = self.tx.as_ref() {
@@ -1202,7 +1246,46 @@ impl ObsLogThread {
     fn finish(&mut self) {
         self.tx = None;
         if let Some(h) = self.h.take() {
-            let _ = h.join();
+            if let Ok(m) = h.join() {
+                self.marks = m;
+            }
+        }
+    }
+}
+
+/// HOOK (main, a restart after a divergence or a loss of tracking that keeps the ended segment, OBSLOG): the log is
+/// completed and cut back to the end of frame `h`, the segment's last kept frame (None: no pose kept, every line of
+/// this start is cut); the lines of the frames after it (up to the declaration) go. Returns the length left, from
+/// which the next segment continues the log (`obs_base`); None without OBSLOG.
+pub fn obs_log_cut(e: &mut Brk, h: Option<i32>) -> Option<u64> {
+    let ph = &mut e.ph;
+    // (not a regular file, e.g. /dev/null: made again at every start, as before)
+    if ph.obs_path.is_empty() || !std::fs::metadata(&ph.obs_path).map_or(false, |m| m.is_file()) {
+        return None;
+    }
+    if let Some(mut log) = ph.obs_log.take() {
+        // (the writer thread never started: nothing was written)
+        let _ = log.flush();
+    }
+    let marks = match ph.obs_thr.take() {
+        Some(mut t) => {
+            t.finish();
+            std::mem::take(&mut t.marks)
+        }
+        None => Vec::new(),
+    };
+    let len = match marks.iter().find(|m| h.map_or(true, |h| m.0 > h)) {
+        Some(&(_, off)) => off,
+        None => match std::fs::metadata(&ph.obs_path) {
+            Ok(m) => m.len(),
+            Err(_) => ph.obs_base,
+        },
+    };
+    match std::fs::OpenOptions::new().write(true).open(&ph.obs_path).and_then(|f| f.set_len(len)) {
+        Ok(()) => Some(len),
+        Err(err) => {
+            eprintln!("OBSLOG: cannot cut {} back to {} bytes: {}", ph.obs_path, len, err);
+            Some(len)
         }
     }
 }

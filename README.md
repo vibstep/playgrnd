@@ -8,16 +8,16 @@ This folder holds everything needed to build it, fetch a recording, run it and e
 
 ## Baselines
 
-This is baseline **n.3** (2026-12-06): n.2 with start fixes and a tracking-lost rule. Over n.2 the profile `aria`
-keeps the label-map rule away from the filter's start (`SEMSTART=20`), turns the start's safety net on (`VIASN=10`:
-a start whose speed runs away is discarded and tried again), keeps the elevation sky rule where a run has no label
-map (`RP_NEEDS_SEM`), and ends a segment when tracking is lost by the count of well-tracked points at a finite
-distance (`TRKPTS=10`). The estimator restarts and splices the new segment onto the trajectory, listing the segments
-in `<trajectory>.seg`; further restart rules (`DIVV`, `TRKLOST`) and a per-frame health log (`HEALTHLOG`) are
-switches, off by default.
+This is baseline **n.4** (2026-12-08): the filter of n.3 unchanged, with a backward-smoothed trajectory next to the
+instantaneous one for every run and the segments of a run that restarts joined into one trajectory. The smoothing
+(`RTS=<file>`, then `srif smooth`) now covers runs of several segments, and the observation log goes on across
+restarts. The new subcommand `srif bridge` (script `bridge.sh`) bridges every gap between segments with the
+inertial model alone, conditioned exactly on both ends, and moves the later segments onto the bridge's end.
 
 Earlier baselines:
 
+- n.3 (2026-12-06): start fixes in the Aria profile (`SEMSTART=20`, `VIASN=10`, the elevation sky rule kept without
+  label maps) and the tracking-lost rule `TRKPTS=10`; restarts with spliced segments.
 - n.2 (2026-12-05): the consolidated Aria profile: linear cross-blurred alignment, the elevation sky rule off, the
   label-map rule (maps from a file or computed live); the profile before kept as `aria_v2`.
 - n.1 (2026-11-28): the first version; its Aria profile (calibration states with their safe start, parasitic-light
@@ -264,6 +264,7 @@ needs no source tree; `RIGDIR=<dir>` reads `<dir>/<name>.rig` instead, `RIG=<pat
 | `tracks.sh` | the corner tracks of a recording |
 | `eval_tumvi.sh`, `eval_lamaria.sh` | the evaluations end to end |
 | `batch.sh`, `score.sh` | many runs from a jobs file; the official score |
+| `bridge.sh` | the segments of a run that restarted, joined (`srif bridge`, core/README.md) |
 | `build.sh`, `regress.sh`, `regress/` | build; the regression suite and its stored references |
 | `tools/` | `paths.sh` (settings), `memguard.sh`, `lamaria_score.py` (the scorer's wrapper), `sem_server.py` (the label-map server of `SEMLIVE`) |
 | `calib/tumvi_kb.txt` | TUM-VI camera calibration (Kannala-Brandt, both cameras; the dataset's 512 x 512 calibration) |

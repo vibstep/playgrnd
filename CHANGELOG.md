@@ -4,6 +4,33 @@ The baselines of the estimator, newest first. A baseline is a state of the estim
 (`profiles/aria.env`) with which full-length runs on LaMAria were made. Switches called "off" are in the binary but
 not in a profile. Every switch: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
 
+## n.4 (2026-12-08)
+
+The n.3 filter unchanged (same profile, same estimate). Each run has a backward-smoothed trajectory next to the
+instantaneous one, and the segments of a run that restarts are joined into one trajectory.
+
+- Backward smoothing across restarts: with `RTS=<file>`, a restart that keeps a segment writes that segment's
+  records to `<file>.seg<k>`, with the map of the segment's world into the trajectory's frame; `srif smooth` smooths
+  each segment with its own records (cut at the segment's last kept frame) and maps it into the trajectory's frame.
+  A run of one segment writes the same records and gives the same output as before. The smoothed trajectory of a
+  run: run with `RTS=<file>`, then `srif smooth <file> <trajectory> <out> [<calibration table>]`.
+- Observation log (`OBSLOG`) across restarts: it goes on across a restart that keeps a segment, the lines of the
+  frames after the segment's last kept frame cut off, so that it ends with every frame of every segment once, in
+  frame order.
+- New subcommand `srif bridge <tracks.txt> <trajectory> <out>` and script `bridge.sh <tag> <seq> [KEY=value ...]`
+  (with `tools/bridge_bin.sh`: the bridge runs in the environment that `run.sh` gives the run). Every gap between
+  segments is bridged with the filter's inertial model alone (samples, noise densities, bias walks, gravity, the
+  Earth's rate, the pre-integrator), conditioned exactly on the full state at the near end and on 11 quantities at
+  the far end that do not depend on the segment's world (body-frame velocity, direction of gravity, both biases); an
+  iterated smoother. The later segments are rotated about the vertical and translated onto the bridge's end.
+  Defaults: far end 15 s into the next segment (`BRGCDELAY`), near end at the last kept pose (`BRGBBACK=0`), inner
+  segments shorter than 120 s left out (`BRGDROP=auto`, `BRGDROPLEN`), the inertial calibration interpolated across
+  the gap from the table of `srif smooth` (`BRGCAL=interp`, `BRGCALTAB`, `BRGCALCOL`), iterated to 1e-4 m
+  (`BRGITER`, `BRGMAXIT`, `BRGTOL`), segment file `BRGSEG`. Outputs: the joined trajectory, `<out>.brg` (one line
+  per bridge: placement and its standard deviations, chi-square of the end conditions, flag) and `<out>.log`. It
+  takes the instantaneous and the smoothed trajectory alike.
+- Docs: core/README.md "Backward smoothing" (runs of several segments) and "Bridging the gaps of a run".
+
 ## n.3 (2026-12-06)
 
 n.2 with start fixes and a tracking-lost rule in the Aria profile; the estimator restarts and keeps segments.

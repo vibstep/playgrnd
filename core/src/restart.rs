@@ -53,7 +53,13 @@
 //! (less the gyroscope bias at h; with the Earth's rate on, less that too). Both world frames are gravity aligned, so
 //! the yaw and the translation are the only free quantities; the tilt the two attitudes disagree by is logged (a
 //! fresh start's first attitude can be a few degrees off in tilt; the yaw found is little affected by it).
-//! The per-run files made again at every restart (STATELOG, FRAMETIMES, RTS) cover the last segment only.
+//! The per-run files made again at every restart (STATELOG, FRAMETIMES, and the other logs opened by `run_from`) cover
+//! the last segment only. The records of RTS are made again too, but a restart after a divergence or a loss keeps
+//! those of the segment it ends as `<records>.seg<k>`, with the segment's map (`Yaw`) at full precision (rts.rs), so
+//! that `srif smooth` smooths every segment. The observation log (OBSLOG) goes on across such a restart: it is cut
+//! back to the end of the ended segment's last kept frame h (`photo::obs_log_cut`) and the next segment continues it,
+//! also after a discarded start of its own (cut back to the same length); a discarded start of the first segment
+//! makes it again, as before. HEALTHLOG, GATELOG and LPALOG are opened once per process and log every attempt.
 //!
 //! The segment file `<trajectory>.seg` (written when DIVV, TRKLOST or TRKPTS is on, or when a late start was warned
 //! about): a comment header, one line `# start ...` and one line per segment. A segment that ends by either
@@ -105,6 +111,10 @@ impl Yaw {
     }
     pub fn new(psi: Real, tau: V3) -> Self {
         Yaw { psi, tau, rz: rot_z(psi), ident: false }
+    }
+    /// the identity (the segment keeps its own world)
+    pub fn is_identity(&self) -> bool {
+        self.ident
     }
     /// position, velocity and attitude moved; the biases are in the body frame and stay
     pub fn apply(&self, x: &Nav) -> Nav {

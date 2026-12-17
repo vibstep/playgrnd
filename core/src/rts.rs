@@ -32,7 +32,8 @@
 //!   kinds     0: a frame leaves entirely (15 components); 1: a frame becomes a keyrig (its velocity and biases,
 //!             components 6..15, leave; its pose stays as the keyrig of the same identifier); 2: a keyrig is
 //!             eliminated (components 0..6); 3: the final record; 4: a calibration step; 5: the names of the
-//!             calibration columns (written once, at the start).
+//!             calibration columns (written once, at the start); 6: the map of the segment's world into the frame of
+//!             the trajectory (runs of several segments only, below).
 //!   Nav       p, v, ba, bg (3 f64 each), r (9 f64, column-major): 21 f64
 //!   R list    u32 nv, nv x [u32 kind (0 frame, 1 keyrig, 2 calibration), i32 id (-1: calibration), u32 nc, nc x u32
 //!             components (calibration: its column indices), value (frame, keyrig: Nav at the capture; calibration:
@@ -52,6 +53,17 @@
 //!             u32 columns, n2 x f64 e0, S2 (n2 x (sum of nc + number of flagged columns); the flagged columns
 //!             behind R's, in the order of E).
 //!   kind 5    u32 n, n x [u32 length, bytes] (UTF-8)
+//!   kind 6    u32 seg (the segment's index in `<trajectory>.seg`), u32 identity (1: the segment keeps its own
+//!             world), f64 yaw (rad), 3 f64 translation: `restart::Yaw` exactly as the run applied it (its `Real`
+//!             values; the segment file prints them rounded)
+//!
+//! Runs of several segments (restart.rs: a restart after a divergence or a loss of tracking keeps the segment up to
+//! its last healthy frame h): when such a restart ends segment k, its records so far get a kind 6 record and are kept
+//! as `<file>.seg<k>` (no final record; they go on past h up to the frame of the declaration); the next segment writes
+//! `<file>` anew. The last segment's file gets its kind 6 record right before the final record. A restart that
+//! discards a start (grace time, VIASN, a tracking-lost start not held) makes `<file>` again as before. Files
+//! `<file>.seg<k>` of an earlier run are removed at the run's first setup. A run of one segment writes no kind 6
+//! record and no `.seg<k>` file.
 //! Size: a frame record is about 8 x (15 x number of R columns + 21 x R variables) bytes; with 200 columns in the
 //! solve about 25 kB per frame. A calibration record: 8 x n_cal x (n_cal + columns of the keyrigs and block frames).
 use crate::Real;
@@ -74,6 +86,7 @@ pub const KIND_KEYRIG: u32 = 2;
 pub const KIND_FINAL: u32 = 3;
 pub const KIND_CAL: u32 = 4;
 pub const KIND_NAMES: u32 = 5;
+pub const KIND_XF: u32 = 6;
 /// the steps of a calibration record: the walk (`cal_walk`), the release of the safe start (`cal_inflate`)
 pub const SUB_WALK: u32 = 0;
 pub const SUB_RELEASE: u32 = 1;
@@ -290,11 +303,45 @@ pub struct CalRecord {
     pub e02: Vec<f64>,
     pub s2: Vec<f64>,
 }
+/// (kind 6) the map of a segment's world into the frame of the trajectory, as the run applied it
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SegXf {
+    pub seg: u32,
+    pub ident: bool,
+    pub psi: f64,
+    pub tau: [f64; 3],
+}
+impl SegXf {
+    pub fn of(seg: usize, xf: &crate::restart::Yaw) -> SegXf {
+        SegXf { seg: seg as u32, ident: xf.is_identity(), psi: f64::from(xf.psi), tau: [f64::from(xf.tau[0]), f64::from(xf.tau[1]), f64::from(xf.tau[2])] }
+    }
+    /// the map again, bit for bit (the values were stored from `Real`)
+    pub fn yaw(&self) -> crate::restart::Yaw {
+        if self.ident {
+            crate::restart::Yaw::identity()
+        } else {
+            crate::restart::Yaw::new(self.psi as Real, V3::new(self.tau[0] as Real, self.tau[1] as Real, self.tau[2] as Real))
+        }
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut e = Enc(Vec::with_capacity(40));
+        e.u32(self.seg);
+        e.u32(self.ident as u32);
+        e.f64(self.psi);
+        e.f64s(&self.tau);
+        e.0
+    }
+    pub fn decode(b: &[u8]) -> Result<SegXf, String> {
+        let mut d = Dec { b, o: 0 };
+        Ok(SegXf { seg: d.u32()?, ident: d.u32()? != 0, psi: d.f64()?, tau: [d.f64()?, d.f64()?, d.f64()?] })
+    }
+}
 pub enum Rec {
     Frame(Record),
     Final(Final),
     Cal(CalRecord),
     Names(Vec<String>),
+    Xf(SegXf),
 }
 
 struct Enc(Vec<u8>);
@@ -616,6 +663,31 @@ pub fn write_rec<W: Write>(w: &mut W, kind: u32, payload: &[u8]) -> std::io::Res
     w.write_all(payload)?;
     w.write_all(&l.to_le_bytes())
 }
+/// the record file of ended segment `seg` of a run whose records are `path`
+pub fn seg_file_name(path: &str, seg: usize) -> String {
+    format!("{}.seg{}", path, seg)
+}
+/// removes the files `<path>.seg<k>` (k decimal digits) in the directory of `path`; returns their number
+fn remove_seg_files(path: &str) -> usize {
+    let p = std::path::Path::new(path);
+    let (dir, name) = match p.file_name().and_then(|n| n.to_str()) {
+        Some(n) => (p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new(".")), n),
+        None => return 0,
+    };
+    let pre = format!("{}.seg", name);
+    let mut n = 0;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let Some(f) = fname.to_str() else { continue };
+            let Some(k) = f.strip_prefix(&pre) else { continue };
+            if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) && ent.file_type().map_or(false, |t| t.is_file()) && std::fs::remove_file(ent.path()).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
 fn ioe(e: std::io::Error) -> String {
     e.to_string()
 }
@@ -678,6 +750,7 @@ pub fn read_rev<R: Read + Seek, F: FnMut(Rec)>(r: &mut R, mut f: F) -> Result<us
             KIND_LEAVE | KIND_ADOPT | KIND_KEYRIG => Rec::Frame(Record::decode(kind, &pl).map_err(|e| format!("record at byte {}: {}", p, e))?),
             KIND_CAL => Rec::Cal(CalRecord::decode(&pl).map_err(|e| format!("calibration record at byte {}: {}", p, e))?),
             KIND_NAMES => Rec::Names(decode_names(&pl)?),
+            KIND_XF => Rec::Xf(SegXf::decode(&pl)?),
             _ => return Err(format!("unknown record kind {} at byte {}", kind, p)),
         };
         f(rec);
@@ -903,8 +976,9 @@ impl Cap {
 
 impl Brk {
     /// RTS=<file>: the records of the backward smoothing are written to the file (refused with lifted points and on
-    /// the GPU paths)
-    pub fn rts_setup(&mut self) -> Result<(), i32> {
+    /// the GPU paths). `first`: the first setup of the run (not a restart): files `<file>.seg<k>` of an earlier run
+    /// are removed.
+    pub fn rts_setup(&mut self, first: bool) -> Result<(), i32> {
         let path = match crate::config::env_str("RTS") {
             Some(p) if !p.is_empty() => p,
             _ => return Ok(()),
@@ -916,6 +990,12 @@ impl Brk {
         if crate::gpu::on() {
             eprintln!("RTS (backward smoothing) is not supported on the GPU paths (GPU=1)");
             return Err(1);
+        }
+        if first {
+            let n = remove_seg_files(&path);
+            if n > 0 {
+                eprintln!("RTS: removed {} record file{} of an earlier run ({}.seg<k>)", n, if n == 1 { "" } else { "s" }, path);
+            }
         }
         let mut out = match std::fs::File::create(&path) {
             Ok(f) => std::io::BufWriter::new(f),
@@ -1215,10 +1295,45 @@ impl Brk {
         self.rts.cal_bytes += pl.len() as u64 + 24;
         self.rts.write(KIND_CAL, &pl);
     }
-    /// (end of the run) the final record: the frames and keyrigs still present, the calibration; the file is flushed
-    pub fn rts_final(&mut self) {
+    /// (a restart after a divergence or a loss of tracking ends segment `seg`, which is kept) the map of its world
+    /// into the trajectory's frame is written, the file closed and renamed `<file>.seg<seg>`; the next segment's
+    /// setup makes `<file>` again
+    pub fn rts_end_segment(&mut self, seg: usize, xf: &crate::restart::Yaw) {
         if !self.rts.on {
             return;
+        }
+        self.rts.write(KIND_XF, &SegXf::of(seg, xf).encode());
+        let flushed = match self.rts.out.take() {
+            Some(mut o) => o.flush().is_ok(),
+            None => false,
+        };
+        self.rts.on = false;
+        let to = seg_file_name(&self.rts.path, seg);
+        let renamed = std::fs::rename(&self.rts.path, &to);
+        let r = &self.rts;
+        eprintln!(
+            "RTS: segment {} ends: records {} with a conditional, {} without, calibration records {}; {} MB kept as {}{}",
+            seg,
+            r.n_valid,
+            r.n_fail + r.n_missing + r.n_stale,
+            r.n_cal,
+            crate::fmt::g6(r.bytes as f64 / 1e6),
+            to,
+            match (&renamed, flushed && !r.write_err) {
+                (Ok(()), true) => String::new(),
+                (Ok(()), false) => " (WRITE FAILED)".to_string(),
+                (Err(e), _) => format!(" (RENAME FAILED: {})", e),
+            }
+        );
+    }
+    /// (end of the run) the final record: the frames and keyrigs still present, the calibration; the file is flushed.
+    /// `xf`: (a run of several segments) the last segment's index and map, written before the final record.
+    pub fn rts_final(&mut self, xf: Option<(usize, &crate::restart::Yaw)>) {
+        if !self.rts.on {
+            return;
+        }
+        if let Some((seg, y)) = xf {
+            self.rts.write(KIND_XF, &SegXf::of(seg, y).encode());
         }
         let w = &self.w;
         let dl = w.dense_delta();

@@ -43,6 +43,8 @@ pub fn tol(d: f64) -> Real {
 
 /// the largest number of cameras of a rig (rig.rs)
 pub use rig::MAXCAM;
+/// `srif bridge`: the gaps of a run of several segments bridged with the filter's inertial model
+pub mod bridge;
 pub mod brk;
 pub mod cal;
 pub mod calx;
