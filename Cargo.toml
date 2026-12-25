@@ -7,12 +7,14 @@
 #   track/   corner tracker (binary `srif-track`), writes the tracks file the estimator reads
 #   gpu/     CUDA kernels of the tracker, the front end and the estimator (features `cuda` of core and track)
 #   vrs/     Aria .vrs recordings read with Meta's VRS library (binary `srif-vrs`; features `vrs` of core and track)
+#   sift/    SIFT features, their matching and the causal tracker with place rigs (library; binary `srif-sift` with
+#            the feature `vrs`); run beside the filter by core/src/livesift.rs (LIVESIFT=1)
 #   docs/    DESIGN.md: the design overview of the estimator
 # run.sh: one recording through the whole pipeline; batch.sh: a list of runs; score.sh: the LaMAria benchmark's
 # score; regress.sh [quick|full]: the regression suite (run it after every change); profiles/: device profiles.
 [workspace]
 resolver = "2"
-members = ["core", "models", "eval", "track", "gpu", "vrs"]
+members = ["core", "models", "eval", "track", "gpu", "vrs", "sift", "viz"]
 
 [workspace.dependencies]
 nalgebra = "0.35"

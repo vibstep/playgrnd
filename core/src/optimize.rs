@@ -26,12 +26,16 @@ impl Brk {
         // (PLS) the shifts of the raw observations at the current estimates (fixed during the solve)
         self.pls_refresh();
         // (timing.rs) the motion tables of the frames at the current estimates (fixed during the solve)
-        self.rs_refresh();
+        {
+            let _trs = Tic::new("b:rsref");
+            self.rs_refresh();
+        }
         let _to = Tic::new("b:optimize");
         let _tp = Tic::new("b:opt:prep");
         let cfg = self.w.cfg;
         let k = self.w.k;
         // Rx'Rx: kept while the dense block is the one it was made from (the two solves of a frame)
+        let _tgram = Tic::new("b:opt:gram");
         if self.hpri_of != self.rx {
             self.hpri = M::zeros(k, k);
             if is_upper(self.rx.as_slice(), k.max(1), k) {
@@ -69,7 +73,11 @@ impl Brk {
             crate::prof::count("opt: N", self.w.n as Real);
             crate::prof::count("opt: frames", self.w.fr.len() as Real);
         }
-        self.layout();
+        drop(_tgram);
+        {
+            let _tl = Tic::new("b:opt:layout");
+            self.layout();
+        }
         // Gauss-Newton steps, damped only after a step was refused: a damping proportional to each variable's own
         // stiffness (Marquardt) all but stops the collective directions that are weak while every frame in them is stiff
         // (scale, drift of the whole window), and the solve then ends far from the minimum along them.
@@ -77,6 +85,14 @@ impl Brk {
         let mut lam = cfg.lam0;
         self.st.n_opt += 1;
         let n = self.w.n;
+        // (RTSSTEP=1, rts.rs) the system of the last iteration for the smoother's capture, in place of a
+        // linearization of its own at the end; not with considered columns (their values are put back after the
+        // loop, the step is not the one taken)
+        let rts_step = self.rts.on && self.rts.step && cons_keep.is_none();
+        let mut rts_sys: Option<(M, V)> = None;
+        // (VIZREC, viz.rs) the viewer's marginal depth uncertainty is due in this frame: the system of each
+        // linearization is copied (the last one stays), and after the loop what it left for the points (read only)
+        let vmarg = crate::viz::on() && crate::viz::marg_due(self.w.fr.back().map_or(-1, |f| f.id));
         // (INITIT) more iterations per solve during the first seconds
         let iters = match self.w.fr.back() {
             Some(f) if cfg.init_it > 0 && f.t - self.w.x.t_first < f64::from(cfg.init_its) => cfg.init_it,
@@ -88,6 +104,13 @@ impl Brk {
             }
             // (the cost at the present estimates comes with the linearization)
             let (h, g) = self.linearize(lam);
+            if rts_step {
+                // (RTSSTEP=1) the system at the present estimates; moved below when the step is taken
+                rts_sys = Some((h.clone(), g.clone()));
+            }
+            if vmarg {
+                crate::viz::marg_sys(h.as_slice(), n);
+            }
             if cfg.dbg_it == -2 && !(all_finite(&g) && h.iter().all(|x| x.is_finite())) {
                 // (DBGIT=-2: where the normal equations are not finite)
                 let bad: Vec<usize> = (0..g.len()).filter(|&a| !g[a].is_finite() || !h[(a, a)].is_finite()).collect();
@@ -125,6 +148,45 @@ impl Brk {
                 #[cfg(feature = "f32")]
                 let sol = crate::qr::d64::solve_dense(&hd, &e);
                 self.cal_cov = blk(&sol, 0, 0, nc, nc);
+                #[cfg(not(feature = "f32"))]
+                if crate::config::env("VERGCOV", 0.0) > 0.0 && self.w.cal_col[0] >= 0 && self.w.cal_col[1] >= 0 {
+                    // (VERGCOV, diagnostic) what the window knows of the stereo vergence (rotation of camera 1 against
+                    // camera 0 about the camera's y) and of the scale (the newest frame's speed along its velocity),
+                    // and how the two are tied
+                    let ob = *self.w.off.last().unwrap();
+                    let (c0, c1) = (self.w.cal_col[0] as usize + 1, self.w.cal_col[1] as usize + 1);
+                    let mut e2 = M::zeros(n, 6);
+                    for a in 0..6 {
+                        e2[(ob + 6 + a, a)] = 1.0;
+                    }
+                    let s2 = Ldlt::new(&hd).solve(&e2);
+                    if let Some(f) = self.w.fr.back() {
+                        let vn = f.x.v.norm();
+                        let u = f.x.v / vn.max(1e-9);
+                        let pv = (sol[(c0, c0)] + sol[(c1, c1)] - 2.0 * sol[(c1, c0)]).max(0.0);
+                        let (mut ps, mut c) = (0.0, 0.0);
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                ps += u[a] * u[b] * s2[(ob + 6 + a, b)];
+                            }
+                            c += u[a] * (sol[(ob + 6 + a, c1)] - sol[(ob + 6 + a, c0)]);
+                        }
+                        let ps = ps.max(0.0);
+                        eprintln!(
+                            "VERGCOV t {} vergence sd {} mrad | speed {} sd {} | corr {:.3} | ba sd {} {} {} | th0y sd {} th1y sd {} mrad",
+                            g6(f.t),
+                            g6(1e3 * pv.sqrt()),
+                            g6(vn),
+                            g6(ps.sqrt()),
+                            c / (pv * ps).max(1e-300).sqrt(),
+                            g6(s2[(ob + 9, 3)].max(0.0).sqrt()),
+                            g6(s2[(ob + 10, 4)].max(0.0).sqrt()),
+                            g6(s2[(ob + 11, 5)].max(0.0).sqrt()),
+                            g6(1e3 * sol[(c0, c0)].max(0.0).sqrt()),
+                            g6(1e3 * sol[(c1, c1)].max(0.0).sqrt())
+                        );
+                    }
+                }
                 #[cfg(not(feature = "f32"))]
                 if self.w.x.xcov {
                     // (CALXCOV, diagnostic) correlation of the states of calx.rs with the newest frame's position,
@@ -186,7 +248,22 @@ impl Brk {
                 {
                     let _t = Tic::new("b:solve");
                     #[cfg(not(feature = "f32"))]
-                    let x = Ldlt::new(&hd).solve_vec(&(-&g));
+                    let x = {
+                        let fac = Ldlt::new(&hd);
+                        if self.pred_cov_on && it == 0 {
+                            // (PHTEPIU) covariance of the newest frame's states given everything in the window, at
+                            // the estimates the solve starts from (nothing of the solve depends on it)
+                            if let (Some(&ob), Some(id)) = (self.w.off.last(), self.w.fr.back().map(|f| f.id)) {
+                                let mut e2 = M::zeros(n, 15);
+                                for a in 0..15 {
+                                    e2[(ob + a, a)] = 1.0;
+                                }
+                                self.pred_cov = blk(&fac.solve(&e2), ob, 0, 15, 15);
+                                self.pred_cov_id = id;
+                            }
+                        }
+                        fac.solve_vec(&(-&g))
+                    };
                     #[cfg(feature = "f32")]
                     let x = crate::qr::d64::solve_dense_vec(&hd, &(-&g));
                     x
@@ -322,6 +399,11 @@ impl Brk {
                 eprintln!("DBGIT   largest |dx| at column {} ({}; K {} cal {} latents {}) value {}", ia, g6(dxs[ia]), self.w.k, self.w.n_cal, self.w.n_lat, g6(hd[(ia, ia)]));
             }
             if c1 < c0 && c1.is_finite() {
+                if let Some((hs, gs)) = rts_sys.as_mut() {
+                    // (RTSSTEP=1) the step is taken: to first order the gradient at the new estimates is g + H dx
+                    // (what the damping and the diagonal term of the solve leave of it), H is kept
+                    gs.gemv(1.0, &*hs, &dxs, 1.0);
+                }
                 let dec = c0 - c1;
                 c0 = c1;
                 lam = (lam * 0.1).max(cfg.lam0);
@@ -355,7 +437,16 @@ impl Brk {
         // (RTS, rts.rs) the normal equations at the estimates the solve ends with, for the records of the frames that
         // leave in the next slide: after the consider values are put back (CONS), before the diagnostics below
         if self.rts.on {
-            self.rts_capture();
+            self.rts.sys = rts_sys;
+            if self.rts.defer {
+                // (the first solve of `add_frame`: decided there after the gate, `rts_capture_pending`)
+                self.rts.pending = true;
+            } else {
+                self.rts_capture();
+            }
+        }
+        if vmarg {
+            crate::viz::marg_points(self);
         }
         if cfg.mat_marg && self.pt.values().any(|p| p.act) {
             // the uncertainty of each inverse distance with the frames free: what the maturity test reads
@@ -602,22 +693,32 @@ impl Brk {
         }
         drop(_tpre);
         let mut obs: Vec<Ob> = obs_in.to_vec();
+        // (LIVESIFT, livesift.rs) the rows of the SIFT tracker beside the filter, made of this frame's images and the
+        // predicted state: they join the frame as the "O", "K", "D" rows of the tracks file do
+        if self.live_on {
+            crate::livesift::deliver(self, &f, &mut obs);
+        }
         // ---- hook of the photometric front end: tracked and new points of this frame, from the predicted state
         // (PHSTART: not during the first seconds)
         // (RESTPH, start.rs) not while the device is still at rest after a start at rest
         let rest_hold = self.rest_ph == 1 && self.rest_hold_step(&f.imu, &f.x.bg, t);
+        let _tsem = Tic::new("a:sem");
         // (SEMSHORT, photo/sem.rs) the tracks cut in the last frame the front end ran end here, as lost tracks end
         if self.ph.sem.is_some() {
             crate::photo::sem::short_pre(self);
         }
+        drop(_tsem);
         if self.ph.mode != 0 && self.via_state != 0 && !rest_hold && !(self.w.cfg.ph_start > 0.0 && t - self.w.x.t_first < f64::from(self.w.cfg.ph_start)) {
             crate::photo::photo_track(self, &f, &mut obs);
         }
         // (SEMMASK, photo/sem.rs) at a frame with a label map: the points observed in cells of killed classes are
         // dropped, before the frame joins the window and is solved
+        let _tsem = Tic::new("a:sem");
         if self.ph.sem.is_some() {
             crate::photo::sem::sem_frame(self, id, t, &f.x, &mut obs);
         }
+        drop(_tsem);
+        let _tin = Tic::new("a:obsin");
         // (TRKLOG, MRAUTO; mr.rs) the track-length statistic of this frame and the switch of the matcher rigs
         if self.mr.trk.on {
             self.trk_frame(&f, &obs);
@@ -625,6 +726,10 @@ impl Brk {
         // (MR=1) the matches of a query frame with its partner rigs (mr.rs)
         if self.mr.o.on && self.via_state != 0 {
             self.mr_deliver(&f, &mut obs);
+        }
+        // (PLACE, place.rs) the "O" rows that tie this frame to a place rig make their points
+        if self.place.on {
+            self.place_intake(&f, &mut obs);
         }
         self.st.n_obs_all += obs.len() as i64;
         if self.w.hist.o.gap_min > 0 {
@@ -635,6 +740,7 @@ impl Brk {
                 _ => true,
             });
         }
+        let w_cam1 = crate::config::env("W1", 1.0);
         for o in &obs {
             if !self.dead.contains(&o.id) {
                 // (timing.rs) the frame an observation belongs to; an observation at the moved pose gets its row if it
@@ -655,6 +761,11 @@ impl Brk {
                         self.st.n_sigs += 1;
                     }
                 }
+                // (W1, experiment) weight factor of the observations in camera 1: the error of a stereo match
+                // repeats from frame to frame, and rows of weight 1 count it as new every time
+                if ob.cam == 1 {
+                    ob.w *= w_cam1;
+                }
                 if self.w.tm.on && self.w.tm.c[ob.cam].on && !self.w.tm_join(&mut ob, id) {
                     self.w.tm.c[ob.cam].refused += 1;
                     continue;
@@ -667,13 +778,15 @@ impl Brk {
         if self.w.x.nk > 0 {
             // (camera intrinsics as states) what an observation needs of the factory model; shifted to their values
             // Gz at the predicted observation of a point that has a distance (else at the measured one)
-            let (w, pt) = (&self.w, &self.pt);
+            // (one observation does not depend on another: computed side by side, gathered in their order)
+            let (w, pt, fx) = (&self.w, &self.pt, &f.x);
             let at: Vec<V2> = f
                 .obs
-                .iter()
+                .par_iter()
+                .with_min_len(32)
                 .map(|o| match pt.get(&o.id) {
                     // (PHW2: the residual over w is project(q) - z without the matrix)
-                    Some(p) if w.x.at_pred && (p.tri || p.a.nrows() > 0) => match w.obs_res(&f.x, &o.no_m(), p, &p.f, false, 0, None) {
+                    Some(p) if w.x.at_pred && (p.tri || p.a.nrows() > 0) => match w.obs_res(fx, &o.no_m(), p, &p.f, false, 0, None) {
                         Some(r) if r.norm() < 30.0 * o.w => o.z + r / o.w,
                         _ => o.z,
                     },
@@ -691,6 +804,7 @@ impl Brk {
             let (w, pt) = (&mut self.w, &self.pt);
             w.pls_new(&mut f, pt);
         }
+        drop(_tin);
         let _tpts = Tic::new("a:pts");
         f.ids = f.obs.iter().map(|o| o.id).collect();
         f.ids.sort();
@@ -833,10 +947,17 @@ impl Brk {
         if cfg.v_init > 0 && !self.vinit_done && self.w.fr.len() >= 2 && self.w.fr.len() <= 1 + cfg.v_init as usize && self.w.fr[0].t == self.w.x.t_first {
             self.vinit_done = self.vel_init();
         }
-        self.solve();
         // (INITGATE) another gate (or none) for the newest frame during the first seconds
         let in_init = cfg.init_gate != 0.0 && t - self.w.x.t_first < f64::from(cfg.init_its);
         let gate1 = if in_init { cfg.init_gate.max(0.0) } else { cfg.gate };
+        // (RTS, rts.rs) when the gate below removes observations the solve is repeated, and the capture at the end of
+        // the first solve (a whole linearization) is replaced by the second one's before anything reads it. So the
+        // first solve leaves its capture pending, and the gate makes it only when no second solve follows, at a place
+        // where the estimator's state is still the one the solve ended with. (Not with the diagnostics that
+        // linearize again after the capture inside `solve`.)
+        self.rts.defer = self.rts.on && gate1 > 0.0 && cfg.gate_mode == 1 && !cfg.mat_marg && cfg.gauge == 0 && !self.want_cov;
+        self.solve();
+        self.rts.defer = false;
         if gate1 > 0.0 && cfg.gate_mode == 1 {
             // as fast.cpp: only the newest frame is gated; a track gated maxStrikes times is dropped
             let _tg = Tic::new("a:gate");
@@ -849,18 +970,39 @@ impl Brk {
             let (mut w2g, mut g2) = ([0i64; 4], [0i64; 2]);
             let glog = crate::gatelog::on();
             let mut recs: Vec<[f32; 12]> = Vec::new();
+            // (VIZREC, viz.rs) per judged observation: its index in the frame, its own residual passed
+            let vlog = crate::viz::on();
+            let mut vrec: Vec<(u32, bool)> = Vec::new();
             // (HEALTHLOG, TRKLOST) per judged observation: |r| (NaN without a residual), point, corner track, age
             let hlog = crate::healthlog::stats_on();
             let mut hrec: Vec<(f64, i32, bool, i32)> = Vec::new();
-            // (STRIKEHEAL) the points with strikes judged in this frame
+            // (STRIKEHEAL) the points with strikes judged in this frame; (STRIKELEAK) the same
             let mut jd: BTreeSet<i32> = BTreeSet::new();
-            for o in &h.obs {
+            let mut jl: BTreeSet<i32> = BTreeSet::new();
+            // (GATEAUX) the failed rows of auxiliary cameras; the points with a row that passed
+            let mut aux_bad: Vec<(i32, usize)> = Vec::new();
+            let mut aux_pass: BTreeSet<i32> = BTreeSet::new();
+            // (GATEAUXTE) per camera: a failed row may go alone by GATEAUX (the exposure of the camera's image of the
+            // newest frame, timing.rs `CamT::te` by frame id as the point gate's BLURTE, over GATEAUXTE or not known;
+            // all true with GATEAUXTE off); the count of failed rows of auxiliary cameras gated as without GATEAUX
+            let aux_long: [bool; crate::MAXCAM] = std::array::from_fn(|c| cfg.gate_aux_alone(w.tm.c.get(c).and_then(|ct| ct.te.get(h.id as usize)).copied().unwrap_or(f64::NAN)));
+            let mut n_aux_short = 0i64;
+            // (GATETAPER) the taper in place of the cut: a row fails where its weight is zero and goes alone; the
+            // strike amount of each point (one minus the smallest weight of its rows); the points with a failed row;
+            // rows in the zone, rows at zero
+            let tap = cfg.gate_taper > 0.0;
+            let mut amt: std::collections::BTreeMap<i32, Real> = std::collections::BTreeMap::new();
+            let mut badp: BTreeSet<i32> = BTreeSet::new();
+            let (mut tap_z, mut tap_0) = (0i64, 0i64);
+            for (oi, o) in h.obs.iter().enumerate() {
                 let p = &self.pt[&o.id];
                 if cfg.prob > 0 && !p.adm {
                     // (on probation: not in the solve, not judged)
                     continue;
                 }
-                if p.hh >= 0 && !self.mr.is_pt(o.id) && (w.hist.o.gate == 0 || h.id - p.re_fr < w.hist.o.gate) {
+                // (PLACE: a point of a place rig has its own exemption, PLACEGATE)
+                let hg = if self.place.is_pt(o.id) { self.place.gate } else { w.hist.o.gate };
+                if p.hh >= 0 && !self.mr.is_pt(o.id) && (hg == 0 || h.id - p.re_fr < hg) {
                     continue;
                 }
                 let age = h.id - p.born;
@@ -870,9 +1012,22 @@ impl Brk {
                 // (PHW2GATE, GATELOG) the residual without the direction weight
                 let ri = if o.wm.is_some() && (cfg.w2_gate || glog) { w.obs_r(&h.x, &o.no_m(), p, &p.f) } else { rw };
                 let rr = if cfg.w2_gate { ri } else { rw };
-                let ok = match rr {
-                    Some(r) => r.norm() <= gt,
-                    None => false,
+                let ok = if tap {
+                    let tw = cfg.tap_at(rr.map_or(Real::INFINITY, |r| r.norm()), gt);
+                    if tw < 1.0 {
+                        let e = amt.entry(o.id).or_insert(0.0);
+                        if 1.0 - tw > *e {
+                            *e = 1.0 - tw;
+                        }
+                        tap_z += (tw > 0.0) as i64;
+                        tap_0 += !(tw > 0.0) as i64;
+                    }
+                    tw > 0.0
+                } else {
+                    match rr {
+                        Some(r) => r.norm() <= gt,
+                        None => false,
+                    }
                 };
                 if cfg.w2_gate && o.wm.is_some() {
                     let okw = rw.map_or(false, |r| r.norm() <= gt);
@@ -891,10 +1046,23 @@ impl Brk {
                     mr_g += !ok as i64;
                 }
                 if !ok {
-                    bad.insert(o.id);
+                    if tap || (cfg.gate_aux && o.cam >= 2 && aux_long[o.cam]) {
+                        aux_bad.push((o.id, o.cam));
+                    } else {
+                        n_aux_short += (cfg.gate_aux && o.cam >= 2) as i64;
+                        bad.insert(o.id);
+                    }
+                } else if cfg.gate_aux {
+                    aux_pass.insert(o.id);
                 }
                 if cfg.strike_heal > 0 && self.strikes.get(&o.id).map_or(false, |&s| s > 0) {
                     jd.insert(o.id);
+                }
+                if cfg.strike_leak > 0 && self.strikes.get(&o.id).map_or(false, |&s| s > 0) {
+                    jl.insert(o.id);
+                }
+                if vlog {
+                    vrec.push((oi as u32, ok));
                 }
                 if hlog {
                     // (kinds 1 and 4 of GATELOG: the tracks file's corner tracks)
@@ -928,15 +1096,52 @@ impl Brk {
                     ]);
                 }
             }
+            // (GATEAUX) a failed row of an auxiliary camera goes alone, without a strike, when another row of its
+            // point passed in this frame and none of a primary camera failed; else the point is gated as without it
+            // (GATEAUX=2) the row goes alone as well, and its point takes the strike
+            let mut aux_drop: BTreeSet<(i32, usize)> = BTreeSet::new();
+            let mut aux_strike: BTreeSet<i32> = BTreeSet::new();
+            for (id, cam) in aux_bad {
+                if tap {
+                    aux_drop.insert((id, cam));
+                    badp.insert(id);
+                    continue;
+                }
+                if bad.contains(&id) {
+                    continue;
+                }
+                if aux_pass.contains(&id) {
+                    aux_drop.insert((id, cam));
+                    if cfg.gate_aux_strike {
+                        aux_strike.insert(id);
+                    }
+                } else {
+                    bad.insert(id);
+                }
+            }
+            // (RTS) the capture the solve left pending: nothing but local lists was written since the solve ended.
+            // `again`: the condition of the second solve below (GATETAPER: always; else observations removed, more
+            // than GATEMIN)
+            {
+                let again = tap || ((!bad.is_empty() || !aux_drop.is_empty()) && bad.len() + aux_drop.len() > cfg.gate_min);
+                self.rts_capture_pending(again);
+            }
             if mr_n > 0 {
                 self.mr.st.judged += mr_n;
                 self.mr.st.res2 += mr_r2;
                 self.mr.st.gated += mr_g;
             }
+            // (GATETAPER: the points with a failed row, for the logs and the health statistics; none of their other rows
+            // is removed)
+            let badv: &BTreeSet<i32> = if tap { &badp } else { &bad };
+            if vlog {
+                // (VIZREC) the observations about to be removed, copied before they go (read only)
+                crate::viz::gate(self, &vrec, &bad, &aux_drop);
+            }
             if glog {
                 // (an observation that passed, of a point gated in this frame, goes with it: outcome 2)
                 for r in recs.iter_mut() {
-                    if r[10] == 0.0 && bad.contains(&(r[1] as i32)) {
+                    if r[10] == 0.0 && badv.contains(&(r[1] as i32)) {
                         r[10] = 2.0;
                     }
                 }
@@ -944,7 +1149,7 @@ impl Brk {
             }
             if hlog {
                 // (HEALTHLOG) gated: outcome 1 or 2 of GATELOG (its point is in `bad`)
-                let ob: Vec<(f64, bool, bool, i32)> = hrec.iter().map(|&(r, pid, c, a)| (r, bad.contains(&pid), c, a)).collect();
+                let ob: Vec<(f64, bool, bool, i32)> = hrec.iter().map(|&(r, pid, c, a)| (r, badv.contains(&pid), c, a)).collect();
                 self.hl.gate = crate::healthlog::gate_stats(&ob);
                 self.hl.gate_ran = true;
             }
@@ -953,8 +1158,9 @@ impl Brk {
             }
             self.st.g2[0] += g2[0];
             self.st.g2[1] += g2[1];
+            self.st.n_gate_aux_short += n_aux_short;
             // (STRIKEHEAL) judged and kept: one more frame in the run; at STRIKEHEAL frames the strikes are forgiven
-            for id in jd.iter().filter(|id| !bad.contains(id)) {
+            for id in jd.iter().filter(|id| !bad.contains(id) && !aux_strike.contains(id)) {
                 let r = self.heal.entry(*id).or_insert(0);
                 *r += 1;
                 if *r >= cfg.strike_heal {
@@ -963,13 +1169,53 @@ impl Brk {
                     self.st.n_heal += 1;
                 }
             }
-            if !bad.is_empty() {
+            // (STRIKELEAK) judged and kept: one more frame in the run; at STRIKELEAK frames one strike less
+            for id in jl.iter().filter(|id| !bad.contains(id) && !aux_strike.contains(id)) {
+                let (r, s) = cfg.leak_step(self.heal.get(id).copied().unwrap_or(0), self.strikes[id]);
+                if r == 0 {
+                    self.heal.remove(id);
+                    self.strikes.insert(*id, s);
+                    self.st.n_leak += 1;
+                } else {
+                    self.heal.insert(*id, r);
+                }
+            }
+            if tap {
+                // (GATETAPER) the rows at zero weight leave; the strikes grow by the amounts and the rows of a point
+                // fade over its last strike; the frame is judged: its rows carry the taper from now on, and its solve is
+                // repeated once, whatever was removed
+                let hid = self.w.fr.back().unwrap().id;
+                if !aux_drop.is_empty() {
+                    self.w.fr.back_mut().unwrap().obs.retain(|o| !aux_drop.contains(&(o.id, o.cam)));
+                }
+                self.st.n_tap[0] += tap_z;
+                self.st.n_tap[1] += tap_0;
+                self.st.n_gate += aux_drop.len() as i64;
+                for (id, a) in &amt {
+                    let s = self.fstrikes.entry(*id).or_insert(0.0);
+                    *s += *a;
+                    let s = *s;
+                    if s >= cfg.max_strikes as Real {
+                        self.dead.insert(*id);
+                        self.st.n_tap[2] += 1;
+                    }
+                    if let Some(p) = self.pt.get_mut(id) {
+                        p.tw = cfg.strike_w(s);
+                    }
+                }
+                self.w.tap_from = hid + 1;
+                drop(_tg);
+                self.optimize();
+            } else if !bad.is_empty() || !aux_drop.is_empty() {
                 let nb = self.w.fr.back().unwrap().obs.len();
-                self.w.fr.back_mut().unwrap().obs.retain(|o| !bad.contains(&o.id));
+                self.w.fr.back_mut().unwrap().obs.retain(|o| !bad.contains(&o.id) && !aux_drop.contains(&(o.id, o.cam)));
+                self.st.n_gate_aux += aux_drop.len() as i64;
                 self.st.n_gate_new += bad.len() as i64;
                 self.st.n_gate_new_obs += (nb - self.w.fr.back().unwrap().obs.len()) as i64;
                 let hid = self.w.fr.back().unwrap().id;
-                for id in &bad {
+                self.st.n_gate_aux_strike += aux_strike.len() as i64;
+                // (the two sets have no point in common; `aux_strike` is empty without GATEAUX=2)
+                for id in bad.iter().chain(aux_strike.iter()) {
                     let s = self.strikes.entry(*id).or_insert(0);
                     *s += 1;
                     // (STRIKEYOUNG) a point younger than that goes at its strike
@@ -978,15 +1224,15 @@ impl Brk {
                         self.st.n_young += (*s < cfg.max_strikes) as i64;
                         self.dead.insert(*id);
                     }
-                    // (STRIKEHEAL) a strike starts the run again
-                    if cfg.strike_heal > 0 {
+                    // (STRIKEHEAL, STRIKELEAK) a strike starts the run again
+                    if cfg.strike_heal > 0 || cfg.strike_leak > 0 {
                         self.heal.remove(id);
                     }
                 }
                 self.st.n_gate += bad.len() as i64;
                 drop(_tg);
                 // (GATEMIN: the solve is repeated only when more observations than that were removed)
-                if bad.len() > cfg.gate_min {
+                if bad.len() + aux_drop.len() > cfg.gate_min {
                     self.optimize();
                 } else {
                     self.build_refs();
@@ -1024,6 +1270,7 @@ impl Brk {
                 self.st.n_gate += kp.iter().filter(|x| !**x).count() as i64;
             }
         }
+        let _tpost = Tic::new("a:post");
         // (SEMSHORT, photo/sem.rs) the observations of the followed short tracks that are in the solve
         if self.ph.sem.is_some() {
             crate::photo::sem::short_stat(self);

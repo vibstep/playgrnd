@@ -4,6 +4,86 @@ The baselines of the estimator, newest first. A baseline is a state of the estim
 (`profiles/aria.env`) with which full-length runs on LaMAria were made. Switches called "off" are in the binary but
 not in a profile. Every switch: [core/README.md](core/README.md); design: [docs/DESIGN.md](docs/DESIGN.md).
 
+## 6.2 (2026-12-25)
+
+The filter of n.5 with the RGB camera, a fix for starts at rest and ties across a revisit, the last from a SIFT tracker
+in Rust that runs inside the filter. `run.sh` on a LaMAria recording runs it by default. New beside the filter: scripts
+for more data sets and a viewer. (n.6 and 6.1, named in docs/tried.md, were internal steps from n.5 to 6.2.)
+
+Profile (`aria`; the profile of n.5 is kept as `aria_v3`)
+- RGB camera on: `RGB=1 RGBUSE=3 RGBTRY=100 RGBTD=-2.5 RGBRO=5 VRS=1`, its extrinsics and focal length as states
+  (`r2t2i2` appended to `CAL`). At night: `RGBTEMAX=15` with `RGBBLURP=1.5 RGBBLURTE=10` (in images exposed longer than
+  10 ms a point is aligned only when its predicted motion blur is at most 1.5 px) and `GATEAUX=1 GATEAUXTE=10` (a failed
+  RGB row there is removed alone when a row of the grey cameras passed).
+- `RESTPH=1`: no photometric points after a start at rest until the device moves.
+- `PLACE=2 LIVESIFT=1 OSIG=1.45 GAPMAX=30000`: ties across a revisit; `PLACEINTR=1 PLACEPLS=1`: the pixels of their
+  place rigs.
+- `SEMDELAY=3`: label maps, where given, act 3 frames per map late; `SRIF_SEMDELAY` or `SEMDELAY` override it.
+- New keys of `run_profile.sh`: `RP_NEEDS_VRS` (keys dropped without a `.vrs` recording or with `VRS=0`) and
+  `RP_VRS_CAL` (calibration tokens added with the RGB camera). A recording without `.vrs` runs without RGB, one
+  without label maps with the elevation sky rule, as before. TUM-VI is unchanged.
+- `run.sh`: `LIVESIFTTHREADS` (default 3); the virtual-memory cap `MEMCAP` is 12000 MB when the tracker runs inside.
+
+Ties across a revisit
+- `PLACE=1|2` (`place.rs`): a place frame becomes a historical keyrig that holds its pixels (6 dense columns); a later
+  observation that matches a pixel of a standing rig at least 30 s older makes a point hosted in that rig. At most 32
+  rigs stand. Strictly causal: nothing is known about a feature's return before it returns.
+- `PLACEINTR=1`, `PLACEPLS=1` (off in the binary, on in the profile): the pixel a place rig holds is moved to the
+  estimated intrinsics and gets the parasitic-light shift of its frame, as the same point's observations in the frames
+  do. Without them a run of ties from one camera to the other turned the heading (docs/tried.md item 65).
+- `LIVESIFT=1` (`livesift.rs`, new crate `sift/`): extractor, matcher with a five-point consensus, and the tracker that
+  names place frames and finds revisits, on its own threads beside the filter, with the filter's own poses. The result
+  does not depend on the number of threads or on timing. `srif-sift track` runs the tracker alone on a recording.
+- Options that stay off: `LIVESIFTOPT=thin=1,...` (which rigs stand decided on a fixed clock), `candang`, `ncandold`
+  (older revisit candidates), `PLACEWAIT`; on the four training recordings compared with four samples each no option
+  is better in the mean (docs/tried.md item 64). `HOLD=1` (`hold.rs`): points held dormant across a gap; dropped.
+
+Estimator (off unless said)
+- RGB blur gates `RGBBLURF` (per image), `RGBBLURP` (per point), `RGBBLURLOG`; `GATEAUX` (both on in part, above).
+- `TRKPTSWINRUN`: a window of its own for the point-count rule mid-run. `VIAHAND`: after a loss
+  mid-run the last kept state is handed to the starts that follow.
+- `CALROTRW<k>` (random walk of a camera's rotation), `PLSGDX<c>`, `PLSGDY<c>`, `PLSGDREF<c>`, `PLSGDK<c>` (a
+  displacement of the parasitic-light ghost), `PHSATMASK` (saturated samples left out of the alignment), `PHHP`
+  (high-passed images), `PHID0` (replays of an observation log): experimental.
+- `RTSSTEP=1`: a cheaper record for the backward smoother.
+- `CPUS=<list>`, `LIVESIFTCPUS=<list>`: processors of the threads. Scheduling only.
+- Logs for a batch adjustment on the filter's model: `INGLOG8`, more columns of `OBSLOG` and `OBSUSE`, `srif
+  evalmodel` (the filter's cost terms at a stored state).
+- Speed: two rounds with bit-identical output (docs/tried.md item 63).
+- Features whose ray is not finite or far outside the camera model are left out before matching.
+
+- `PHTEPI`, `PHTEPIU` (a point with uncertain depth is observed only near its epipolar segment, the width from the
+  uncertainty of the predicted pose) and `PHEPI` (the other camera's observation on the epipolar curve): docs/tried.md
+  item 66.
+- `BAWZ` (a walk of its own for the accelerometer bias along the sensor's z axis), `PHMASK` (the vehicle's own pixels
+  in the images), `PHRADTAN=1` (pinhole cameras with radial-tangential distortion), `VERGCOV`, `W1`: set by the scripts
+  and profiles of the data sets below, or for analysis.
+
+Data sets (scripts at the top of the folder; README.md, "Data sets")
+- EuRoC (`get_euroc.sh`) and any recording in its layout; KITTI raw drives (`get_kitti.sh`), a first trial.
+- UZH-FPV drone racing: `get_uzhfpv.sh`, `eval_uzhfpv.sh`, `profiles/uzhfpv.env`, `srif-eval fpv` (relative error as
+  rpg_trajectory_evaluation computes it). In the tracker: a stereo self-calibration (`--xcal`, `--xcal-live`) and masks
+  of the vehicle (`srif-track mask`, `--mask`). Report: docs/reports/uzhfpv.md.
+- FGI Masala, a drone 40 to 100 m above the ground: `get_masala.sh`, `eval_masala.sh`, `tools/masala_convert.py`,
+  `tools/flight_td.py`, `srif-eval ate --gap`. Report: docs/reports/uzhfpv_flight_summary.md.
+- `tools/rig_convert.py`: unpacked recordings of Monado SLAM, TUM rolling shutter, GrandTour and 4Seasons in the layout
+  of a flight recording; `MASK=1` in a recording's `flight.env` masks the vehicle's own parts (`tracks.sh`, `run.sh`).
+- The analyses behind the settings of UZH-FPV and Masala, with their scripts: docs/reports/drone_analysis.md.
+
+Viewer (new crate `viz/`, program `srif-viz`)
+- `run.sh <tag> <seq> VIZ=1` (or `VIZREC=<file>`) writes a record of the run, `view.sh <tag> <seq>` serves it to a
+  browser on this machine, during the run or afterwards: images with the points and their use, the point cloud, the
+  trajectory, the window and the place rigs. The estimate is the same bit for bit with and without the record.
+
+Bridge (`srif bridge`, off by default)
+- `BRGGPS=<file>`: a relative position-and-heading prior from GPS fixes on both sides of a gap; `BRGBGSD`: the
+  gyroscope biases of the ends as estimates. `BRGBAROV`, `BRGENDV`: ends on a vehicle.
+
+Tests and docs
+- `regress.sh`: `default_aria` regenerated for the new default; new check `default_v3` (`PROFILE=aria_v3`) with n.5's
+  reference; the unit tests of `sift/` and `viz/`; references hold no path. The other references are those of n.5.
+- docs/tried.md items 49 to 66, docs/DESIGN.md, core/README.md, sift/README.md.
+
 ## n.5 (2026-12-09)
 
 The filter of n.4 with one more restart rule in the Aria profile, one way of smoothing, and a bridge that checks

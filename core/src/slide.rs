@@ -20,6 +20,20 @@ use crate::stats::Stats;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 
+/// (OBSUSE, photo/mod.rs) the use log's code of an observation offered to `ingest_ob`: 1 linearized, 2 gated,
+/// 3 behind the camera (the GPU path of the linearization, feature `cuda`, writes no use log)
+fn use_code(ok: bool, gated: bool, behind: bool) -> u8 {
+    if ok {
+        1
+    } else if gated {
+        2
+    } else if behind {
+        3
+    } else {
+        0
+    }
+}
+
 impl Win {
     /// The observation `o` of frame fi becomes two rows of the block of point p. False: not used (behind the camera,
     /// or gated).
@@ -73,6 +87,33 @@ impl Win {
             }
         };
         let n = r.norm();
+        // (INGLOG) one line per observation judged here: what the filter froze (photo/mod.rs `ing_write`)
+        let ilog = crate::photo::ing_on();
+        let ing_line = |code: u8, sw: Real| -> String {
+            let (pc, pd) = if o.pi != crate::pls::NOPLS { let e = &f.pls[o.pi as usize]; (e.c, e.d) } else { (V2::zeros(), 0.0) };
+            let tau = if self.tm.is(o) { self.tm.tau(o.cam, &self.x.v.rs[o.cam], f.id, o.rf) } else { pd };
+            let hid = hf.map_or(-1, |h| h.id);
+            let newest = self.fr.back().map_or(-1, |x| x.id);
+            let g = |x: Real| format!("{:.6e}", f64::from(x));
+            let mut s = format!(
+                "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                f.id, o.id, o.cam, code, newest, g(r2[0]), g(r2[1]), g(r[0]), g(r[1]), g(n), g(sw), g(pc[0]), g(pc[1]),
+                g(tau * 1e3), g(p.lin[2]), g(p.f[2]), g(p.sr), p.hcam, hid
+            );
+            for i in 0..2 {
+                for j in 3..6 {
+                    s.push(' ');
+                    s.push_str(&g(jac.jx[(i, j)]));
+                }
+            }
+            for i in 0..2 {
+                for j in 3..6 {
+                    s.push(' ');
+                    s.push_str(&g(if hf.is_some() { jac.jh[(i, j)] } else { 0.0 }));
+                }
+            }
+            s
+        };
         if cfg.gate > 0.0 {
             // (PHW2GATE: judged without the direction weight; GATE2: the gate of an old point)
             let ng = if cfg.w2_gate && o.wm.is_some() { self.obs_r(&f.x, &o.no_m(), p, &p.f).map_or(Real::INFINITY, |r| r.norm()) } else { n };
@@ -80,13 +121,23 @@ impl Win {
             if old {
                 st.g2i[0] += 1;
             }
-            if ng > cfg.gate_at(cfg.gate, f.id - p.born) {
+            // (GATETAPER) gated where the taper weight is zero, or the point's strike weight
+            let out = if cfg.gate_taper > 0.0 { !(cfg.tap_at(ng, cfg.gate) * p.tw > 0.0) } else { ng > cfg.gate_at(cfg.gate, f.id - p.born) };
+            if out {
                 st.g2i[1] += old as i64;
                 st.n_gate += 1;
+                if ilog {
+                    st.ilog.push(ing_line(2, Real::NAN));
+                }
                 return false;
             }
         }
         let sw = if cfg.huber > 0.0 && n > cfg.huber { (cfg.huber / n).sqrt() } else { 1.0 };
+        // (GATETAPER) the row enters the prior with the taper weight of its residual here and its point's strike weight
+        let sw = if cfg.gate_taper > 0.0 { sw * cfg.tap_at(n, cfg.gate) * p.tw } else { sw };
+        if ilog {
+            st.ilog.push(ing_line(1, sw));
+        }
         let (jf, mut jx, jc, jh) = (jac.jf, jac.jx, jac.jc, jac.jh);
         let mut gl = jac.gl;
         let mut kh = M2x15::zeros(); // on the host's 15 scalars
@@ -266,16 +317,26 @@ impl Win {
         set_s(&mut a2, m, ld + f.col, &(sw * jx));
         // (an observation at the moved pose, timing.rs: the frame's velocity and its camera's two time states)
         let mut rs_rhs = V2::zeros();
+        // (INGLOG6) the parts of the row as entered, for the binary record at the end
+        let i6 = crate::photo::ing6_on();
+        let (mut i6_jv, mut i6_jto, mut i6_jth) = (M23::zeros(), M23::zeros(), M23::zeros());
+        let (mut i6_rsj, mut i6_rsd, mut i6_rsf) = ([V2::zeros(); 2], [0.0 as Real; 2], [0.0 as Real; 2]);
+        let (mut i6_jk, mut i6_dk) = ([[0.0 as Real; 4]; 2], [0.0 as Real; 4]);
+        let mut i6_zs = V2::zeros();
         if jac.rs {
             if self.tm.c[o.cam].jv {
                 set_s(&mut a2, m, ld + f.col + 6, &(sw * jac.jv));
                 rs_rhs += jac.jv * df.fixed_rows::<3>(6).into_owned();
+                i6_jv = jac.jv;
             }
             for (k, (col, j)) in self.rs_time_cols(o, &jac.jt).iter().enumerate() {
                 if *col >= 0 {
                     a2[(m, ld + *col as usize)] = sw * j[0];
                     a2[(m + 1, ld + *col as usize)] = sw * j[1];
                     rs_rhs += j * (self.x.v.rs[o.cam][k] - self.x.rs_ref[o.cam][k]);
+                    i6_rsj[k] = *j;
+                    i6_rsd[k] = self.x.v.rs[o.cam][k] - self.x.rs_ref[o.cam][k];
+                    i6_rsf[k] = 1.0;
                 }
             }
         }
@@ -332,12 +393,14 @@ impl Win {
             let jt: M23 = if jac.rs { jac.jtc } else { jx3 * (if fej { &f.lin } else { &f.x }).r };
             add_s(&mut a2, m, ld + self.cal_t[o.cam] as usize, &(sw * jt));
             rhs += jt * (self.tc[o.cam] - self.tc0[o.cam]);
+            i6_jto = jt;
         }
         if let Some(hfr) = hf {
             if self.cal_t[p.hcam] >= 0 {
                 let jt: M23 = jh3 * (if fej && hfr.blk { &hfr.lin } else { &hfr.x }).r;
                 add_s(&mut a2, m, ld + self.cal_t[p.hcam] as usize, &(sw * jt));
                 rhs += jt * (self.tc[p.hcam] - self.tc0[p.hcam]);
+                i6_jth = jt;
             }
         }
         if self.x.nk > 0 && o.gi != crate::calx::NOGZ && self.x.cal_k[o.cam] >= 0 {
@@ -365,6 +428,7 @@ impl Win {
                     zs -= f.pls[o.pi as usize].c;
                 }
                 rhs += o.wres(zs - o.z);
+                i6_zs = o.wres(zs - o.z);
                 g0 = a;
                 g1 = &b[..nk];
             }
@@ -376,10 +440,132 @@ impl Win {
                 let v = self.x.dev_kd(o.cam, q);
                 rhs[0] += j0 * v;
                 rhs[1] += j1 * v;
+                if q < 4 {
+                    i6_jk[0][q] = j0;
+                    i6_jk[1][q] = j1;
+                    i6_dk[q] = v;
+                }
             }
         }
         d2[m] = sw * rhs[0];
         d2[m + 1] = sw * rhs[1];
+        if i6 {
+            // (INGLOG6) one binary record per row entered (photo/mod.rs `ing6_on`: the layout)
+            let mut b: Vec<u8> = Vec::with_capacity(700);
+            let pi = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+            let pd = |b: &mut Vec<u8>, v: Real| b.extend_from_slice(&f64::from(v).to_le_bytes());
+            let pf = |b: &mut Vec<u8>, v: Real| b.extend_from_slice(&(f64::from(v) as f32).to_le_bytes());
+            // (the deviations of the rhs: boxminus(x, lin) of both frames, whatever the Jacobians were taken at)
+            let xo_l = &f.lin;
+            let (hx, hl) = match hf {
+                Some(h) => (h.x, h.lin),
+                None => (crate::nav::Nav::default(), crate::nav::Nav::default()),
+            };
+            let ca = match hf {
+                Some(h) => self.host_cam(h, p.hcam, false),
+                None => p.ca,
+            };
+            for v in [f.id, o.id, o.cam as i32, 1, self.fr.back().map_or(-1, |x| x.id), hf.map_or(-1, |h| h.id), p.hcam as i32, self.x.nk as i32] {
+                pi(&mut b, v);
+            }
+            for v3 in [f.x.p, xo_l.p, hx.p, hl.p, ca] {
+                for i in 0..3 {
+                    pd(&mut b, v3[i]);
+                }
+            }
+            for v in [sw, r[0], r[1], r2[0], r2[1], d2[m], d2[m + 1]] {
+                pf(&mut b, v);
+            }
+            for v3 in [p.f, p.lin] {
+                for i in 0..3 {
+                    pf(&mut b, v3[i]);
+                }
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    pf(&mut b, p.ra[(i, j)]);
+                }
+            }
+            for (k, x) in [&f.x, xo_l].iter().enumerate() {
+                for v in crate::nav::quat_of(&x.r) {
+                    pf(&mut b, v);
+                }
+                if k == 1 {
+                    for i in 0..3 {
+                        pf(&mut b, f.x.v[i]);
+                    }
+                    for i in 0..3 {
+                        pf(&mut b, xo_l.v[i]);
+                    }
+                }
+            }
+            for x in [&hx, &hl] {
+                for v in crate::nav::quat_of(&x.r) {
+                    pf(&mut b, v);
+                }
+            }
+            let kh6: M26 = kh.fixed_view::<2, 6>(0, 0).into_owned();
+            let jc_l = if cal { jc } else { M23::zeros() };
+            for i in 0..2 {
+                for j in 0..3 {
+                    pf(&mut b, jd[(i, j)]);
+                }
+            }
+            for i in 0..2 {
+                for j in 0..6 {
+                    pf(&mut b, jx[(i, j)]);
+                }
+            }
+            for i in 0..2 {
+                for j in 0..3 {
+                    pf(&mut b, i6_jv[(i, j)]);
+                }
+            }
+            for i in 0..2 {
+                for j in 0..6 {
+                    pf(&mut b, kh6[(i, j)]);
+                }
+            }
+            for mj in [&jc_l, &i6_jto, &i6_jth] {
+                for i in 0..2 {
+                    for j in 0..3 {
+                        pf(&mut b, mj[(i, j)]);
+                    }
+                }
+            }
+            let hc = p.hcam;
+            for v3 in [self.cal_delta(o.cam), self.cal_delta(hc), self.tc[o.cam], self.tc0[o.cam], self.tc[hc], self.tc0[hc]] {
+                for i in 0..3 {
+                    pf(&mut b, v3[i]);
+                }
+            }
+            for i in 0..2 {
+                for q in 0..4 {
+                    pf(&mut b, i6_jk[i][q]);
+                }
+            }
+            for q in 0..4 {
+                pf(&mut b, i6_dk[q]);
+            }
+            for k in 0..2 {
+                pf(&mut b, i6_rsj[k][0]);
+                pf(&mut b, i6_rsj[k][1]);
+            }
+            for k in 0..2 {
+                pf(&mut b, i6_rsd[k]);
+            }
+            for k in 0..2 {
+                pf(&mut b, i6_rsf[k]);
+            }
+            // (the chart turns with the host: obs_res_at's `body`; lifted / found-again flags)
+            let body = (p.moved || cfg.body_chart || p.bc) && hf.is_some();
+            pf(&mut b, if body { 1.0 } else { 0.0 });
+            pf(&mut b, if lf { 1.0 } else { 0.0 });
+            // (CALINTAT) the observation as the linearization points predict the intrinsics' Gz: rhs += wres(zs - z)
+            pf(&mut b, i6_zs[0]);
+            pf(&mut b, i6_zs[1]);
+            st.ibin.extend_from_slice(&b);
+        }
         p.a = a2;
         p.d = d2;
         st.n_ing += 1;
@@ -561,6 +747,19 @@ pub(crate) fn gone_pt(p: &Pt, last_fr: &[i32], id: i32, back_id: i32) -> bool {
 }
 
 impl Brk {
+    /// the frame up to which `last_fr` of the track `id` means that nothing is to come, at the newest frame
+    /// `back_id`: `back_id` itself when `last_fr` is the track's last frame in the file. With `causal` (HOLD, PLACE)
+    /// `last_fr` of a track of the file is the newest frame it was seen in so far, and a track seen in the newest
+    /// frame is taken to go on: `back_id` - 1. (For a track without gaps this is the rule of the file, one frame
+    /// late at the track's end. The front end's points set `last_fr` themselves and are not concerned.)
+    #[inline]
+    pub(crate) fn lf_lim(&self, id: i32, back_id: i32) -> i32 {
+        if self.causal && id < self.ph.id0 {
+            back_id - 1
+        } else {
+            back_id
+        }
+    }
     /// a frame gets its dense columns and its linearization point
     pub fn ensure_blk(&mut self, fi: usize) {
         if self.w.fr[fi].blk {
@@ -742,26 +941,34 @@ impl Brk {
             // generator and the simulation's diagnostics are sums whose order shows in the last digit: those go one
             // by one, below.)
             let w = &self.w;
+            let uon = crate::photo::obs_use_on();
             let mut ps = Brk::select_mut(&mut self.pt, ids);
-            let res: Vec<(Stats, Vec<Ref>)> = ps
+            let res: Vec<(Stats, Vec<Ref>, Vec<(i32, i32, usize, u8)>)> = ps
                 .par_iter_mut()
                 .with_min_len(8)
                 .map(|p| {
                     let p: &mut Pt = p;
-                    let (mut st, mut lc, mut used) = (Stats::default(), LiftCache::default(), Vec::new());
+                    let (mut st, mut lc, mut used, mut uv) = (Stats::default(), LiftCache::default(), Vec::new(), Vec::new());
                     for ri in 0..p.refs.len() {
                         let rf = p.refs[ri];
                         if wanted(&rf) {
                             let o = w.fr[rf.fi].obs[rf.oi];
-                            w.ingest_ob(&mut lc, &mut st, rf.fi, &o, p, &dl);
+                            let (g0, b0) = (st.n_gate, st.n_behind);
+                            let ok = w.ingest_ob(&mut lc, &mut st, rf.fi, &o, p, &dl);
+                            if uon {
+                                uv.push((w.fr[rf.fi].id, o.id, o.cam, use_code(ok, st.n_gate > g0, st.n_behind > b0)));
+                            }
                             used.push(rf);
                         }
                     }
-                    (st, used)
+                    (st, used, uv)
                 })
                 .collect();
             drop(ps);
-            for (st, used) in res {
+            for (st, used, uv) in res {
+                crate::photo::obs_use_write(&uv);
+                crate::photo::ing_write(&st.ilog);
+                crate::photo::ing6_write(&st.ibin);
                 self.st.n_behind += st.n_behind;
                 self.st.n_gate += st.n_gate;
                 self.st.n_ing += st.n_ing;
@@ -779,7 +986,18 @@ impl Brk {
                     let rf = p.refs[ri];
                     if wanted(&rf) {
                         let o = self.w.fr[rf.fi].obs[rf.oi];
-                        self.w.ingest_ob(&mut self.lc, &mut self.st, rf.fi, &o, p, &dl);
+                        let (g0, b0) = (self.st.n_gate, self.st.n_behind);
+                        let ok = self.w.ingest_ob(&mut self.lc, &mut self.st, rf.fi, &o, p, &dl);
+                        if crate::photo::obs_use_on() {
+                            let c = use_code(ok, self.st.n_gate > g0, self.st.n_behind > b0);
+                            crate::photo::obs_use_write(&[(self.w.fr[rf.fi].id, o.id, o.cam, c)]);
+                        }
+                        if !self.st.ilog.is_empty() {
+                            crate::photo::ing_write(&std::mem::take(&mut self.st.ilog));
+                        }
+                        if !self.st.ibin.is_empty() {
+                            crate::photo::ing6_write(&std::mem::take(&mut self.st.ibin));
+                        }
                         self.w.fr[rf.fi].obs[rf.oi].id = -1;
                     }
                 }
@@ -1070,6 +1288,11 @@ impl Brk {
             rhs += jq * self.w.x.dev_imu(col, q);
         }
         set_s(&mut p, 0, k, &rhs);
+        if crate::inglog8::on() {
+            // (INGLOG8) the residual at the linearization points too, for the record
+            let r_lin = if self.w.x.imu_on() { self.w.imu_lin_c(&g.lin, h, &h.lin).1 } else { self.w.imu_lin(&g.lin, h, &h.lin).1 };
+            self.ing8_imu(gi, hi, &r, &r_lin, &rhs, &jl, &jr_, &jc);
+        }
         self.ingest_rows(&p);
         self.w.fr[hi].imu.clear();
     }
@@ -1111,7 +1334,8 @@ impl Brk {
         let to_hist = is_kf && self.hist_on() && self.hist_wants(fi);
         // a matcher rig takes none of the frame's photometric points unless MRPHPTS=1: they go as for a
         // keyframe that is not adopted (the matcher observations are then the only difference to its points)
-        let take_pts = to_hist && !(self.mr.o.on && self.mr.pending == self.w.fr[fi].id && !self.mr.o.ph_pts);
+        // (PLACE, place.rs) a place rig takes none of them either: its points are made from its "K" pixels
+        let take_pts = to_hist && !(self.mr.o.on && self.mr.pending == self.w.fr[fi].id && !self.mr.o.ph_pts) && !(self.place.on && self.place.pending == self.w.fr[fi].id);
         if is_kf && self.hist_on() && self.w.fr[fi].kf {
             self.hist_orphans(fi, take_pts);
         }
@@ -1262,7 +1486,8 @@ impl Brk {
             if self.kfs.on {
                 kf = self.kfs_judge(fi, kf, first, query);
             }
-            kf = kf || query;
+            // (PLACE, place.rs) a place frame of the tracks file is a keyframe (it is to become a place rig)
+            kf = kf || query || self.place.is_frame(fid);
             if kf {
                 self.w.fr[fi].kf = true;
                 self.last_kf_id = fid;
@@ -1409,10 +1634,12 @@ impl Brk {
         let dlf = if cfg.lift { self.w.dense_delta() } else { V::zeros(0) };
         // nothing raw left and nothing to come (or nothing at all): the point goes
         let back_id = self.w.fr.back().unwrap().id;
+        // (HOLD, hold.rs) the points held across a gap by the causal rule (empty without the switch)
+        let spare = self.hold_spare();
         let gone: Vec<i32> = self
             .pt
             .iter()
-            .filter(|(id, p)| gone_pt(p, &self.last_fr, **id, back_id) && !self.ph.is_rt(**id))
+            .filter(|(id, p)| gone_pt(p, &self.last_fr, **id, self.lf_lim(**id, back_id)) && !self.ph.is_rt(**id) && !spare.contains(*id))
             .map(|(id, _)| *id)
             .collect();
         for id in gone {

@@ -59,9 +59,87 @@ use std::io::Write;
 /// distance (pixels) of the two extra rays of a point, from which the warp of its patch is computed
 pub(crate) const PHD: Real = 2.0;
 
+/// PHMASK=<png>[,<png>]: per primary camera an 8-bit grey image of the size of the camera's images, 0 where the
+/// camera sees the vehicle itself (a drone's frame; `srif-track mask` makes the files). No point is made on such a
+/// pixel and a point predicted onto one is not followed in that image. Empty: no mask. (The files are read once and
+/// kept for the life of the process, so that the switches stay a plain copyable value.)
+/// A file `.txt` is the list of `srif-track mask --live`, lines "time file": the masks as they are known while the
+/// recording runs, each used for the frames from its time on (`Photo::mask_at`); before the first one there is none.
+#[derive(Clone, Copy)]
+pub struct Mask {
+    pub d: [&'static [u8]; 2],
+    pub w: usize,
+}
+
+impl std::fmt::Debug for Mask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Mask({} and {} pixels, width {})", self.d[0].len(), self.d[1].len(), self.w)
+    }
+}
+
+impl Mask {
+    /// is the pixel of camera c on the vehicle
+    #[inline]
+    pub fn on(&self, c: usize, x: Real, y: Real) -> bool {
+        if c >= 2 || self.d[c].is_empty() || !(x >= 0.0 && y >= 0.0) {
+            return false;
+        }
+        let (xi, yi) = (x.round() as usize, y.round() as usize);
+        xi < self.w && yi * self.w + xi < self.d[c].len() && self.d[c][yi * self.w + xi] == 0
+    }
+}
+
+/// A mask file: its width and its pixels, kept for the life of the process (`w0`: the width it must have, 0 any).
+fn read_mask(f: &str, w0: usize) -> Option<(usize, &'static [u8])> {
+    match std::fs::read(f).ok().and_then(|b| img::decode_png_raw(&b)) {
+        Some((w, h, 1, d)) if d.len() == w * h && (w0 == 0 || w0 == w) => Some((w, Box::leak(d.into_boxed_slice()))),
+        _ => None,
+    }
+}
+
+/// The list of `srif-track mask --live`: lines "<time> <file>" in time order, a file without a folder of its own
+/// being next to the list ('#' lines and empty ones skipped).
+fn mask_list(f: &str) -> Result<Vec<(f64, String)>, String> {
+    let txt = std::fs::read_to_string(f).map_err(|e| format!("cannot read the list {}: {}", f, e))?;
+    let dir = std::path::Path::new(f).parent().unwrap_or(std::path::Path::new("."));
+    let mut v = Vec::new();
+    for l in txt.lines().map(|l| l.trim()).filter(|l| !l.starts_with('#') && !l.is_empty()) {
+        match l.split_once(char::is_whitespace).and_then(|(t, n)| Some((t.parse::<f64>().ok()?, n.trim()))) {
+            Some((t, n)) if t.is_finite() && !n.is_empty() => v.push((t, dir.join(n).to_string_lossy().into_owned())),
+            _ => return Err(format!("{}: not a line \"time file\": {}", f, l)),
+        }
+    }
+    if v.windows(2).any(|a| a[1].0 < a[0].0) {
+        return Err(format!("{}: the times are not in order", f));
+    }
+    Ok(v)
+}
+
+impl Photo {
+    /// (PHMASK with a list) the masks whose time has come at a frame of time `t`
+    pub(crate) fn mask_at(&mut self, t: f64) {
+        for c in 0..2 {
+            while self.mask_i[c] < self.mask_tl[c].len() && self.mask_tl[c][self.mask_i[c]].0 <= t + 1e-6 {
+                let f = &self.mask_tl[c][self.mask_i[c]].1;
+                match read_mask(f, self.o.mask.w) {
+                    Some((w, d)) => {
+                        eprintln!("photo: mask of camera {} from {:.3} s on: {} ({:.1} % of the image is the vehicle)", c, t, f, 100.0 * d.iter().filter(|&&v| v == 0).count() as f64 / d.len() as f64);
+                        self.o.mask.d[c] = d;
+                        self.o.mask.w = w;
+                    }
+                    None => eprintln!("PHMASK: {} is not an 8-bit grey PNG (of the width of the other camera's mask); the mask before it stays", f),
+                }
+                self.mask_i[c] += 1;
+            }
+        }
+    }
+}
+
 /// The switches of the front end (environment; names and defaults of brk_photo.inc, see `photo_setup`)
 #[derive(Clone, Copy, Debug)]
 pub struct Opts {
+    /// PHMASK: the vehicle in the images
+    pub mask: Mask,
     /// PHXBLUR (0): cross-blurred alignment at level 0 when the host's and the target's smear segments
     /// differ by more than PHXBMIN (0.75 px); PHXBM (5) margin of the stored patch (px), PHXBN (9) samples along a
     /// segment at most (one every 0.5 px); the smear: the rotation of the frame over the exposure (pls.rs FrSh).
@@ -74,6 +152,9 @@ pub struct Opts {
     pub xb_min: Real,
     pub xb_m: i32,
     pub xb_n: usize,
+    /// (PHXBCONV) 1: a cross-blurred alignment that ran into the limit on its steps is not taken; 2: the damped
+    /// iteration (a step only when the rms residual gets lower, `align_xblur_damped`), always taken
+    pub xb_conv: u8,
     /// PHN (600): points wanted (per host camera with PHCAMS=2)
     pub n: i32,
     /// PHLEV (2): pyramid levels above the image
@@ -125,9 +206,38 @@ pub struct Opts {
     pub w2: bool,
     pub w2_sig: Real,
     pub w2_min: Real,
+    /// PHBLURW=k (0: off; needs the smear's inputs, PHXBLUR): an observation of a grey camera made by a patch alignment
+    /// gets a direction weight for its motion blur (`Ob::wm`, on top of PHW2's): along the smear segment of its pixel
+    /// (the body's rotation over the exposure, b px long) the weight is 1 / sqrt(1 + (k b)^2), across it 1
+    /// (track.rs `View::blur_wm`)
+    pub blur_w: Real,
+    /// PHDCX<c>, PHDCY<c> (0, 0; experimental): a constant shift of camera c's measured pixels, given in the
+    /// camera's full-size pixels, taken out on the way to the estimator (track.rs `to_est`): a static decentering of
+    /// the factory model as the camera's own rows show it (the tracking itself is not touched). Stored in the front
+    /// end's pixels of the camera (an auxiliary camera's level). Zero: the code before.
+    pub dc: [V2; crate::MAXCAM],
     /// PHSZ (.9), PHSU (.1): correlation of a stereo match at creation; margin of an ambiguous one
     pub sz: Real,
     pub su: Real,
+    /// PHEPI (0: off; px): the other camera's observation of a live point is taken from the epipolar curve of the
+    /// point's host-camera pixel in the same frame (track.rs `obs_epi`): the alignment starts on the curve and an
+    /// alignment that ends farther than this from it is not taken
+    pub epi: Real,
+    /// PHTEPI (0: off; px): the host camera's observation of a point whose depth is still uncertain is taken from the
+    /// segment of its epipolar curve in the new frame (track.rs `obs_tepi`): the curve of the point as its inverse
+    /// distance runs over the estimator's value +- PHTEPIK (3) standard deviations (`Pt::sr`; the whole range
+    /// 0 .. rho_max while there is none), fattened by PHTEPI px for the uncertainty of the frame's predicted pose.
+    /// For points that are not mature, or at most PHTEPIAGE (10) frames old.
+    pub tepi: Real,
+    pub tepi_k: Real,
+    pub tepi_age: i32,
+    /// PHTEPIU (3; 0: the fixed width PHTEPI): the width of the band around the segment follows the estimator's
+    /// uncertainty of the predicted pose: sqrt(PHTEPI^2 + (PHTEPIU s)^2) px, s the largest standard deviation of the
+    /// point's predicted place under the error of the pose of the new frame relative to the last one
+    /// (`pred_pose_cov`: velocity, tilt and biases of the last frame over the interval). PHTEPI is then the part the
+    /// estimator does not know: the noise of the alignment and what the models leave out. While there is no
+    /// covariance of the last frame (the first frames after a start) nothing is refused.
+    pub tepi_u: Real,
     /// PHCORN (0): corner-like points only (ratio of the eigenvalues of the patch Hessian)
     pub corn: Real,
     /// PHCANDCORN (0): the candidate of a cell is the pixel of largest corner response (smaller eigenvalue of the
@@ -202,10 +312,16 @@ pub struct AuxO {
     /// PARTNER (1; -1: none): the other primary camera, searched for the distance
     pub anchor: usize,
     pub partner: i32,
+    /// BLURP (RGBBLURP, 0: off): a point whose predicted blur in its image (px of the image as used) is longer is not
+    /// aligned there in that frame (track.rs `blur_gate`)
+    pub blurp: Real,
+    /// BLURTE (RGBBLURTE ms, 0: none; s here): the point gate lets every point pass in an image whose exposure is at or
+    /// under that
+    pub blurte: Real,
 }
 impl Default for AuxO {
     fn default() -> Self {
-        AuxO { use_: 0, n: 0, lev: 1, w: 1.0, max_r: 300.0, fast: true, host: 0, try_: 0, anchor: 0, partner: 1 }
+        AuxO { use_: 0, n: 0, lev: 1, w: 1.0, max_r: 300.0, fast: true, host: 0, try_: 0, anchor: 0, partner: 1, blurp: 0.0, blurte: 0.0 }
     }
 }
 impl Default for Opts {
@@ -217,6 +333,7 @@ impl Default for Opts {
             xb_min: 0.75,
             xb_m: 5,
             xb_n: 9,
+            xb_conv: 0,
             n: 600,
             lev: 2,
             cell: 10,
@@ -237,14 +354,22 @@ impl Default for Opts {
             max_d: 8.0,
             floor: 4.0,
             grad: 7.0,
+            mask: Mask { d: [&[], &[]], w: 0 },
             max_r: 230.0,
             rho_max: 4.0,
             w: 1.0,
             w2: false,
             w2_sig: 10.0,
             w2_min: 0.3,
+            blur_w: 0.0,
+            dc: [V2::zeros(); crate::MAXCAM],
             sz: 0.9,
             su: 0.1,
+            epi: 0.0,
+            tepi: 0.0,
+            tepi_k: 3.0,
+            tepi_age: 10,
+            tepi_u: 3.0,
             corn: 0.0,
             cand_corn: false,
             far_frac: 1.0,
@@ -429,6 +554,10 @@ pub struct Photo {
     /// (HIST) finds of points of keyrigs accepted by the consensus, by frames since the loss (track.rs `id_gap_bin`):
     /// 0 by plain alignment, 1 by identification (HISTID)
     pub hi_gap: [[i64; 6]; 2],
+    /// (HISTFINDLOG) one line per point of a keyrig aligned in a frame (track.rs, the consensus)
+    pub(crate) hk_log: Option<std::io::BufWriter<std::fs::File>>,
+    /// (HISTNMIN2, HISTNBR) finds accepted in frames without a consensus: by the small median, by the neighbours
+    pub hk_few: [i64; 2],
     /// (HISTIDLOG) one line per identification
     pub(crate) hi_log: Option<std::io::BufWriter<std::fs::File>>,
     /// PHOTO: 0 off, 1 in addition to the corner tracks of the tracks file, 2 instead of them
@@ -449,6 +578,9 @@ pub struct Photo {
     pub o: Opts,
     /// (PHRENEW, renew.rs) renewing the templates: switches, the frame's alignments, counts
     pub rn: renew::Renew,
+    /// (PHMASK with a list) per camera the masks to come, (time from which it holds, file), and the next one
+    pub(crate) mask_tl: [Vec<(f64, String)>; 2],
+    pub(crate) mask_i: [usize; 2],
     pub(crate) dir: String,
     /// image file of each frame ("" none)
     pub(crate) file: Vec<String>,
@@ -509,6 +641,13 @@ pub struct Photo {
     /// ... of which: not corner-like, not found in the anchor image, refused by the caps on far / mono points
     /// ... and (before the tries): candidates outside the field of view of the anchor camera
     pub stata: [[i64; 11]; crate::MAXCAM],
+    /// (BLURP; RGBBLURP) the point gate, by camera: alignments in its image considered (blur predicted) and skipped by
+    /// case (followed primary point, point made on it, new candidate: [2 case], [2 case + 1]); not predicted: the point
+    /// does not project there [6], no exposure or the interval outside the motion table [7]; the predicted blurs (px)
+    pub blp: [[i64; 8]; crate::MAXCAM],
+    pub blv: Vec<Vec<f32>>,
+    /// (BLURLOG; RGBBLURLOG) the per-frame log, by camera
+    pub(crate) bl_log: Vec<Option<std::io::BufWriter<std::fs::File>>>,
     /// decoding and pyramid time of its images (s)
     pub ta: [f64; crate::MAXCAM],
     /// made dormant, candidates, with a peak, frames with consensus, found again, frames, dormant dropped (cap), in
@@ -620,6 +759,20 @@ pub(crate) fn ph_world(w: &Win, p: &Pt, f: &V3) -> (V3, Real) {
     (rw * V3::new(f[0], f[1], 1.0) + f[2] * ca, f[2])
 }
 
+/// (PHTEPI) the centre of the point's host camera in the world as `ph_world` takes it: the homogeneous position of
+/// the point with its inverse distance changed by d is `ph_world` + d (this centre, 1)
+pub(crate) fn ph_anchor(w: &Win, p: &Pt) -> V3 {
+    if p.hh >= 0 {
+        let x = &w.hist.rigs[p.hh as usize].fr.x;
+        x.p + x.r * w.tc[p.hcam]
+    } else if w.cfg.host && p.hi >= 0 && (p.hi as usize) < w.fr.len() && w.fr[p.hi as usize].id == p.host {
+        let x = &w.fr[p.hi as usize].x;
+        x.p + x.r * w.tc[p.hcam]
+    } else {
+        p.ca
+    }
+}
+
 /// current parameters of a point: one that is not being observed (no raw observation, three rows) is not a variable
 /// of the solves, its value is the one its rows give (as `add_frame` does when it is seen again)
 pub(crate) fn ph_value(w: &Win, p: &Pt, dl: &V) -> V3 {
@@ -634,7 +787,7 @@ pub(crate) fn ph_value(w: &Win, p: &Pt, dl: &V) -> V3 {
     p.f
 }
 
-fn read_cal(path: &str, aria: bool, th_max: Real) -> Option<[Kb; 2]> {
+fn read_cal(path: &str, aria: bool, radtan: bool, th_max: Real) -> Option<[Kb; 2]> {
     let txt = std::fs::read_to_string(path).ok()?;
     let mut it = txt.split_ascii_whitespace().map(|t| t.parse::<f64>().ok());
     let mut next = || -> Option<Real> { it.next()?.map(|x| x as Real) };
@@ -662,6 +815,12 @@ fn read_cal(path: &str, aria: bool, th_max: Real) -> Option<[Kb; 2]> {
             for i in 0..4 {
                 k.k[i] = next()?;
             }
+            if radtan {
+                // pinhole with radial-tangential distortion: fx fy cx cy k1 k2 p1 p2 k3 per camera
+                k.radtan = true;
+                k.ak[0] = next()?;
+                k.th_max = k.radtan_limit(th_max);
+            }
         }
     }
     Some(kb)
@@ -671,9 +830,19 @@ fn read_cal(path: &str, aria: bool, th_max: Real) -> Option<[Kb; 2]> {
 pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     let ph = &mut e.ph;
     ph.id0 = e.last_fr.len() as i32;
+    // (PHID0=<id>, replays of a stored observation log: there `last_fr` covers every id of the log, so without this
+    // every row counts as a corner track for the rules that tell the kinds apart by the id: the row-time model's
+    // smear length, the label-map rules, the photometric gates. Give the first photometric id of the log.)
+    if let Some(v) = env_str("PHID0") {
+        ph.id0 = crate::fmt::atof(&v) as i32;
+    }
     ph.mode = env("PHOTO", 0.0) as i32;
     ph.pre_id = -1;
     if let Some(p) = env_str("OBSLOG") {
+        // (the lines carry the square root of the alignment's Hessian: the table of the alignments is kept)
+        if p != "/dev/null" {
+            OBS_H_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         ph.obs_log = if ph.obs_base == 0 {
             std::fs::File::create(&p).ok().map(std::io::BufWriter::new)
         } else {
@@ -693,15 +862,35 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
         };
         ph.obs_path = p;
     }
+    if let Some(p) = env_str("OBSUSE") {
+        obs_use_start(&p, ph.obs_base);
+    }
+    if let Some(p) = env_str("INGLOG") {
+        ing_start(&p, ph.obs_base);
+    }
+    if let Some(p) = env_str("INGLOG6") {
+        if ph.obs_base > 0 {
+            eprintln!("INGLOG6: a later segment of a restarted run: the records continue the same file (no markers)");
+        }
+        ing6_start(&p);
+    }
+    if let Some(p) = env_str("INGLOG8") {
+        crate::inglog8::start(&p);
+    }
     let o = &mut ph.o;
     o.sky_el = env("SKYEL", -100.0);
     o.sky_rho = env("SKYRHO", 0.02);
     o.sky_age = env("SKYAGE", 3.0) as i32;
     if let Some(p) = env_str("PHCAL") {
-        if let Some(kb) = read_cal(&p, env("PHARIA", 0.0) > 0.0, env("PHTHMAX", 1.45)) {
+        if let Some(kb) = read_cal(&p, env("PHARIA", 0.0) > 0.0, env("PHRADTAN", 0.0) > 0.0, env("PHTHMAX", 1.45)) {
             ph.kb = kb;
             ph.kb_ok = true;
         }
+    }
+    // (PHBLURW) the direction weight of the motion blur of the grey cameras
+    o.blur_w = env("PHBLURW", 0.0).max(0.0);
+    if o.blur_w > 0.0 {
+        eprintln!("PHBLURW {}: an observation of a grey camera made by a patch alignment is weighted by 1 / sqrt(1 + ({} b)^2) along the smear segment of its pixel (the body's rotation over the exposure, b px), 1 across it; an observation without a smear (no exposure, PHXBLUR off) keeps its weight", g6(o.blur_w), g6(o.blur_w));
     }
     // (PHW2) the direction weights of the alignments
     o.w2 = env("PHW2", 0.0) > 0.0;
@@ -746,6 +935,35 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     o.floor = env("PHFLOOR", 4.0);
     o.grad = env("PHGRAD", 7.0);
     o.max_r = env("PHMAXR", 230.0);
+    if let Some(p) = env_str("PHMASK") {
+        for (c, f) in p.split(',').take(2).enumerate() {
+            if f.is_empty() {
+                continue;
+            }
+            if f.ends_with(".txt") {
+                match mask_list(f) {
+                    Ok(l) => ph.mask_tl[c] = l,
+                    Err(e) => {
+                        eprintln!("PHMASK: {}", e);
+                        return false;
+                    }
+                }
+                eprintln!("photo: masks of camera {}: {}, {} while the recording runs", c, f, ph.mask_tl[c].len());
+                continue;
+            }
+            match read_mask(f, o.mask.w) {
+                Some((w, d)) => {
+                    eprintln!("photo: mask of camera {}: {} ({:.1} % of the image is the vehicle)", c, f, 100.0 * d.iter().filter(|&&v| v == 0).count() as f64 / d.len() as f64);
+                    o.mask.d[c] = d;
+                    o.mask.w = w;
+                }
+                None => {
+                    eprintln!("PHMASK: {} is not an 8-bit grey PNG (of the width of the other camera's mask)", f);
+                    return false;
+                }
+            }
+        }
+    }
     ph.pat.set(env("PHR", 2.0) as i32);
     o.gamma = env("PHGAMMA", 1.0) > 0.0;
     o.trace = env("PHTRACE", 5.0) as i32;
@@ -759,11 +977,22 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     o.near_d = env("PHNEARD", 0.5);
     o.sz = env("PHSZ", 0.9);
     o.su = env("PHSU", 0.1);
+    o.epi = env("PHEPI", 0.0);
+    o.tepi = env("PHTEPI", 0.0);
+    o.tepi_k = env("PHTEPIK", 3.0);
+    o.tepi_age = env("PHTEPIAGE", 10.0) as i32;
+    o.tepi_u = env("PHTEPIU", 3.0).max(0.0);
     o.block_thr = env("PHBLOCK", 0.0) as i32;
     o.hor_el = env("HOREL", -100.0);
     o.w = env("PHW", 1.0);
     o.w2_sig = env("PHW2SIG", o.sig);
     o.w2_min = env("PHW2MIN", env("SIGPX", 0.3));
+    for k in 0..crate::MAXCAM {
+        o.dc[k] = V2::new(env(&format!("PHDCX{}", k), 0.0), env(&format!("PHDCY{}", k), 0.0));
+        if o.dc[k] != V2::zeros() {
+            eprintln!("photo: constant shift of camera {}'s measured pixels taken out: {} {} full-size px (PHDCX{} PHDCY{}, experimental)", k, g6(o.dc[k].x), g6(o.dc[k].y), k, k);
+        }
+    }
     if o.w2 {
         if crate::gpu::on() {
             // (the GPU front end makes its observations with the scalar weight, and the GPU solve and residual store
@@ -795,6 +1024,11 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     o.xb_min = env("PHXBMIN", 0.75);
     o.xb_m = env("PHXBM", 5.0) as i32;
     o.xb_n = (env("PHXBN", 9.0) as usize).max(1);
+    o.xb_conv = env("PHXBCONV", 0.0) as u8;
+    if o.xb_conv > 2 {
+        eprintln!("PHXBCONV={}: 0, 1 (a cross-blurred alignment at the limit on its steps is not taken) or 2 (damped iteration)", o.xb_conv);
+        return false;
+    }
     if o.xblur {
         let what = if o.xb_mode == 2 {
             "mode 2: the template and the image smeared only with the extras of the smallest common blur".to_string()
@@ -819,6 +1053,8 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     ph.idxa = vec![Vec::new(); crate::MAXCAM];
     ph.srca = vec![String::new(); crate::MAXCAM];
     ph.filea = vec![Vec::new(); crate::MAXCAM];
+    ph.blv = vec![Vec::new(); crate::MAXCAM];
+    ph.bl_log = (0..crate::MAXCAM).map(|_| None).collect();
     for k in 2..e.w.tm.n {
         let r = &e.w.tm.c[k];
         if r.fe != crate::rig::FeRole::Aux {
@@ -846,6 +1082,40 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
             eprintln!("photo: camera {}: CAM{}_ANCHOR / CAM{}_PARTNER are primary cameras (0, 1), different", k, k, k);
             return false;
         }
+        // (BLURP; RGBBLURP: timing.rs checked it and widened the motion tables) the point gate; (BLURLOG) its log
+        a.blurp = r.blurp as Real;
+        a.blurte = r.blurte as Real;
+        if a.blurp > 0.0 && a.blurte > 0.0 {
+            eprintln!("photo: {}: BLURTE {} ms: the point gate lets every point pass in an image with an exposure at or under that", r.name, g6(1e3 * a.blurte));
+        }
+        if a.blurp > 0.0 {
+            eprintln!(
+                "photo: {}: {} {} px: a point is not aligned in its image when the motion of its projection over the exposure of its row (the body at the row time -/+ half the exposure, the point's current distance; a new candidate: at infinity, again with the distance of the partner camera's search) is longer",
+                r.name,
+                if leg { "RGBBLURP".to_string() } else { format!("CAM{}_BLURP", k) },
+                g6(a.blurp)
+            );
+        }
+        if let Some(p) = r.blurlog.as_ref() {
+            // (a later segment of a restarted run continues the file)
+            let f = if ph.obs_base == 0 { std::fs::File::create(p) } else { std::fs::OpenOptions::new().append(true).open(p) };
+            match f {
+                Ok(f) => {
+                    let mut l = std::io::BufWriter::new(f);
+                    if ph.obs_base == 0 {
+                        let _ = writeln!(
+                            l,
+                            "# frame, frame stamp (s), image stamp (s), exposure (ms), predicted rotational smear (px of the image as used, mrad; largest of top/centre/bottom rows), dropped by the frame gate (0/1), point gate: alignments considered, skipped, predicted blur p10 p50 p90 (px; NaN: none)"
+                        );
+                    }
+                    ph.bl_log[k] = Some(l);
+                }
+                Err(er) => {
+                    eprintln!("photo: {}: cannot write the blur log {}: {}", r.name, p, er);
+                    return false;
+                }
+            }
+        }
         let s = (2.0 as Real).powi(a.lev);
         let mut kf = kf0;
         if kf.aria {
@@ -868,6 +1138,8 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
         kl.cx = (kf.cx + 0.5) / s - 0.5;
         kl.cy = (kf.cy + 0.5) / s - 0.5;
         ph.kba[k] = kl;
+        // (PHDC) the shift in the pixels of the camera's level
+        o.dc[k] /= s;
         a.max_r = ge("MAXR", "RGBMAXR", r.radius - 60.0) / s;
         a.w = ge("W", "RGBW", 1.0) * kl.fx / ph.kb[0].fx.max(1e-9);
         ph.idxa[k] = r.idx.clone();
@@ -975,6 +1247,42 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
         }
         eprintln!("PHCANDCORN: the candidate of a cell is its pixel of largest corner response (smaller eigenvalue of the structure tensor over {} x {} pixels) above the gradient threshold", 2 * ph.pat.r + 1, 2 * ph.pat.r + 1);
     }
+    // (PHALIGNIT, PHALIGNTOL, align.rs `stop`) the stop rule of the alignments of the CPU front end
+    if align::stop() != (12, 0.01) {
+        if ph.on_gpu() {
+            eprintln!("PHALIGNIT / PHALIGNTOL: not with the front end on the GPU (its alignments run on the device)");
+            return false;
+        }
+        eprintln!("PHALIGNIT / PHALIGNTOL: an alignment takes at most {} steps and ends at the first step under {} px (12 and 0.01 without the switches)", align::stop().0, align::stop().1);
+    }
+    // (PHALIGNDAMP, align.rs `align_damped`) the damped iteration for the alignments of the CPU front end
+    if align::damp() {
+        if ph.on_gpu() || align::sat_thr().is_some() {
+            eprintln!("PHALIGNDAMP: not with the front end on the GPU nor with PHSATMASK");
+            return false;
+        }
+        eprintln!("PHALIGNDAMP: a step of an alignment is taken only when the rms residual gets lower (else halved, to the stop tolerance)");
+    }
+    // (PHSATMASK, align.rs `sat_thr`) saturated samples left out of every alignment of the CPU front end
+    if let Some(thr) = align::sat_thr() {
+        if ph.on_gpu() {
+            eprintln!("PHSATMASK: not with the front end on the GPU (its alignments are summed on the device)");
+            return false;
+        }
+        if !ph.o.gamma {
+            eprintln!("PHSATMASK: needs the square-root images (PHGAMMA=1)");
+            return false;
+        }
+        if img::hp_sigma() > 0.0 {
+            eprintln!("PHSATMASK: not with PHHP (the high-passed images are not intensities)");
+            return false;
+        }
+        eprintln!(
+            "PHSATMASK={}: a pattern sample is left out of the alignment cost when the template or the image value is at least {} (square-root units), at every level and in every camera; fewer than half kept: no alignment",
+            g6(thr * thr / 257.0),
+            g6(thr)
+        );
+    }
     // (SEMMASK, sem.rs) points on masked semantic classes dropped; the candidates are refused on the CPU path only
     for n in ["SEMMASK", "SEMLIVE"] {
         if env_str(n).map_or(false, |p| !p.is_empty()) && ph.on_gpu() {
@@ -998,6 +1306,9 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
             "PHRENEW: templates renewed after the solve: correlation at least {}, at least {} frames old, and smear shorter by {} px (0: off), or older than {} frames (0: off), or a singular value of the warp outside 1/{} .. {} (0: off), without a longer smear; log every {} frames (0: none)",
             g6(r.z), r.min, g6(r.sm), r.age, g6(r.warp), g6(r.warp), r.log
         );
+    }
+    if e.w.hist.o.on {
+        ph.hk_log = env_str("HISTFINDLOG").and_then(|v| std::fs::File::create(v).ok()).map(std::io::BufWriter::new);
     }
     // (HISTID, hist.rs) the identification of points of keyrigs with live points: alignments on the CPU only
     if e.w.hist.o.id {
@@ -1048,9 +1359,52 @@ pub fn photo_setup(e: &mut Brk, stamp: &[f64]) -> bool {
     found > 0
 }
 
+/// (PHTEPIU) Covariance of the error of the predicted pose of the new frame `f` RELATIVE to the newest frame of the
+/// window (state x, time T earlier), from the covariance S of that frame's 15 states the last solve left
+/// (`Brk::pred_cov`). The error of the frame's place in the world is shared with the points around it and moves
+/// nothing in the image; what moves the prediction is the error of the motion over the interval, in the body of the
+/// last frame
+///     translation   T d(R'v) + T^2 / 2 (d(R'g) - d ba),   d(R'u) = R' du + [R'u]x d theta
+///     rotation      -T d bg
+/// (the inertial noise over one interval is far below these). A rotation of the whole state about the vertical
+/// changes neither R'v nor R'g, so the heading the estimator cannot know does not enter. Returned in the coordinates
+/// of `boxplus` on the new frame: [position (world) | rotation (its body)].
+pub(crate) fn pred_pose_cov(e: &Brk, f: &Fr) -> Option<nalgebra::SMatrix<Real, 6, 6>> {
+    let l = e.w.fr.back()?;
+    if e.pred_cov_id != l.id || e.pred_cov.nrows() != 15 || e.pred_cov.ncols() != 15 {
+        return None;
+    }
+    let t = (f.t - l.t) as Real;
+    if !(t > 0.0 && t < 1.0) {
+        return None;
+    }
+    let rt = l.x.r.transpose();
+    let (vb, gb) = (rt * l.x.v, rt * e.w.g.grav);
+    let mut a = nalgebra::SMatrix::<Real, 6, 15>::zeros();
+    a.fixed_view_mut::<3, 3>(0, 3).copy_from(&(crate::nav::skew(&vb) * t + crate::nav::skew(&gb) * (0.5 * t * t)));
+    a.fixed_view_mut::<3, 3>(0, 6).copy_from(&(rt * t));
+    a.fixed_view_mut::<3, 3>(0, 9).copy_from(&(M3::identity() * (-0.5 * t * t)));
+    a.fixed_view_mut::<3, 3>(3, 12).copy_from(&(M3::identity() * (-t)));
+    let mut g = nalgebra::SMatrix::<Real, 6, 6>::zeros();
+    g.fixed_view_mut::<3, 3>(0, 0).copy_from(&l.x.r);
+    g.fixed_view_mut::<3, 3>(3, 3).copy_from(&(f.x.r.transpose() * l.x.r));
+    let s = M15::from_iterator(e.pred_cov.iter().cloned());
+    let ga = g * a;
+    let c = ga * s * ga.transpose();
+    if c.iter().all(|x| x.is_finite()) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
 /// HOOK (add_frame, after the prediction of the new frame `f`, which is not in the window yet): the photometric
 /// observations of the frame are appended to `obs` (PHOTO=2: replace it).
 pub fn photo_track(e: &mut Brk, f: &Fr, obs: &mut Vec<Ob>) {
+    // (PHTEPIU) the solves keep the newest frame's covariance from now on; what the last one left gives the
+    // uncertainty of this frame's predicted pose
+    e.pred_cov_on = e.ph.mode != 0 && e.ph.o.tepi > 0.0 && e.ph.o.tepi_u > 0.0;
+    e.w.pred_pc = if e.pred_cov_on { pred_pose_cov(e, f) } else { None };
     let Brk { w, pt, dead, last_fr, ph, .. } = e;
     ph.track(w, pt, dead, last_fr, f, obs);
 }
@@ -1162,7 +1516,10 @@ pub fn photo_after(e: &mut Brk) {
             ph.obs_thr = Some(ObsLogThread::start(log, ph.obs_base, ph.kb, kbf, w.cam));
         }
     }
-    let mut lines: Vec<(i32, usize, V2, u8)> = Vec::with_capacity(h.obs.len());
+    let mut lines: Vec<(i32, usize, V2, u8, [f64; 3])> = Vec::with_capacity(h.obs.len());
+    // (OBSLOG) the Hessians of this frame's alignments (the table starts again with the next frame)
+    let hon = obs_h_on();
+    let hmap = if hon { OBS_H.lock().unwrap().take().unwrap_or_default() } else { Default::default() };
     for ob in &h.obs {
         let kind = if ob.id < ph.id0 {
             0
@@ -1185,7 +1542,22 @@ pub fn photo_after(e: &mut Brk) {
         }
         // one line per observation the frame ends with: frame id camera pixel kind (as OBSLOG of fast.cpp)
         // (the pixel that was measured: with the camera intrinsics as states `ob.z` is shifted)
-        lines.push((ob.id, ob.cam, w.x.z0(h, ob), kind as u8));
+        let z0 = w.x.z0(h, ob);
+        let mut hh = [0.0f64; 3];
+        if hon && kind != 0 {
+            hh = obs_h_get(&hmap, ob.cam, &z0);
+            let c = ob.cam;
+            if c >= 2 && c < ph.kbf.len() && c < ph.kba.len() && ph.kbf[c].fx > 0.0 && ph.kba[c].fx > 0.0 {
+                // (an auxiliary camera: the alignment ran in its image at the front end's level, the log's pixels
+                // are those of the full-size image; s = d(front-end pixel) / d(full-size pixel))
+                let s = f64::from(ph.kba[c].fx) / f64::from(ph.kbf[c].fx);
+                for v in hh.iter_mut() {
+                    *v *= s * s;
+                }
+            }
+            hh = obs_h_root(&hh);
+        }
+        lines.push((ob.id, ob.cam, z0, kind as u8, hh));
     }
     if let Some(t) = ph.obs_thr.as_ref() {
         t.send(h.id, lines);
@@ -1211,24 +1583,35 @@ impl<W: Write> Write for Counted<W> {
 /// coordinates, kind) are sent; the thread projects them to pixels and prints the lines, in the order received. It
 /// returns the file offset at which each frame's lines begin (for `obs_log_cut`).
 pub(crate) struct ObsLogThread {
-    tx: Option<std::sync::mpsc::Sender<(i32, Vec<(i32, usize, V2, u8)>)>>,
+    tx: Option<std::sync::mpsc::Sender<(i32, Vec<(i32, usize, V2, u8, [f64; 3])>)>>,
     h: Option<std::thread::JoinHandle<Vec<(i32, u64)>>>,
     /// (after `finish`) the frames and the offsets their lines begin at
     marks: Vec<(i32, u64)>,
 }
 impl ObsLogThread {
     fn start(log: std::io::BufWriter<std::fs::File>, base: u64, kb: [Kb; 2], kbf: Vec<Kb>, cam: crate::cam::Camera) -> ObsLogThread {
-        let (tx, rx) = std::sync::mpsc::channel::<(i32, Vec<(i32, usize, V2, u8)>)>();
+        let (tx, rx) = std::sync::mpsc::channel::<(i32, Vec<(i32, usize, V2, u8, [f64; 3])>)>();
         let h = std::thread::spawn(move || {
             let mut log = Counted { w: log, n: base };
             let mut marks: Vec<(i32, u64)> = Vec::new();
+            // OBSLOGFULL=1: the pixels with all their digits (Rust's shortest representation that reads back as the
+            // same f64) instead of 4 decimals; the rest of the line as always
+            let full = env_str("OBSLOGFULL").is_some_and(|v| v != "0");
+            // three more columns: r00 r01 r11, the square root of the alignment's Hessian ("0 0 0": no alignment)
             for (fid, v) in rx {
                 marks.push((fid, log.n));
-                for (id, c, z, kind) in v {
+                for (id, c, z, kind, hh) in v {
+                    let hs = if hh == [0.0; 3] {
+                        " 0 0 0".to_string()
+                    } else {
+                        format!(" {:.5e} {:.5e} {:.5e}", hh[0], hh[1], hh[2])
+                    };
                     // (an auxiliary camera: pixels of its image at full size; the same format for every camera index)
                     let (px, ok) = if c < 2 { kb[c].proj(&cam.unproject(&z)) } else if c < kbf.len() && kbf[c].fx > 0.0 { kbf[c].proj(&cam.unproject(&z)) } else { (V2::zeros(), false) };
-                    if ok {
-                        let _ = writeln!(log, "{} {} {} {:.4} {:.4} {}", fid, id, c, px.x, px.y, kind);
+                    if ok && full {
+                        let _ = writeln!(log, "{} {} {} {} {} {}{}", fid, id, c, f64::from(px.x), f64::from(px.y), kind, hs);
+                    } else if ok {
+                        let _ = writeln!(log, "{} {} {} {:.4} {:.4} {}{}", fid, id, c, px.x, px.y, kind, hs);
                     }
                 }
             }
@@ -1237,7 +1620,7 @@ impl ObsLogThread {
         });
         ObsLogThread { tx: Some(tx), h: Some(h), marks: Vec::new() }
     }
-    fn send(&self, fid: i32, v: Vec<(i32, usize, V2, u8)>) {
+    fn send(&self, fid: i32, v: Vec<(i32, usize, V2, u8, [f64; 3])>) {
         if let Some(tx) = self.tx.as_ref() {
             let _ = tx.send((fid, v));
         }
@@ -1253,11 +1636,266 @@ impl ObsLogThread {
     }
 }
 
+/// (OBSLOG) Every line of the observation log ends with three numbers after the kind: `r00 r01 r11`, the
+/// upper-triangular R with R'R = H, H the symmetric 2x2 Gauss-Newton Hessian of the photometric alignment that
+/// measured the observation (`AlignOut::h`, align.rs: at level 0, per unit intensity variance, the gradient-noise
+/// floor subtracted from its eigenvalues; the input of `sqrt_info` and `w2_rel`), in the pixel axes (x, y) of the
+/// image the line's pixel is in: for the two primary cameras the image of the alignment, for an auxiliary camera
+/// its full-size image (R times the front end's reduction of that image, as the pixel). No intensity sigma and no
+/// floor on the position sigma are applied: the square-root information of the pixel is R / sigma_i, to be floored
+/// by the reader. A Hessian without information in one direction (an edge) gives r11 = 0. "0 0 0": an observation
+/// without an alignment (a row of the tracks file, the observation of a new point in the frame of its template, a
+/// replayed log's row, the GPU front end): no information on its shape, the reader takes its constant sigma.
+/// The Hessians wait in a table from the alignment to the end of the frame, keyed by camera and the measured
+/// coordinates (1e-4 of the whitened unit); nothing of the estimator reads it.
+static OBS_H_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+type ObsHMap = std::collections::HashMap<(usize, i64, i64), [f64; 3]>;
+static OBS_H: std::sync::Mutex<Option<ObsHMap>> = std::sync::Mutex::new(None);
+/// the table of the alignments' Hessians is kept (an observation log is written)
+#[inline]
+pub(crate) fn obs_h_on() -> bool {
+    OBS_H_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn obs_h_key(z: &V2) -> (i64, i64) {
+    ((f64::from(z.x) * 1e4).round() as i64, (f64::from(z.y) * 1e4).round() as i64)
+}
+/// (OBSLOG) the Hessian `h` of the alignment that measured `z` in camera c (of two at the same place: the one with
+/// the larger trace, whatever the order they come in)
+pub(crate) fn obs_h_put(c: usize, z: &V2, h: &align::M2) {
+    let (a, b) = obs_h_key(z);
+    let v = [f64::from(h[(0, 0)]), f64::from(h[(0, 1)]), f64::from(h[(1, 1)])];
+    let mut g = OBS_H.lock().unwrap();
+    let e = g.get_or_insert_with(ObsHMap::default).entry((c, a, b)).or_insert(v);
+    if v[0] + v[2] > e[0] + e[2] {
+        *e = v;
+    }
+}
+/// (h00, h01, h11) of a symmetric positive semi-definite H -> (r00, r01, r11) of the upper-triangular R with
+/// R'R = H; a pivot that is not positive is taken as 0 (its row of R is zero); never NaN
+pub(crate) fn obs_h_root(h: &[f64; 3]) -> [f64; 3] {
+    if !(h[0].is_finite() && h[1].is_finite() && h[2].is_finite()) {
+        return [0.0; 3];
+    }
+    if h[0] > 0.0 {
+        let r00 = h[0].sqrt();
+        let r01 = h[1] / r00;
+        [r00, r01, (h[2] - r01 * r01).max(0.0).sqrt()]
+    } else {
+        [0.0, 0.0, h[2].max(0.0).sqrt()]
+    }
+}
+fn obs_h_get(m: &ObsHMap, c: usize, z: &V2) -> [f64; 3] {
+    let (a, b) = obs_h_key(z);
+    for da in [0, -1, 1] {
+        for db in [0, -1, 1] {
+            if let Some(v) = m.get(&(c, a + da, b + db)) {
+                return *v;
+            }
+        }
+    }
+    [0.0; 3]
+}
+/// (OBSUSE=<file>) the use log: what became of each observation of the observation log (OBSLOG), one line
+/// `frame id camera code` per observation when its fate is decided: 1 linearized into the block (its rows entered the
+/// filter's information), 2 refused at linearization by the gate, 3 refused at linearization (behind the camera),
+/// 4 still a raw factor of the window when the run ended (it entered the last solves only). An observation of the
+/// log without a line here never entered the block (point never admitted, track struck out or removed by the label
+/// maps, immature point on a leaving non-keyframe, ...). Markers mirror the observation log's cuts: `S <base>` at every
+/// start (the lines since the last `C` belong to a discarded start when another `S` follows), `C <h>` when a restart
+/// keeps the ended segment up to frame h (-1: none of this start's frames; the lines of later frames go). Writing it
+/// changes nothing in the estimate. Process-wide (a restart makes a new `Brk`), flushed at the end of the run.
+static OBS_USE: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
+static OBS_USE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (OBSUSE with PLACE, place.rs) the tie log `<OBSUSE file>.tie`: one line per point made in a place rig,
+/// `frame id file_id rig_frame cam cam2`: the frame whose row made the point; its identifier in the use log (the
+/// reader's); the identifier of the same track in the tracks file ("O" and "K" rows); the place frame that hosts it
+/// (index of its "F" block); the rig camera whose "K" pixel gives the bearing (the first "K" row of that identifier
+/// and camera in the place frame's block); the rig's second camera when its "K" pixel gave the inverse distance, else
+/// -1. The use log's lines of that identifier from that frame on, until the next tie line of the identifier, are the
+/// point's observations (pixel and sigma: the "O" row of that frame, file identifier and camera in the tracks file).
+/// The markers `S` and `C` are those of the use log.
+static OBS_TIE: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
+/// a line to the tie log
+pub fn obs_tie_write(s: &str) {
+    if let Some(w) = OBS_TIE.lock().unwrap().as_mut() {
+        let _ = writeln!(w, "{}", s);
+    }
+}
+/// the use log is written
+pub fn obs_use_on() -> bool {
+    OBS_USE_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn obs_use_start(path: &str, base: u64) {
+    let mut g = OBS_USE.lock().unwrap();
+    if g.is_none() {
+        match std::fs::File::create(path) {
+            Ok(f) => {
+                *g = Some(std::io::BufWriter::with_capacity(1 << 20, f));
+                OBS_USE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(err) => eprintln!("OBSUSE: cannot create {}: {}", path, err),
+        }
+        if g.is_some() && crate::config::env("PLACE", 0.0) > 0.0 {
+            let tp = format!("{}.tie", path);
+            match std::fs::File::create(&tp) {
+                Ok(f) => *OBS_TIE.lock().unwrap() = Some(std::io::BufWriter::new(f)),
+                Err(err) => eprintln!("OBSUSE: cannot create {}: {}", tp, err),
+            }
+        }
+    }
+    if let Some(w) = g.as_mut() {
+        let _ = writeln!(w, "S {}", base);
+    }
+    drop(g);
+    obs_tie_write(&format!("S {}", base));
+}
+/// lines (frame, point id, camera, code) to the use log
+pub fn obs_use_write(v: &[(i32, i32, usize, u8)]) {
+    if v.is_empty() || !obs_use_on() {
+        return;
+    }
+    if let Some(w) = OBS_USE.lock().unwrap().as_mut() {
+        for &(f, id, c, k) in v {
+            let _ = writeln!(w, "{} {} {} {}", f, id, c, k);
+        }
+    }
+}
+fn obs_use_mark(s: &str) {
+    if let Some(w) = OBS_USE.lock().unwrap().as_mut() {
+        let _ = writeln!(w, "{}", s);
+    }
+    obs_tie_write(s);
+}
+static ING_LOG: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
+static ING_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (INGLOG=<file>) the ingestion log is written: one line per observation judged by `ingest_ob` (slide.rs), linearized
+/// (code 1) or gated (code 2), with what the filter froze: frame id camera code newest_frame | r0 (2, the row's residual
+/// at its linearization point, whitened: sigma units) | r (2, at the current estimates, what the Huber weight and the gate
+/// judge) |r| sw (Huber factor of the row, NaN when gated) | PLS shift c (2, in z units = SIGPX pixels at the image
+/// centre) | time of the row against the stamp (ms: PLS d, or the RGB row time) | rho_lin rho sd(rho) host_cam
+/// host_frame | the row's Jacobian on the observer's attitude (2 x 3, row-major) | on the host's attitude (2 x 3; 0
+/// without host). Markers `S <base>` and `C <h>` as the use log. Writing it changes nothing in the estimate.
+pub fn ing_on() -> bool {
+    ING_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn ing_start(path: &str, base: u64) {
+    let mut g = ING_LOG.lock().unwrap();
+    if g.is_none() {
+        match std::fs::File::create(path) {
+            Ok(f) => {
+                *g = Some(std::io::BufWriter::with_capacity(1 << 22, f));
+                ING_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(err) => eprintln!("INGLOG: cannot create {}: {}", path, err),
+        }
+    }
+    if let Some(w) = g.as_mut() {
+        let _ = writeln!(w, "S {}", base);
+    }
+}
+/// lines to the ingestion log
+pub fn ing_write(v: &[String]) {
+    if v.is_empty() || !ing_on() {
+        return;
+    }
+    if let Some(w) = ING_LOG.lock().unwrap().as_mut() {
+        for s in v {
+            let _ = writeln!(w, "{}", s);
+        }
+    }
+}
+static ING6_LOG: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
+static ING6_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (INGLOG6=<file>) the binary ingestion log: one record of 712 bytes (little-endian) per row entered by `ingest_ob`
+/// (slide.rs; code 1), what the frozen row is: e(dev) = sw (r + J (dev - dev_now)), dev the deviations the row's
+/// columns are on (frames: boxminus(x, lin) = (p - p_lin, log(R_lin' R), v - v_lin); point: f - lin; camera rotation:
+/// log(Rc0' Rc); camera position: tc - tc0; intrinsics: value - mean; time states: value - reference), J unweighted
+/// by sw, at the linearization points (FEJ), and the row entered = sw (J dev - (J dev_now - r + zs)) = sw J dev - d
+/// (zs: CALINTAT, the observation's shift to the intrinsics' Gz at the prediction; r - zs is the residual the row is on).
+///   i32 x 8   frame id, point id, camera, code (1), newest frame id, host frame id (-1), host camera, nk
+///   f64 x 15  observer p (now), observer p (lin), host p (now), host p (lin), point origin (the host camera now)
+///   f32 x 140 sw, r (2, at the current estimates), r at the linearization points (2), d (2, entered rhs);
+///             point f (3: u v rho), lin (3), chart ra (9, row-major); observer q now (4: w x y z), q lin (4),
+///             v now (3), v lin (3); host q now (4), q lin (4); J: point (2x3, on f - lin), observer pose (2x6:
+///             position, attitude), observer velocity (2x3, RGB rolling shutter), host pose (2x6), observing camera
+///             rotation (2x3), observing camera position (2x3), host camera position (2x3) (all row-major);
+///             cal_delta of the observing and of the host camera (3 + 3), tc obs (3), tc0 obs (3), tc host (3),
+///             tc0 host (3); intrinsics J (2 x 4, first nk used; as entered: -w Gz) and their deviations (4); time
+///             states J (2 x 2: per state its 2 entries) and deviations (2) and present flags (2); body chart flag,
+///             lifted flag; zs (2)
+/// Writing it changes nothing in the estimate.
+pub fn ing6_on() -> bool {
+    ING6_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn ing6_start(path: &str) {
+    let mut g = ING6_LOG.lock().unwrap();
+    if g.is_none() {
+        match std::fs::File::create(path) {
+            Ok(f) => {
+                *g = Some(std::io::BufWriter::with_capacity(1 << 22, f));
+                ING6_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(err) => eprintln!("INGLOG6: cannot create {}: {}", path, err),
+        }
+    }
+}
+/// records to the binary ingestion log
+pub fn ing6_write(b: &[u8]) {
+    if b.is_empty() || !ing6_on() {
+        return;
+    }
+    if b.len() % 712 != 0 {
+        eprintln!("INGLOG6: a record of {} bytes, not a multiple of 712", b.len());
+    }
+    if let Some(w) = ING6_LOG.lock().unwrap().as_mut() {
+        let _ = w.write_all(b);
+    }
+}
+fn ing_mark(s: &str) {
+    if let Some(w) = ING_LOG.lock().unwrap().as_mut() {
+        let _ = writeln!(w, "{}", s);
+    }
+}
+/// (end of the run) the observations still raw in the window (code 4), then the file flushed
+fn obs_use_end(e: &Brk) {
+    if let Some(w) = ING_LOG.lock().unwrap().as_mut() {
+        let _ = w.flush();
+    }
+    if let Some(w) = ING6_LOG.lock().unwrap().as_mut() {
+        let _ = w.flush();
+    }
+    crate::inglog8::flush();
+    if !obs_use_on() {
+        return;
+    }
+    let mut v = Vec::new();
+    for f in &e.w.fr {
+        for o in &f.obs {
+            if o.id >= 0 {
+                v.push((f.id, o.id, o.cam, 4u8));
+            }
+        }
+    }
+    obs_use_write(&v);
+    if let Some(w) = OBS_USE.lock().unwrap().as_mut() {
+        let _ = w.flush();
+    }
+    if let Some(w) = OBS_TIE.lock().unwrap().as_mut() {
+        let _ = w.flush();
+    }
+}
+
 /// HOOK (main, a restart after a divergence or a loss of tracking that keeps the ended segment, OBSLOG): the log is
 /// completed and cut back to the end of frame `h`, the segment's last kept frame (None: no pose kept, every line of
 /// this start is cut); the lines of the frames after it (up to the declaration) go. Returns the length left, from
 /// which the next segment continues the log (`obs_base`); None without OBSLOG.
 pub fn obs_log_cut(e: &mut Brk, h: Option<i32>) -> Option<u64> {
+    if obs_use_on() {
+        obs_use_mark(&format!("C {}", h.unwrap_or(-1)));
+    }
+    if ing_on() {
+        ing_mark(&format!("C {}", h.unwrap_or(-1)));
+    }
     let ph = &mut e.ph;
     // (not a regular file, e.g. /dev/null: made again at every start, as before)
     if ph.obs_path.is_empty() || !std::fs::metadata(&ph.obs_path).map_or(false, |m| m.is_file()) {
@@ -1297,6 +1935,7 @@ impl Drop for ObsLogThread {
 
 /// HOOK (main, at the end of a `real` run)
 pub fn photo_done(e: &mut Brk) {
+    obs_use_end(e);
     let ph = &mut e.ph;
     if let Some(mut log) = ph.obs_log.take() {
         let _ = log.flush();
@@ -1310,8 +1949,60 @@ pub fn photo_done(e: &mut Brk) {
     eprintln!("  observations the frames ended with: corners {}, photometric {}, of points found again {}", ph.obs_out[0], ph.obs_out[1], ph.obs_out[2]);
     sem::finish(ph);
     sem::report(ph);
+    {
+        let (n0, nc) = (align::AL0[0].load(std::sync::atomic::Ordering::Relaxed), align::AL0[1].load(std::sync::atomic::Ordering::Relaxed));
+        if n0 > 0 {
+            eprintln!("  alignments (CPU, finest level run): {}; ended there by the limit on the steps {} ({:.1} %){}", n0, nc, 100.0 * nc as f64 / n0 as f64, if align::damp() { "; PHALIGNDAMP" } else { "" });
+        }
+    }
+    if ph.mode != 0 && ph.o.tepi > 0.0 {
+        let ld = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        let (n, on, res, off, lost) = (ld(&track::TEPI[0]), ld(&track::TEPI[1]), ld(&track::TEPI[2]), ld(&track::TEPI[3]), ld(&track::TEPI[4]));
+        let pc = |k: u64| g6(100.0 * k as Real / n.max(1) as Real);
+        eprintln!(
+            "  PHTEPI {} px, {} sd, age {}: host-camera observations of points with uncertain depth {}: the free alignment ended on the segment {} ({} %), off it and found by the search along the segment {} ({} %), off it and not found {} ({} %), not aligned at all {} ({} %); of them with a depth sd {} %, mean length of the segment {} px",
+            g6(ph.o.tepi), g6(ph.o.tepi_k), ph.o.tepi_age, n, on, pc(on), res, pc(res), off, pc(off), lost, pc(lost), pc(ld(&track::TEPI[5])), g6(1e-3 * ld(&track::TEPI[6]) as Real / n.max(1) as Real)
+        );
+        if ph.o.tepi_u > 0.0 {
+            let (nu, su, mu, wu) = (ld(&track::TEPIU[0]), ld(&track::TEPIU[1]), ld(&track::TEPIU[2]), ld(&track::TEPIU[3]));
+            eprintln!(
+                "  PHTEPIU {}: the width of the band follows the uncertainty of the predicted pose for {} of them ({} %): mean {} px, largest {} px, above twice PHTEPI {} %; without a covariance of the last frame, not tested: {} ({} %)",
+                g6(ph.o.tepi_u), nu, pc(nu), g6(1e-3 * su as Real / nu.max(1) as Real), g6(1e-3 * mu as Real), g6(100.0 * wu as Real / nu.max(1) as Real), ld(&track::TEPIU[4]), pc(ld(&track::TEPIU[4]))
+            );
+        }
+        let (m, d, d2) = (ld(&track::TEPI[7]), ld(&track::TEPI[8]), ld(&track::TEPI[9]));
+        eprintln!(
+            "  PHTEPI: the other points (mature, older), free alignment as before: {} observations, distance of the aligned place from the prediction mean {} px, above {} px {} %",
+            m, g6(1e-3 * d as Real / m.max(1) as Real), g6(ph.o.tepi), g6(100.0 * d2 as Real / m.max(1) as Real)
+        );
+    }
+    if ph.mode != 0 && ph.o.epi > 0.0 {
+        let ld = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        let (n, off, lost, d) = (ld(&track::EPI_N), ld(&track::EPI_OFF), ld(&track::EPI_LOST), ld(&track::EPI_D));
+        eprintln!(
+            "  PHEPI {} px: other-camera observations asked on the epipolar curve of the host pixel {}; taken {}, not aligned {}, ended off the curve {} ({} %); mean distance of the taken ones from the curve {} px",
+            g6(ph.o.epi),
+            n,
+            n - off - lost,
+            lost,
+            off,
+            g6(100.0 * off as Real / n.max(1) as Real),
+            g6(1e-3 * d as Real / (n - off - lost).max(1) as Real)
+        );
+    }
     if ph.mode != 0 && ph.o.xblur {
         let (t, k) = (track::XB_TRY.load(std::sync::atomic::Ordering::Relaxed), track::XB_OK.load(std::sync::atomic::Ordering::Relaxed));
+        eprintln!(
+            "  PHXBLUR: cross-blurred alignments that ran into the limit on their steps {} ({}); linearizations {}, halvings of a step {}",
+            track::XB_NC.load(std::sync::atomic::Ordering::Relaxed),
+            match ph.o.xb_conv {
+                1 => "PHXBCONV=1: not taken, the plain alignment stays",
+                2 => "PHXBCONV=2: damped iteration, taken",
+                _ => "taken as they ended",
+            },
+            track::XB_NL.load(std::sync::atomic::Ordering::Relaxed),
+            track::XB_BACK.load(std::sync::atomic::Ordering::Relaxed)
+        );
         if ph.o.xb_mode == 2 || ph.o.xb_mode == 3 {
             let sk = track::XB_SKIP.load(std::sync::atomic::Ordering::Relaxed);
             let run = t - sk;
@@ -1417,6 +2108,40 @@ pub fn photo_done(e: &mut Brk) {
             g6(r[5] as Real / nf),
             g6((1e3 * ph.ta[c] / r[0].max(1) as f64) as Real)
         );
+        if let Some(Some(mut l)) = ph.bl_log.get_mut(c).map(|l| l.take()) {
+            let _ = l.flush();
+        }
+        if ph.o.aux[c].blurp > 0.0 {
+            // (BLURP; RGBBLURP) the point gate
+            let b = &ph.blp[c];
+            let (nc, ns) = (b[0] + b[2] + b[4], b[1] + b[3] + b[5]);
+            let pc = |a: i64, n: i64| g6((100.0 * a as f64 / n.max(1) as f64) as Real);
+            let v = &mut ph.blv[c];
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            eprintln!(
+                "  photo {}: {} {} px: alignments in its image considered {} (SLAM points followed into it {}, points made on it {}, new candidates {}), skipped by the point gate {} ({} %; followed {} ({} %), made on it {} ({} %), new candidates {} ({} %)); not predicted (aligned as without the gate): the point does not project {}, outside the motion table or no exposure {}; predicted blur p10 {} p50 {} p90 {} px",
+                if leg { "RGB".to_string() } else { format!("camera {}", c) },
+                if leg { "RGBBLURP".to_string() } else { format!("CAM{}_BLURP", c) },
+                g6(ph.o.aux[c].blurp),
+                nc,
+                b[0],
+                b[2],
+                b[4],
+                ns,
+                pc(ns, nc),
+                b[1],
+                pc(b[1], b[0]),
+                b[3],
+                pc(b[3], b[2]),
+                b[5],
+                pc(b[5], b[4]),
+                b[6],
+                b[7],
+                g6(crate::timing::blur_pct(v, 0.1) as Real),
+                g6(crate::timing::blur_pct(v, 0.5) as Real),
+                g6(crate::timing::blur_pct(v, 0.9) as Real)
+            );
+        }
     }
     #[cfg(feature = "cuda")]
     ph.gpu_summary();
@@ -1444,5 +2169,72 @@ pub fn photo_done(e: &mut Brk) {
             "  photo: PHRETRY={}: lost points entering the retry window {} (lost without rows or position, not qualifying {}), tries {}, alignments accepted {}, refused by the distance limit {}, found {} (after 1 frame {}, 2 {}, 3-4 {}, 5-8 {}, more {}; in the other camera {}), points found more than once {}, windows ended without a find {}",
             ph.o.rt_n, r[0], r[1], r[2], r[3], r[4], r[5], a[0], a[1], a[2], a[3], a[4], r[6], r[7], r[8]
         );
+    }
+}
+
+#[cfg(test)]
+mod obs_h_tests {
+    use super::obs_h_root;
+    /// the observation log's square root of an alignment's Hessian: R'R = H, an edge gives r11 = 0, never NaN
+    #[test]
+    fn hessian_root() {
+        let back = |r: &[f64; 3]| [r[0] * r[0], r[0] * r[1], r[1] * r[1] + r[2] * r[2]];
+        let h = [4.0e4, -1.2e3, 9.0e2];
+        let b = back(&obs_h_root(&h));
+        for j in 0..3 {
+            assert!((b[j] - h[j]).abs() <= 1e-9 * h[0], "{:?} {:?}", b, h);
+        }
+        // an edge (rank one), and the same with the rounding on the wrong side
+        assert_eq!(obs_h_root(&[4.0, 2.0, 1.0]), [2.0, 1.0, 0.0]);
+        let r = obs_h_root(&[4.0, 2.0, 1.0 - 1e-12]);
+        assert!(r[2] == 0.0 && r.iter().all(|v| v.is_finite()));
+        // no information at all, no information along x, not a number
+        assert_eq!(obs_h_root(&[0.0, 0.0, 0.0]), [0.0; 3]);
+        assert_eq!(obs_h_root(&[0.0, 0.0, 9.0]), [0.0, 0.0, 3.0]);
+        assert_eq!(obs_h_root(&[f64::NAN, 0.0, 1.0]), [0.0; 3]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_png(path: &std::path::Path, w: u32, h: u32, d: &[u8]) {
+        let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path).unwrap()), w, h);
+        e.set_color(png::ColorType::Grayscale);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().unwrap().write_image_data(d).unwrap();
+    }
+
+    #[test]
+    fn masks_of_a_list_come_at_their_times() {
+        let dir = std::env::temp_dir().join(format!("srif_phmask_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // images of 4 x 3: the first mask hides the left column, the second the top row
+        let left: Vec<u8> = (0..12).map(|i| if i % 4 == 0 { 0 } else { 255 }).collect();
+        let top: Vec<u8> = (0..12).map(|i| if i < 4 { 0 } else { 255 }).collect();
+        write_png(&dir.join("m_000.png"), 4, 3, &left);
+        write_png(&dir.join("m_001.png"), 4, 3, &top);
+        let list = dir.join("m.txt");
+        let name = list.to_str().unwrap();
+        std::fs::write(&list, "# time file\n10.5 m_000.png\n12.25 m_001.png\n").unwrap();
+        let l = mask_list(name).unwrap();
+        assert_eq!((l.len(), l[0].0, l[1].0), (2, 10.5, 12.25));
+        let mut ph = Photo::default();
+        ph.mask_tl[0] = l;
+        ph.mask_at(10.0);
+        assert!(!ph.o.mask.on(0, 0.0, 1.0), "no mask before the first");
+        ph.mask_at(10.5);
+        assert!(ph.o.mask.on(0, 0.0, 1.0) && !ph.o.mask.on(0, 1.0, 0.0));
+        assert!(!ph.o.mask.on(1, 0.0, 1.0), "the other camera has none");
+        ph.mask_at(11.0);
+        assert!(ph.o.mask.on(0, 0.0, 1.0), "it stays until the next one");
+        ph.mask_at(13.0);
+        assert!(!ph.o.mask.on(0, 0.0, 1.0) && ph.o.mask.on(0, 1.0, 0.0));
+        std::fs::write(&list, "12.25 m_001.png\n10.5 m_000.png\n").unwrap();
+        assert!(mask_list(name).is_err(), "times out of order");
+        std::fs::write(&list, "10.5\n").unwrap();
+        assert!(mask_list(name).is_err(), "a time without a file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

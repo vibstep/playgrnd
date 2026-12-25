@@ -44,3 +44,7 @@ srif-gpu = { path = "../gpu", optional = true }
 srif-vrs = { path = "../vrs", optional = true }
 # camera models with intrinsics Jacobians, slicing of raw inertial samples, VI-BA's priors (calx.rs)
 srif-models = { path = "../models" }
+# (LIVESIFT, livesift.rs) the SIFT tracker with place rigs that runs beside the filter
+srif-sift = { path = "../sift" }
+# (VIZREC, viz.rs) the format of the record the viewer reads; the viewer itself is another program
+srif-viz = { path = "../viz" }

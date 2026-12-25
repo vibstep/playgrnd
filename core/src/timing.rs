@@ -123,6 +123,16 @@ pub struct CamT {
     pub dg_u: [f64; 7],
     pub dg_w: [f64; 7],
     pub dg_q: [f64; 7],
+    /// (CAM<k>_BLURF, BLURP, BLURLOG; RGBBLURF ..) the frame gate's threshold (px of the image as used; 0: off), the
+    /// point gate's (photo/track.rs; 0: off), the per-frame log; per frame id with a record that passed TEMAX (empty:
+    /// all three off): image stamp (s), exposure (s), predicted rotational smear (px of the image as used, and mrad;
+    /// NaN: not predicted), dropped by the frame gate (1) or not (0); NaN entries: no such record
+    pub blurf: f64,
+    pub blurp: f64,
+    /// (BLURTE, s) the exposure at or under which the point gate lets every point pass (0: none)
+    pub blurte: f64,
+    pub blurlog: Option<String>,
+    pub blr: Vec<[f64; 5]>,
 }
 /// (DIAG) upper bounds of the blur classes of the residual statistics (px of the image as used)
 pub const DIAG_B: [Real; 7] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, Real::INFINITY];
@@ -164,6 +174,11 @@ impl Default for CamT {
             dg_u: [0.0; 7],
             dg_w: [0.0; 7],
             dg_q: [0.0; 7],
+            blurf: 0.0,
+            blurp: 0.0,
+            blurte: 0.0,
+            blurlog: None,
+            blr: Vec::new(),
         }
     }
 }
@@ -652,6 +667,11 @@ impl Brk {
     }
 }
 
+/// (BLURP) why `RsView::blur` gives no blur: the point does not project; no exposure, or the interval is outside the
+/// motion table
+pub const BLUR_NOPROJ: u8 = 2;
+pub const BLUR_NOTAB: u8 = 3;
+
 /// (front end) what the alignment in the image of a timed camera needs of the frame it works on: the body's motion
 /// around the stamp, the velocity and gravity in the body's axes at the stamp, the time of a row
 #[derive(Clone, Debug)]
@@ -666,8 +686,37 @@ pub struct RsView {
     pub sc: Real,
     pub off: Real,
     pub h: Real,
+    /// (BLURP) the image's exposure (s; NaN: not known)
+    pub te: Real,
 }
 impl RsView {
+    /// (BLURP) does the motion table hold [ta, tb] (times against the frame's stamp; outside it `RsTab::eval` holds the
+    /// end sample)
+    #[inline]
+    pub fn covers(&self, ta: Real, tb: Real) -> bool {
+        let t = &self.tab.t;
+        t.len() >= 2 && ta >= t[0] && tb <= t[t.len() - 1]
+    }
+    /// (BLURP) the predicted motion blur of a point (pixels of the image as used): `proj` its pixel for a state of the
+    /// frame; the row time tau of where it is predicted (two rounds, as the front end's `rs_nav`), then the motion of
+    /// its projection from the state at tau - te/2 to the one at tau + te/2. Err: not predicted, `BLUR_NOPROJ` the point
+    /// does not project (at one of the four states), `BLUR_NOTAB` no exposure or the interval outside the motion table.
+    pub fn blur(&self, x: &Nav, proj: impl Fn(&Nav) -> Option<V2>) -> Result<Real, u8> {
+        let h = 0.5 * self.te;
+        if !(h > 0.0) {
+            return Err(BLUR_NOTAB);
+        }
+        let mut tau = self.t0;
+        for _ in 0..2 {
+            tau = self.tau(proj(&self.nav(x, tau)).ok_or(BLUR_NOPROJ)?.y);
+        }
+        if !self.covers(tau - h, tau + h) {
+            return Err(BLUR_NOTAB);
+        }
+        let a = proj(&self.nav(x, tau - h)).ok_or(BLUR_NOPROJ)?;
+        let b = proj(&self.nav(x, tau + h)).ok_or(BLUR_NOPROJ)?;
+        Ok((b - a).norm())
+    }
     /// row fraction of row y of the image as used
     #[inline]
     pub fn rf(&self, y: Real) -> Real {
@@ -716,7 +765,8 @@ impl Win {
         let t0 = self.tm.tau(c, v, f.id, 0.0);
         let sc = (2.0 as Real).powi(lev);
         let rt = f.x.r.transpose();
-        Some(RsView { tab, vb: rt * f.x.v, gb: rt * self.g.grav, t0, t1: self.tm.tau(c, v, f.id, 1.0) - t0, sc, off: 0.5 * (sc - 1.0), h: self.tm.c[c].wh[1] })
+        let te = self.tm.c[c].te.get(f.id as usize).copied().unwrap_or(f64::NAN) as Real;
+        Some(RsView { tab, vb: rt * f.x.v, gb: rt * self.g.grav, t0, t1: self.tm.tau(c, v, f.id, 1.0) - t0, sc, off: 0.5 * (sc - 1.0), h: self.tm.c[c].wh[1], te })
     }
 }
 
@@ -881,6 +931,96 @@ fn read_records(path: &str, c: &CamCfg) -> Option<Vec<(f64, f64, f64)>> {
     Some(rec)
 }
 
+/// (BLURF, BLURP) the body's rotation angle (rad) from ta to tb (s against the stamp of frame i, ta < tb) from the
+/// gyroscope samples of the packets (imu[i]: frame i - 1 to frame i; a sample's rate held over its interval, as
+/// `RsTab`), no bias removed (below 0.01 rad/s: 0.15 mrad over 14 ms). Only samples up to tb are read (causal).
+/// None: the samples do not cover [ta, tb] (the ends of the recording).
+pub fn gyro_angle(imu: &[Vec<Imu>], i: usize, ta: f64, tb: f64) -> Option<f64> {
+    if i >= imu.len() || !(tb > ta) {
+        return None;
+    }
+    // the pieces of the samples inside [ta, tb] (length, rate), in time order
+    let mut seg: Vec<(f64, V3)> = Vec::new();
+    if ta < 0.0 {
+        let (mut t, mut j, mut done) = (0.0f64, i, false);
+        'back: loop {
+            for im in imu[j].iter().rev() {
+                let t0 = t - im.dt;
+                let (a, b) = (t0.max(ta), t.min(tb));
+                if b > a {
+                    seg.push((b - a, im.w));
+                }
+                t = t0;
+                if t <= ta {
+                    done = true;
+                    break 'back;
+                }
+            }
+            if j == 0 {
+                break;
+            }
+            j -= 1;
+        }
+        if !done {
+            return None;
+        }
+        seg.reverse();
+    }
+    if tb > 0.0 {
+        let (mut t, mut done) = (0.0f64, false);
+        'fwd: for pk in &imu[i + 1..] {
+            for im in pk {
+                let t1 = t + im.dt;
+                let (a, b) = (t.max(ta), t1.min(tb));
+                if b > a {
+                    seg.push((b - a, im.w));
+                }
+                t = t1;
+                if t >= tb {
+                    done = true;
+                    break 'fwd;
+                }
+            }
+        }
+        if !done {
+            return None;
+        }
+    }
+    let mut r = M3::identity();
+    for (l, w) in &seg {
+        r *= exp_r(&(w * (*l as Real)));
+    }
+    Some(f64::from(log_r(&r).norm()))
+}
+
+/// (BLURF) the predicted rotational smear (rad) of an image stamped `dt` after frame i's stamp, exposed `te` s: the
+/// largest body rotation over the exposure [t - te/2, t + te/2] of the top, centre and bottom rows, t = dt - offset +
+/// rf x readout (rf -1/2, 0, 1/2; `rows` false: the centre's time for all) the middle of the row's exposure; `v`:
+/// [time offset, readout time]. NaN: no exposure, or the samples do not cover an interval.
+pub fn rec_smear(imu: &[Vec<Imu>], i: usize, dt: f64, te: f64, v: &[Real; 2], rows: bool) -> f64 {
+    if !(te > 0.0) {
+        return f64::NAN;
+    }
+    let mut m = 0.0f64;
+    for rf in [-0.5, 0.0, 0.5] {
+        let t = dt - f64::from(v[0]) + if rows { rf * f64::from(v[1]) } else { 0.0 };
+        match gyro_angle(imu, i, t - 0.5 * te, t + 0.5 * te) {
+            Some(a) => m = m.max(a),
+            None => return f64::NAN,
+        }
+    }
+    m
+}
+
+/// (BLURF, BLURP) the q-quantile of the sorted values v (nearest rank; NaN: none)
+pub fn blur_pct<T: Copy + Into<f64>>(v: &[T], q: f64) -> f64 {
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    let k = ((q * v.len() as f64).ceil() as usize).clamp(1, v.len()) - 1;
+    v[k].into()
+}
+
 /// (recordings) the time models of the rig's cameras (call before `cal::setup`: their states). `kb01`: the pixel
 /// models of cameras 0 and 1 (PHCAL), if readable.
 pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64], rig: &Rig, kb01: Option<[Kb; 2]>) -> Result<(), i32> {
@@ -933,10 +1073,27 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64], rig: &Rig, kb01: Option<[Kb; 
         // fx fy cx cy k0..k3), image size and circle (S), factory time offset and readout (T)
         let txt = cal_file(c).unwrap_or_default();
         let (kp, kbl, s, t) = (key_line(&txt, "K"), key_line(&txt, "B"), key_line(&txt, "S"), key_line(&txt, "T"));
+        let blur_on = c.blurf > 0.0 || c.blurp > 0.0 || c.blurlog.is_some();
+        if blur_on && crate::gpu::on() {
+            eprintln!("{}: the motion-blur gates and their log (CAM{}_BLURF, BLURP, BLURLOG; RGBBLURF ..) are not with GPU=1", c.name, k);
+            return Err(1);
+        }
+        if (c.blurf > 0.0 || c.blurp > 0.0) && c.records.is_none() {
+            eprintln!("{}: the motion-blur gates (CAM{}_BLURF, BLURP; RGBBLURF ..) need the exposures of the stream's records (CAM{}_RECORDS)", c.name, k, k);
+            return Err(1);
+        }
+        if c.blurp > 0.0 && !(moved && c.fe == crate::rig::FeRole::Aux) {
+            eprintln!("{}: the point gate (CAM{}_BLURP; RGBBLURP) is for an auxiliary camera of the front end with a time model (CAM{}_FE=aux, CAM{}_TIME=pose or full)", c.name, k, k, k);
+            return Err(1);
+        }
         let ct = &mut e.w.tm.c[k];
         ct.on = moved;
         ct.fe = c.fe;
         ct.diag = c.diag;
+        ct.blurf = c.blurf;
+        ct.blurp = c.blurp;
+        ct.blurte = c.blurte;
+        ct.blurlog = c.blurlog.clone();
         ct.stream = c.stream.clone();
         ct.records = c.records.clone();
         if kp.len() == 16 {
@@ -991,6 +1148,16 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64], rig: &Rig, kb01: Option<[Kb; 
             // (TEMAX; RGBTEMAX) a record exposed longer than temax goes with no frame
             let temax = c.temax;
             let mut n_long = 0usize;
+            // (BLURF, BLURP, BLURLOG; RGBBLURF ..) the predicted rotational smear of each record that passes TEMAX
+            // (`rec_smear`), px of the image as used (focal length / 2^LEV); BLURF: a longer one goes with no frame
+            let f_used = match ct.kb.as_ref() {
+                Some(kb) => f64::from(kb.fx) / f64::from((2.0 as Real).powi((crate::rig::cam_num(k, "LEV", if c.legacy_rgb { env("RGBLEV", 1.0) } else { 1.0 }) as i32).clamp(0, 3))),
+                None => f64::NAN,
+            };
+            let (mut sm, mut n_blur): (Vec<[f64; 2]>, usize) = (Vec::new(), 0);
+            if blur_on {
+                ct.blr = vec![[f64::NAN; 5]; nf];
+            }
             for i in 0..nf {
                 let prev = if i > 0 { stamp[i - 1] } else { stamp[0] - 0.2 };
                 while j + 1 < rec.len() && rec[j + 1].0 <= stamp[i] + lead {
@@ -999,6 +1166,16 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64], rig: &Rig, kb01: Option<[Kb; 
                 if !rec.is_empty() && rec[j].0 <= stamp[i] + lead && rec[j].0 > prev + lead && (c.step == 1 || j as i64 % c.step == 0) && temax > 0.0 && rec[j].1 > temax {
                     n_long += 1;
                 } else if !rec.is_empty() && rec[j].0 <= stamp[i] + lead && rec[j].0 > prev + lead && (c.step == 1 || j as i64 % c.step == 0) {
+                    if blur_on {
+                        let a = rec_smear(&d.imu, i, rec[j].0 - stamp[i], rec[j].1, &ct.ref_v, ct.rolling && ct.model >= 2);
+                        let gated = c.blurf > 0.0 && a * f_used > c.blurf;
+                        ct.blr[i] = [rec[j].0, rec[j].1, a * f_used, 1e3 * a, gated as i32 as f64];
+                        sm.push([a * f_used, 1e3 * a]);
+                        if gated {
+                            n_blur += 1;
+                            continue;
+                        }
+                    }
                     ct.dt[i] = rec[j].0 - stamp[i];
                     ct.idx[i] = j as i32;
                     ct.te[i] = rec[j].1;
@@ -1015,9 +1192,33 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64], rig: &Rig, kb01: Option<[Kb; 
                     eprintln!("{}: CAM{}_TEMAX {} ms: {} images with a longer exposure not used", c.name, k, g6((1e3 * temax) as Real), n_long);
                 }
             }
+            if blur_on {
+                // (BLURF) the threshold, the images above it of those considered (that passed TEMAX), percentiles of the
+                // predicted smear over them
+                let key = if c.legacy_rgb { "RGBBLURF".to_string() } else { format!("CAM{}_BLURF", k) };
+                let n_nan = sm.iter().filter(|s| !s[0].is_finite()).count();
+                let pcs = |m: usize| -> String {
+                    let mut v: Vec<f64> = sm.iter().map(|s| s[m]).filter(|x| x.is_finite()).collect();
+                    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    [5.0, 10.0, 20.0, 30.0, 50.0, 80.0].iter().map(|q| g6(blur_pct(&v, q * 0.01) as Real)).collect::<Vec<String>>().join(" ")
+                };
+                eprintln!(
+                    "{}: {} {} px{}: {} of {} images (those that passed TEMAX) with a longer predicted rotational smear not used; smear over the exposure (largest of the top, centre and bottom rows; focal length of the image as used {} px; not predicted {}) percentiles 5/10/20/30/50/80: {} px, {} mrad",
+                    c.name,
+                    key,
+                    g6(c.blurf as Real),
+                    if c.blurf > 0.0 { "" } else { " (off)" },
+                    n_blur,
+                    sm.len(),
+                    g6(f_used as Real),
+                    n_nan,
+                    pcs(0),
+                    pcs(1)
+                );
+            }
             if found == 0 {
                 eprintln!("{}: no image of the stream goes with a frame", c.name);
-                if !(temax > 0.0) {
+                if !(temax > 0.0 || c.blurf > 0.0) {
                     return Err(1);
                 }
                 // (every image too long, a night recording: the camera stays configured, its calibration states
@@ -1033,6 +1234,9 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64], rig: &Rig, kb01: Option<[Kb; 
         // the window: every row time of every image, with the offset at up to 5 ms from its value (VI-BA's rule)
         let half = 0.5 * f64::from(ct.ref_v[1].abs()) * (ct.rolling as i32 as f64) + f64::from(ct.ref_v[0].abs()) + 5e-3;
         let half = if c.legacy_rgb { 0.5 * f64::from(ct.ref_v[1].abs()) + f64::from(ct.ref_v[0].abs()) + 5e-3 } else { half };
+        // (BLURP; RGBBLURP) the point gate evaluates the body at a row's time +- half the exposure: half the longest
+        // exposure used more
+        let half = if c.blurp > 0.0 { half + 0.5 * ct.te.iter().copied().filter(|t| t.is_finite()).fold(0.0, f64::max) } else { half };
         let hb = if c.legacy_rgb { f64::from(env("RGBHALFB", (1e3 * ((-lo).max(0.0) + half)) as Real)) * 1e-3 } else { (-lo).max(0.0) + half };
         let ha = if c.legacy_rgb { f64::from(env("RGBHALF", (1e3 * (hi.max(0.0) + half)) as Real)) * 1e-3 } else { hi.max(0.0) + half };
         ct.win = c.win.unwrap_or([-hb, ha]);
@@ -1427,5 +1631,66 @@ mod tests {
                 assert!(x.0 == y.0 && x.1 == y.1 && x.2 == y.2 && x.3 == y.3, "frame {} tau {}", i, tau);
             }
         }
+    }
+    /// (BLURF) the rotation angle from the packets: a constant rate w gives |w| (tb - ta), before, across and after
+    /// the stamp, over several packets; None where the samples end; the smear of an image is the same for its rows
+    #[test]
+    fn gyro_angle_constant_rate() {
+        let w = V3::new(0.3, -0.4, 1.2);
+        let imu: Vec<Vec<Imu>> = (0..4).map(|_| (0..100).map(|_| Imu { w, a: V3::zeros(), dt: 1e-3 }).collect()).collect();
+        for &(ta, tb) in &[(-7.25e-3, 6.8e-3), (-150.5e-3, -120.0e-3), (2.0e-3, 16.3e-3), (-0.4e-3, 0.2e-3), (-0.2, 0.09)] {
+            let a = gyro_angle(&imu, 2, ta, tb).unwrap();
+            let e = f64::from(w.norm()) * (tb - ta);
+            assert!((a - e).abs() < f64::from(crate::tol(1e-9)) * e, "{} .. {}: {} against {}", ta, tb, a, e);
+        }
+        assert!(gyro_angle(&imu, 3, -1e-3, 1e-3).is_none(), "no sample after the last frame");
+        assert!(gyro_angle(&imu, 1, -0.25, 0.0).is_none(), "no sample before the first packet");
+        let s = rec_smear(&imu, 2, -20e-3, 14e-3, &[-2.5e-3, 5e-3], true);
+        assert!((s - f64::from(w.norm()) * 14e-3).abs() < f64::from(crate::tol(1e-9)) * s);
+        assert!(rec_smear(&imu, 2, -20e-3, f64::NAN, &[-2.5e-3, 5e-3], true).is_nan());
+    }
+    /// (BLURP) the point blur of `RsView::blur` against the closed forms, pinhole camera = body, focal length f: a pure
+    /// rotation at rate w over the exposure te moves the point at infinity on the axis by 2 f tan(|w| te / 2) ~ f |w|
+    /// te; a pure sideways velocity v moves a point at distance d by f v te / d; an exposure beyond the table, a point
+    /// that does not project: not predicted
+    #[test]
+    fn point_blur_closed_forms() {
+        let (f, te) = (304.8 as Real, 14e-3 as Real);
+        let proj = |p: V3, w: Real| {
+            move |x: &Nav| -> Option<V2> {
+                let q = x.r.transpose() * (p - w * x.p);
+                if q.z > 1e-3 {
+                    Some(V2::new(f * q.x / q.z + 200.0, f * q.y / q.z + 150.0))
+                } else {
+                    None
+                }
+            }
+        };
+        let view = |wr: V3, vb: V3| {
+            let s: Vec<Imu> = (0..60).map(|_| Imu { w: wr, a: V3::zeros(), dt: 1e-3 }).collect();
+            let tab = RsTab::build(&s, &s, |im| (im.w, im.a), vb, V3::zeros(), 0.0, 0.0);
+            RsView { tab, vb, gb: V3::zeros(), t0: -12e-3, t1: 5e-3, sc: 2.0, off: 0.5, h: 300.0, te }
+        };
+        let x = Nav::default();
+        // rotation about the vertical axis at 0.5 rad/s
+        let rv = view(V3::new(0.0, 0.5, 0.0), V3::zeros());
+        let b = rv.blur(&x, proj(V3::new(0.0, 0.0, 1.0), 0.0)).unwrap();
+        // (the point stays on the centre row: its row time tau; the angles 0.5 (tau -/+ te/2))
+        let tau = rv.tau(150.0);
+        let e = f * ((0.5 * (tau + 0.5 * te)).tan() - (0.5 * (tau - 0.5 * te)).tan());
+        assert!((b - e).abs() < crate::tol(1e-9) * e, "rotation: {} against {}", b, e);
+        assert!((b - f * 0.5 * te).abs() < 1e-3 * b, "rotation: {} against f w te {}", b, f * 0.5 * te);
+        // sideways at 1.2 m/s, a point 3 m ahead (and a far point: almost nothing)
+        let rv = view(V3::zeros(), V3::new(1.2, 0.0, 0.0));
+        let b = rv.blur(&x, proj(V3::new(0.0, 0.0, 3.0), 1.0)).unwrap();
+        let e = f * 1.2 * te / 3.0;
+        assert!((b - e).abs() < crate::tol(1e-9) * e, "translation: {} against {}", b, e);
+        assert!(rv.blur(&x, proj(V3::new(0.0, 0.0, 1.0), 0.0)).unwrap() < crate::tol(1e-9));
+        // a point behind the camera does not project
+        assert_eq!(rv.blur(&x, proj(V3::new(0.0, 0.0, -3.0), 1.0)), Err(BLUR_NOPROJ));
+        // the exposure reaches beyond the 60 ms of samples on either side
+        let mut rv = view(V3::new(0.0, 0.5, 0.0), V3::zeros());
+        rv.te = 0.13;
+        assert_eq!(rv.blur(&x, proj(V3::new(0.0, 0.0, 1.0), 0.0)), Err(BLUR_NOTAB));
     }
 }

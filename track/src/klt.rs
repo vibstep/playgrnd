@@ -25,6 +25,9 @@ pub struct Opts {
     pub stereo: bool,
     pub tumvi: bool,
     pub aria: bool,
+    /// EuRoC layout with the pinhole model and radial-tangential distortion (cam<k>/sensor.yaml: intrinsics,
+    /// distortion_coefficients, T_BS)
+    pub euroc: bool,
     pub zero_bg: bool,
     pub maxr: f64,
     pub angular: f64,
@@ -34,6 +37,15 @@ pub struct Opts {
     pub cam2: Option<String>,
     /// start of the RANSAC generator of the epipolar test; 0 = OpenCV's fixed one (what the Python tracker runs with)
     pub seed: u64,
+    /// largest distance (px) of a cross-camera match from its epipolar line (1.5)
+    pub xepi: f64,
+    /// images of the cross-camera calibration before the tracking (0: none)
+    pub xcal: usize,
+    /// the cross-camera calibration from what has been seen so far (`XLive`)
+    pub xlive: bool,
+    /// mask files of the tracked and of the second camera (`mask.rs`: 0 = the vehicle, no corner there); a .txt
+    /// file is a list of masks with the times from which they hold (`mask::make_live`)
+    pub mask: [Option<PathBuf>; 2],
     /// equalization, pyramids, corner response, searches and remap on the GPU (feature `cuda`; the same tracks)
     pub gpu: bool,
 }
@@ -51,6 +63,7 @@ impl Default for Opts {
             stereo: false,
             tumvi: false,
             aria: false,
+            euroc: false,
             zero_bg: false,
             maxr: 1e9,
             angular: 0.0,
@@ -59,6 +72,10 @@ impl Default for Opts {
             cam: "cam0".into(),
             cam2: None,
             seed: 0,
+            xepi: 1.5,
+            xcal: 0,
+            xlive: false,
+            mask: [None, None],
             gpu: false,
         }
     }
@@ -124,6 +141,12 @@ struct Stats {
     far: u64,
     nst: u64,
     xst: [u64; 4],
+    /// (direct cross-camera matching) tracks tried, matched both ways, inside the second image; the signed distances
+    /// (px) of those matches from their epipolar lines
+    xdn: [u64; 3],
+    xd: Vec<f32>,
+    /// tracks ended and cross-camera matches refused on the mask
+    masked: [u64; 2],
     written: Vec<usize>,
 }
 
@@ -142,6 +165,14 @@ pub struct Tracker {
     tprev: Option<f64>,
     lens: HashMap<i64, u32>,
     s: Stats,
+    /// `--mask`: per camera, 0 where the vehicle is (empty: no mask), and the image width
+    mask: [Vec<u8>; 2],
+    mask_w: usize,
+    /// masks that come while the recording runs (time from which each holds, file), and the next one of each camera
+    mask_tl: [Vec<(f64, PathBuf)>; 2],
+    mask_i: [usize; 2],
+    /// `--xcal-live`
+    xl: Option<XLive>,
     lkp: LkParams,
     /// seconds spent: frame-to-frame and anchor search, detection, cross-camera matching, the rest of a written frame
     pub tm: [f64; 4],
@@ -219,6 +250,390 @@ fn dbg_out() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     static D: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
     D.get_or_init(|| std::env::var_os("SRIF_TRACK_DBG").map(|p| std::sync::Mutex::new(std::fs::File::create(p).expect("SRIF_TRACK_DBG"))))
         .as_ref()
+}
+
+/// exp of a rotation vector
+fn rot_exp(d: [f64; 3]) -> M3 {
+    let th2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let th = th2.sqrt();
+    let (a, b) = if th < 1e-6 { (1.0 - th2 / 6.0, 0.5 - th2 / 24.0) } else { (th.sin() / th, (1.0 - th.cos()) / th2) };
+    let k = [[0.0, -d[2], d[1]], [d[2], 0.0, -d[0]], [-d[1], d[0], 0.0]];
+    let k2 = mat3_mul(&k, &k);
+    let mut r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = (i == j) as u8 as f64 + a * k[i][j] + b * k2[i][j];
+        }
+    }
+    r
+}
+
+/// inverse of a symmetric positive definite 3 x 3 matrix (adjugate)
+fn inv3(a: &M3) -> Option<M3> {
+    let c = |i: usize, j: usize| a[(i + 1) % 3][(j + 1) % 3] * a[(i + 2) % 3][(j + 2) % 3] - a[(i + 1) % 3][(j + 2) % 3] * a[(i + 2) % 3][(j + 1) % 3];
+    let det = a[0][0] * c(0, 0) + a[0][1] * c(0, 1) + a[0][2] * c(0, 2);
+    if !(det.abs() > 1e-300) {
+        return None;
+    }
+    let mut r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[j][i] = c(i, j) / det;
+        }
+    }
+    Some(r)
+}
+
+/// `--xcal n` (with `--tumvi --stereo`): the rotation of the second camera against the first one, refined before the
+/// tracking. Corners of n images of the first camera, spread over the whole recording, are searched in the second
+/// camera's image of the same time (forwards and back, as the cross-camera matching of the tracking does); the small
+/// rotation of the second camera that brings the matches onto their epipolar planes is fitted (Gauss-Newton, Huber
+/// at 1 px, a prior of 20 mrad that only keeps the fit defined) and put into the second camera's extrinsics: the `E1`
+/// line of the tracks file, the epipolar gate of the tracking. The baseline and the first camera stay as calibrated.
+/// A rig whose cameras have moved against each other since its calibration (UZH-FPV's forward-looking rig: 6 mrad,
+/// 2 px, so that the gate of 1.5 px refuses nine matches in ten) is repaired by this; the rotation about the
+/// vertical image axis (the vergence, which sets the depth of a stereo point) is the least determined part, see the
+/// formal sigmas of the log line, and is left to the estimator's calibration states (`CAL=..r1`).
+#[allow(clippy::too_many_arguments)]
+fn xcal(o: &Opts, m: &Path, cam: &Cam, cams: &[(f64, String)], t_bc: &M4, st: &mut Stereo, vmask: &[Vec<u8>; 2], mask_w: usize, log: &mut String) {
+    let n = o.xcal.min(cams.len());
+    let lkp = LkParams::default21();
+    let fu = 0.5 * (cam.fu + cam.fv);
+    let idx: Vec<usize> = (0..n).map(|i| ((i as f64 + 0.5) * cams.len() as f64 / n as f64) as usize).collect();
+    let cam1 = &st.cam1;
+    let (frames1, dir1) = (&st.frames, &st.dir);
+    // the matches as unit rays of the two cameras
+    let rays: Vec<([f64; 3], [f64; 3])> = idx
+        .par_iter()
+        .map(|&k| {
+            let f = &cams[k];
+            let i = frames1.partition_point(|c| c.0 < f.0);
+            let mut best = (f64::INFINITY, 0);
+            for c in i.saturating_sub(1)..(i + 1).min(frames1.len()) {
+                let d = (frames1[c].0 - f.0).abs();
+                if d < best.0 {
+                    best = (d, c);
+                }
+            }
+            let mut v = Vec::new();
+            if !(best.0 < 2e-3) {
+                return v;
+            }
+            let (a, b) = match (img::load_image(m, &o.cam, &f.1), img::load_image(m, dir1, &frames1[best.1].1)) {
+                (Ok(a), Ok(b)) => (img::equalize_hist(&a), img::equalize_hist(&b)),
+                _ => return v,
+            };
+            let (pa, pb) = (Pyr::build(&a, lkp.win, LEVELS, true), Pyr::build(&b, lkp.win, LEVELS, true));
+            let mut mask = corners::detect_mask(a.w, a.h, 10, cam.cu, cam.cv, o.maxr, &[], o.mindist);
+            and_mask(&mut mask, &vmask[0]);
+            let mut c = corners::good_features(&a, o.nfeat, 0.01, o.mindist as f64, &mask, 5);
+            corners::corner_subpix(&a, &mut c, 3, 20, 0.01);
+            let (w1, h1) = (b.w as f32, b.h as f32);
+            for p in c {
+                let (q1, s1) = lk_point(&pa, &pb, p, None, &lkp);
+                let (q0, s2) = lk_point(&pb, &pa, q1, None, &lkp);
+                if !(s1 && s2 && norm32(q0, p) < 1.0) || on_mask(&vmask[1], mask_w, q1) {
+                    continue;
+                }
+                if !(q1[0] > 15.0 && q1[0] < w1 - 15.0 && q1[1] > 15.0 && q1[1] < h1 - 15.0 && (q1[0] as f64 - cam1.cu).hypot(q1[1] as f64 - cam1.cv) < o.maxr) {
+                    continue;
+                }
+                let u0 = cam.undist([p[0] as f64, p[1] as f64]);
+                let u1 = cam1.undist([q1[0] as f64, q1[1] as f64]);
+                v.push((unit([u0[0], u0[1], 1.0]), unit([u1[0], u1[1], 1.0])));
+            }
+            v
+        })
+        .flatten()
+        .collect();
+    let chain = |t_bc1: &M4| -> (M3, M3) {
+        let t10 = mat4_mul(&mat4_inv(t_bc1), t_bc);
+        let r10 = rot_of(&t10);
+        let sk = [[0.0, -t10[2][3], t10[1][3]], [t10[2][3], 0.0, -t10[0][3]], [-t10[1][3], t10[0][3], 0.0]];
+        (r10, mat3_mul(&sk, &r10))
+    };
+    // distance (px) of every match from its epipolar plane, and its derivative by a rotation of the second camera
+    let resid = |ess: &M3| -> Vec<(f64, [f64; 3])> {
+        rays.iter()
+            .map(|(b0, b1)| {
+                let l = unit(mat3_vec(ess, b0));
+                let j = cross(*b1, l);
+                (fu * (l[0] * b1[0] + l[1] * b1[1] + l[2] * b1[2]), [fu * j[0], fu * j[1], fu * j[2]])
+            })
+            .collect()
+    };
+    // quartiles, share within 1.5 px, median distance
+    let summary = |r: &[(f64, [f64; 3])]| -> ([f64; 3], f64, f64) {
+        let mut d: Vec<f64> = r.iter().map(|x| x.0).collect();
+        d.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let q = |f: f64| if d.is_empty() { f64::NAN } else { d[((d.len() - 1) as f64 * f) as usize] };
+        let mut ab: Vec<f64> = d.iter().map(|x| x.abs()).collect();
+        ab.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ([q(0.25), q(0.5), q(0.75)], 100.0 * d.iter().filter(|x| x.abs() < 1.5).count() as f64 / d.len().max(1) as f64, if ab.is_empty() { f64::NAN } else { ab[ab.len() / 2] })
+    };
+    let (q0, in0, med0) = summary(&resid(&st.ess));
+    if rays.len() < 300 {
+        writeln!(log, "cross-camera calibration: {} matches in {} images, too few; the calibrated rotation is kept", rays.len(), n).unwrap();
+        return;
+    }
+    const PRIOR: f64 = XPRIOR;
+    let mut t1 = st.t_bc1;
+    let mut tot = [0.0f64; 3];
+    let mut cov = [[0.0; 3]; 3];
+    for _ in 0..8 {
+        let r = resid(&chain(&t1).1);
+        let mut a = [[0.0; 3]; 3];
+        let mut g = [0.0; 3];
+        for (e, j) in &r {
+            let w = if e.abs() > 1.0 { 1.0 / e.abs() } else { 1.0 };
+            for x in 0..3 {
+                g[x] -= w * j[x] * e;
+                for y in 0..3 {
+                    a[x][y] += w * j[x] * j[y];
+                }
+            }
+        }
+        for x in 0..3 {
+            a[x][x] += PRIOR;
+            g[x] -= PRIOR * tot[x];
+        }
+        let Some(ai) = inv3(&a) else { break };
+        let d = mat3_vec(&ai, &g);
+        cov = ai;
+        let rd = rot_exp(d);
+        let mut step = [[0.0; 4]; 4];
+        for x in 0..3 {
+            for y in 0..3 {
+                step[x][y] = rd[x][y];
+            }
+        }
+        step[3][3] = 1.0;
+        t1 = mat4_mul(&t1, &step);
+        for x in 0..3 {
+            tot[x] += d[x];
+        }
+    }
+    let (r10, ess) = chain(&t1);
+    let r = resid(&ess);
+    let (q1, in1, med1) = summary(&r);
+    // formal sigmas from the spread of the residuals (1.4826 MAD)
+    let mut ad: Vec<f64> = r.iter().map(|x| (x.0 - q1[1]).abs()).collect();
+    ad.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let sr = 1.4826 * ad[ad.len() / 2];
+    let sd = [1e3 * sr * cov[0][0].sqrt(), 1e3 * sr * cov[1][1].sqrt(), 1e3 * sr * cov[2][2].sqrt()];
+    let norm = (tot[0] * tot[0] + tot[1] * tot[1] + tot[2] * tot[2]).sqrt();
+    let ok = norm < 0.05 && med1 <= med0;
+    writeln!(
+        log,
+        "cross-camera calibration: {} matches in {} images; second camera rotated by {:.2} {:.2} {:.2} mrad (formal sigma {:.2} {:.2} {:.2}){}; distance from the epipolar line (px): quartiles {:.2} {:.2} {:.2}, within 1.5 px {:.0} % -> quartiles {:.2} {:.2} {:.2}, within 1.5 px {:.0} %",
+        rays.len(),
+        n,
+        1e3 * tot[0],
+        1e3 * tot[1],
+        1e3 * tot[2],
+        sd[0],
+        sd[1],
+        sd[2],
+        if ok { "" } else { ", refused (the calibrated rotation is kept)" },
+        q0[0],
+        q0[1],
+        q0[2],
+        in0,
+        q1[0],
+        q1[1],
+        q1[2],
+        in1
+    )
+    .unwrap();
+    if ok {
+        st.t_bc1 = t1;
+        st.r10 = r10;
+        st.ess = ess;
+    }
+}
+
+/// (0.5 px)^2 / (20 mrad)^2: the prior that keeps the fit of the second camera's rotation defined, in the units of a
+/// match of weight 1 (`xcal`, `XLive`)
+const XPRIOR: f64 = 0.25 / (0.02 * 0.02);
+
+/// `--xcal-live`: the rotation of the second camera against the first one from the cross-camera matches seen so
+/// far, the causal form of `xcal`. The header of the tracks file keeps the extrinsics as calibrated (what the
+/// estimator starts from; its own extrinsics states do the rest), the estimate only places the gate.
+///
+/// A match that passed the search forwards and back is a row of the fit of `xcal` (distance from the epipolar plane,
+/// linear in the small rotation `d` around the header's extrinsics). The rows of a frame are taken when the image
+/// has moved since the last frame whose rows were taken (median displacement of the tracks above `XL_MOVE` px): a
+/// vehicle at rest shows the same matches, right or wrong, in every frame. The last `XL_ROWS` rows taken are kept,
+/// and after every such frame the rotation is fitted to them, from the calibration, with the prior of 20 mrad and
+/// Tukey's weight: a row farther than `XL_FAR` px (8, 6, then 4) from its epipolar plane has none. A fit is
+/// accepted when at least `XL_LEAST` of its rows are within the gate's 1.5 px, they are `XL_SHARE` of the rows
+/// within 4 px (a cluster, not a spread), and the rotation is below 50 mrad.
+///
+/// One such fit sees a second or two of flight. Its rotation about the baseline is good to a fraction of a mrad, the
+/// other two axes are not: they follow whatever the matches of that stretch have in common (a floor seen from near
+/// gives false matches that agree with each other), by 10 mrad and more. The rotation that places the gate is
+/// therefore the median, axis by axis, of all the fits accepted so far, from the `XL_FITS`-th one on (before that
+/// the gate is the calibration's), and the gate is wider by three sigma of what that leaves open at the match,
+/// with the scatter of the accepted fits (1.48 times their median distance from the median) as the sigma of an
+/// axis.
+struct XLive {
+    rows: std::collections::VecDeque<(f64, [f64; 3])>,
+    /// rows taken so far, frames that gave them, written frames
+    seen: u64,
+    used: usize,
+    frames: usize,
+    /// the places of the tracks in the last frame whose rows were taken
+    last: std::collections::HashMap<i64, [f32; 2]>,
+    /// the fits accepted, each axis in ascending order
+    fits: [Vec<f64>; 3],
+    /// their median and scatter (rad): the estimate, used when `ok`
+    d: [f64; 3],
+    sig: [f64; 3],
+    ok: bool,
+    /// frames gated with an estimate; the first of them and the estimate then (mrad)
+    gated: usize,
+    first: Option<(usize, [f64; 3])>,
+}
+
+const XL_ROWS: usize = 2000;
+const XL_MOVE: f32 = 5.0;
+const XL_LEAST: usize = 300;
+const XL_SHARE: f64 = 0.8;
+const XL_FITS: usize = 10;
+const XL_FAR: [f64; 3] = [8.0, 6.0, 4.0];
+
+impl XLive {
+    fn new() -> XLive {
+        XLive {
+            rows: std::collections::VecDeque::new(),
+            seen: 0,
+            used: 0,
+            frames: 0,
+            last: std::collections::HashMap::new(),
+            fits: [Vec::new(), Vec::new(), Vec::new()],
+            d: [0.0; 3],
+            sig: [0.0; 3],
+            ok: false,
+            gated: 0,
+            first: None,
+        }
+    }
+
+    /// distance (px) of a match from its epipolar plane at the header's extrinsics and its derivative by the rotation
+    fn row(ess: &M3, fu: f64, b0: [f64; 3], b1: [f64; 3]) -> (f64, [f64; 3]) {
+        let l = unit(mat3_vec(ess, &b0));
+        let j = cross(b1, l);
+        (fu * (l[0] * b1[0] + l[1] * b1[1] + l[2] * b1[2]), [fu * j[0], fu * j[1], fu * j[2]])
+    }
+
+    /// has the image moved since the last frame whose rows were taken (`tracks`: id and place now)
+    fn moved(&self, tracks: &[(i64, [f32; 2])]) -> bool {
+        let mut disp: Vec<f32> = tracks.iter().filter_map(|(id, p)| self.last.get(id).map(|q| norm32(*p, *q))).collect();
+        if disp.len() < 10 {
+            return true;
+        }
+        disp.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        disp[disp.len() / 2] > XL_MOVE
+    }
+
+    /// A written frame: its tracks and the rows of its cross-camera matches. Before the gate of the frame.
+    fn frame(&mut self, tracks: &[(i64, [f32; 2])], rows: &[(f64, [f64; 3])]) {
+        self.frames += 1;
+        if !rows.is_empty() && self.moved(tracks) {
+            self.rows.extend(rows.iter().cloned());
+            while self.rows.len() > XL_ROWS {
+                self.rows.pop_front();
+            }
+            self.seen += rows.len() as u64;
+            self.used += 1;
+            self.last = tracks.iter().cloned().collect();
+            self.fit();
+        }
+        if self.ok {
+            self.gated += 1;
+            if self.first.is_none() {
+                self.first = Some((self.frames, [1e3 * self.d[0], 1e3 * self.d[1], 1e3 * self.d[2]]));
+            }
+        }
+    }
+
+    fn fit(&mut self) {
+        let at = |d: &[f64; 3], r: &(f64, [f64; 3])| r.0 + r.1[0] * d[0] + r.1[1] * d[1] + r.1[2] * d[2];
+        // from the calibration every time: no fit of before can hold this one
+        let mut d = [0.0; 3];
+        for it in 0..XL_FAR.len() + 3 {
+            let c = XL_FAR[it.min(XL_FAR.len() - 1)];
+            let mut a = [[0.0; 3]; 3];
+            let mut g = [0.0; 3];
+            for r in &self.rows {
+                let e = at(&d, r) / c;
+                if e.abs() >= 1.0 {
+                    continue;
+                }
+                let w = (1.0 - e * e) * (1.0 - e * e);
+                for x in 0..3 {
+                    g[x] -= w * r.1[x] * r.0;
+                    for y in 0..3 {
+                        a[x][y] += w * r.1[x] * r.1[y];
+                    }
+                }
+            }
+            for x in 0..3 {
+                a[x][x] += XPRIOR;
+            }
+            let Some(ci) = inv3(&a) else { return };
+            d = mat3_vec(&ci, &g);
+        }
+        let far = XL_FAR[XL_FAR.len() - 1];
+        let near = self.rows.iter().filter(|r| at(&d, r).abs() < far).count();
+        let close = self.rows.iter().filter(|r| at(&d, r).abs() < 1.5).count();
+        let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(close >= XL_LEAST && close as f64 >= XL_SHARE * near as f64 && norm < 0.05) {
+            return;
+        }
+        let med = |v: &[f64]| if v.len() % 2 == 1 { v[v.len() / 2] } else { 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]) };
+        for x in 0..3 {
+            let v = &mut self.fits[x];
+            let k = v.partition_point(|&a| a < d[x]);
+            v.insert(k, d[x]);
+            let m = med(v);
+            let mut dev: Vec<f64> = v.iter().map(|a| (a - m).abs()).collect();
+            dev.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            self.d[x] = m;
+            self.sig[x] = 1.4826 * med(&dev);
+        }
+        self.ok = self.fits[0].len() >= XL_FITS;
+    }
+
+    /// distance (px) of a match from its epipolar plane, and the gate it has to pass
+    fn gate(&self, e0: f64, j: &[f64; 3], xepi: f64) -> (f64, f64) {
+        if !self.ok {
+            return (e0, xepi);
+        }
+        let e = e0 + j[0] * self.d[0] + j[1] * self.d[1] + j[2] * self.d[2];
+        let var: f64 = (0..3).map(|x| j[x] * j[x] * self.sig[x] * self.sig[x]).sum();
+        (e, (xepi * xepi + 9.0 * var).sqrt())
+    }
+}
+
+/// a detection mask and the vehicle's mask (empty: none)
+fn and_mask(m: &mut [u8], v: &[u8]) {
+    if v.len() == m.len() {
+        for i in 0..m.len() {
+            if v[i] == 0 {
+                m[i] = 0;
+            }
+        }
+    }
+}
+
+/// is the pixel on the vehicle (mask of width w; empty: no)
+fn on_mask(v: &[u8], w: usize, p: [f32; 2]) -> bool {
+    if v.is_empty() {
+        return false;
+    }
+    let (x, y) = (p[0].round().max(0.0) as usize, p[1].round().max(0.0) as usize);
+    x < w && y * w + x < v.len() && v[y * w + x] == 0
 }
 
 #[inline]
@@ -299,15 +714,17 @@ pub fn att_from_acc(am: [f64; 3]) -> ([f64; 4], [f64; 3]) {
 impl Tracker {
     pub fn new(o: &Opts, imu_cache: &mut HashMap<PathBuf, Arc<Imu>>) -> Result<Tracker, String> {
         let o = o.clone();
-        if !o.aria && !o.tumvi {
-            return Err("give --aria or --tumvi (the radial-tangential model of the Python tracker is not ported)".into());
+        if !o.aria && !o.tumvi && !o.euroc {
+            return Err("give --aria, --tumvi or --euroc (the camera model)".into());
         }
         if o.t0.is_nan() {
             return Err("--t0 is required (the search of a static segment is not ported)".into());
         }
         let m = &o.mav0;
         let cam2 = o.cam2.clone().unwrap_or_else(|| if o.cam == "cam1" { "cam0".into() } else { "cam1".into() });
-        let model = if o.aria { Model::Aria } else { Model::Kb };
+        let model = if o.aria { Model::Aria } else if o.euroc { Model::RadTan } else { Model::Kb };
+        // (the key of the distortion coefficients in cam<k>/sensor.yaml)
+        let dkey = if o.euroc { "distortion_coefficients" } else { "aria_params" };
         let (cam, t_bc, iy, c1text);
         if o.tumvi {
             let all = read(&m.join("../dso/camchain.yaml"))?;
@@ -323,7 +740,7 @@ impl Tracker {
         } else {
             let cy = read(&m.join(&o.cam).join("sensor.yaml"))?;
             let k = util::yaml_list(&cy, "intrinsics")?;
-            let d = util::yaml_list(&cy, "aria_params")?;
+            let d = util::yaml_list(&cy, dkey)?;
             cam = Cam { model, fu: k[0], fv: k[1], cu: k[2], cv: k[3], d };
             t_bc = to_m4(&util::yaml_list(&cy, "data")?)?;
             iy = read(&m.join("imu0/sensor.yaml"))?;
@@ -438,7 +855,7 @@ impl Tracker {
             } else {
                 let c1 = read(&m.join(&cam2).join("sensor.yaml"))?;
                 let k = util::yaml_list(&c1, "intrinsics")?;
-                let d = util::yaml_list(&c1, "aria_params")?;
+                let d = util::yaml_list(&c1, dkey)?;
                 cam1 = Cam { model, fu: k[0], fv: k[1], cu: k[2], cv: k[3], d };
                 t_bc1 = to_m4(&util::yaml_list(&c1, "data")?)?;
                 dir = cam2.clone();
@@ -480,6 +897,53 @@ impl Tracker {
             }
             st = Some(Stereo { cam1, t_bc1, r10, ess, dir, frames, warp });
         }
+        let mut mask: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        let mut mask_tl: [Vec<(f64, PathBuf)>; 2] = [Vec::new(), Vec::new()];
+        let (mut mask_w, mut mask_h) = (0, 0);
+        if o.mask.iter().any(|p| p.is_some()) {
+            if o.gpu || o.aria {
+                return Err("--mask: only with --tumvi on the CPU path".into());
+            }
+            let im = img::load_image(m, &o.cam, &cams.first().ok_or("no images")?.1)?;
+            mask_w = im.w;
+            mask_h = im.h;
+            for c in 0..2 {
+                match &o.mask[c] {
+                    Some(p) if crate::mask::is_list(p) => {
+                        mask_tl[c] = crate::mask::load_list(p)?;
+                        writeln!(log, "masks of camera {}: {}, {} while the recording runs", c, p.display(), mask_tl[c].len()).unwrap();
+                    }
+                    Some(p) => {
+                        mask[c] = crate::mask::load(p, im.w, im.h)?;
+                        writeln!(log, "mask of camera {}: {} ({:.1} % of the image)", c, p.display(), 100.0 * mask[c].iter().filter(|&&v| v == 0).count() as f64 / mask[c].len() as f64).unwrap();
+                    }
+                    None => {}
+                }
+            }
+        }
+        if o.xlive && o.xcal > 0 {
+            return Err("--xcal-live and --xcal: one of the two".into());
+        }
+        if o.xcal > 0 {
+            // (the fit looks at the whole recording: of a list of masks it takes the last, the one of all the images)
+            let mut xmask = mask.clone();
+            for c in 0..2 {
+                if let Some((_, p)) = mask_tl[c].last() {
+                    xmask[c] = crate::mask::load(p, mask_w, mask_h)?;
+                }
+            }
+            match st.as_mut() {
+                Some(s) if o.tumvi => xcal(&o, m, &cam, &cams, &t_bc, s, &xmask, mask_w, &mut log),
+                _ => return Err("--xcal needs --tumvi --stereo (the direct cross-camera matching)".into()),
+            }
+        }
+        let mut xl = None;
+        if o.xlive {
+            if !(st.is_some() && o.tumvi && !o.gpu) {
+                return Err("--xcal-live needs --tumvi --stereo on the CPU path (the direct cross-camera matching)".into());
+            }
+            xl = Some(XLive::new());
+        }
         let frames: Vec<(f64, String)> = cams.iter().filter(|c| t_start <= c.0 && c.0 <= t_start + o.dur).cloned().collect();
         let f = std::fs::File::create(&o.out).map_err(|e| format!("{}: {}", o.out.display(), e))?;
         let mut out = std::io::BufWriter::with_capacity(1 << 20, f);
@@ -507,6 +971,11 @@ impl Tracker {
             tprev: None,
             lens: HashMap::new(),
             s: Stats::default(),
+            mask,
+            mask_w,
+            mask_tl,
+            mask_i: [0, 0],
+            xl,
             lkp: LkParams::default21(),
             tm: [0.0; 4],
             #[cfg(feature = "cuda")]
@@ -558,7 +1027,8 @@ impl Tracker {
             return vec![];
         }
         let pts: Vec<[f32; 2]> = self.tr.iter().map(|t| t.p).collect();
-        let mask = corners::detect_mask(im.w, im.h, 10, self.cam.cu, self.cam.cv, self.o.maxr, &pts, self.o.mindist);
+        let mut mask = corners::detect_mask(im.w, im.h, 10, self.cam.cu, self.cam.cv, self.o.maxr, &pts, self.o.mindist);
+        and_mask(&mut mask, &self.mask[0]);
         let mut c = corners::good_features(im, n, 0.01, self.o.mindist as f64, &mask, 5);
         corners::corner_subpix(im, &mut c, 3, 20, 0.01);
         c
@@ -571,6 +1041,13 @@ impl Tracker {
         let cur = Self::handle(fr)?;
         let (w, h) = (im.w, im.h);
         let ki = k as i64;
+        // (masks that come while the recording runs) those whose time has come
+        for c in 0..2 {
+            while self.mask_i[c] < self.mask_tl[c].len() && self.mask_tl[c][self.mask_i[c]].0 <= t + 1e-6 {
+                self.mask[c] = crate::mask::load(&self.mask_tl[c][self.mask_i[c]].1, w, h)?;
+                self.mask_i[c] += 1;
+            }
+        }
         let mut clock = std::time::Instant::now();
         let mut lap = |tm: &mut [f64; 4], i: usize| {
             tm[i] += clock.elapsed().as_secs_f64();
@@ -634,7 +1111,9 @@ impl Tracker {
                     _ => {}
                 }
                 self.s.far += r.4 as u64;
-                ok.push(r.1 == 0);
+                let on = r.1 == 0 && on_mask(&self.mask[0], self.mask_w, r.0.p);
+                self.s.masked[0] += on as u64;
+                ok.push(r.1 == 0 && !on);
             }
             self.s.n_in += res.len() as u64;
             // epipolar test, only when there is real image motion
@@ -846,20 +1325,49 @@ impl Tracker {
                     }
                 };
                 let (w1, h1) = (of.img.w as f32, of.img.h as f32);
+                self.s.xdn[0] += res.len() as u64;
+                // (--xcal-live) the matches of this frame: track, place in the second camera, row of the fit
+                let mut rows: Vec<(usize, [f64; 2], f64, [f64; 3])> = Vec::new();
+                let fa = 0.5 * (self.cam.fu + self.cam.fv);
                 for (i, &(q1, s1, q0, s2)) in res.iter().enumerate() {
                     if !(s1 && s2 && norm32(q0, self.tr[i].p) < 1.0) {
                         continue;
                     }
+                    self.s.xdn[1] += 1;
                     if !(q1[0] > 15.0 && q1[0] < w1 - 15.0 && q1[1] > 15.0 && q1[1] < h1 - 15.0 && (q1[0] as f64 - st.cam1.cu).hypot(q1[1] as f64 - st.cam1.cv) < self.o.maxr) {
                         continue;
                     }
+                    self.s.xdn[2] += 1;
+                    if on_mask(&self.mask[1], self.mask_w, q1) {
+                        self.s.masked[1] += 1;
+                        continue;
+                    }
                     let u1 = st.cam1.undist([q1[0] as f64, q1[1] as f64]);
+                    if self.xl.is_some() {
+                        let (e0, j) = XLive::row(&st.ess, fa, unit([un[i][0], un[i][1], 1.0]), unit([u1[0], u1[1], 1.0]));
+                        rows.push((i, u1, e0, j));
+                        continue;
+                    }
                     // epipolar line in the second camera (normalized coordinates)
                     let l = mat3_vec(&st.ess, &[un[i][0], un[i][1], 1.0]);
-                    if !((u1[0] * l[0] + u1[1] * l[1] + l[2]).abs() / (l[0].hypot(l[1]) + 1e-12) < 1.5 / fu) {
+                    let de = (u1[0] * l[0] + u1[1] * l[1] + l[2]) / (l[0].hypot(l[1]) + 1e-12);
+                    self.s.xd.push((de * fu) as f32);
+                    if !(de.abs() < self.o.xepi / fu) {
                         continue;
                     }
                     right.push((self.tr[i].id, u1));
+                }
+                if let Some(xl) = self.xl.as_mut() {
+                    let places: Vec<(i64, [f32; 2])> = self.tr.iter().map(|t| (t.id, t.p)).collect();
+                    let fit: Vec<(f64, [f64; 3])> = rows.iter().map(|r| (r.2, r.3)).collect();
+                    xl.frame(&places, &fit);
+                    for (i, u1, e0, j) in rows {
+                        let (e, gate) = xl.gate(e0, &j, self.o.xepi);
+                        self.s.xd.push(e as f32);
+                        if e.abs() < gate {
+                            right.push((self.tr[i].id, u1));
+                        }
+                    }
                 }
             }
         }
@@ -931,6 +1439,38 @@ impl Tracker {
         }
         if self.o.stereo {
             writeln!(self.log, "stereo: {:.0} right-camera matches per frame", s.nst as f64 / nw).unwrap();
+        }
+        if !self.mask[0].is_empty() || !self.mask[1].is_empty() {
+            writeln!(self.log, "mask: {} tracks ended on the vehicle, {} cross-camera matches refused on it", s.masked[0], s.masked[1]).unwrap();
+        }
+        if let Some(xl) = &self.xl {
+            let m = |v: [f64; 3]| format!("{:.2} {:.2} {:.2}", 1e3 * v[0], 1e3 * v[1], 1e3 * v[2]);
+            let used = match xl.first {
+                Some((n, d)) => format!("used from frame {} on ({:.2} {:.2} {:.2} mrad then), in {} frames; at the end {} mrad, scatter of the fits {}", n, d[0], d[1], d[2], xl.gated, m(xl.d), m(xl.sig)),
+                None => "never used".to_string(),
+            };
+            writeln!(self.log, "cross-camera calibration, live: {} matches of {} frames with image motion ({} written), {} fits accepted; {}", xl.seen, xl.used, xl.frames, xl.fits[0].len(), used).unwrap();
+        }
+        if s.xdn[0] > 0 {
+            let mut d = s.xd.clone();
+            d.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q = |f: f64| if d.is_empty() { f32::NAN } else { d[((d.len() - 1) as f64 * f) as usize] };
+            let within = |r: f32| 100.0 * d.iter().filter(|x| x.abs() < r).count() as f64 / d.len().max(1) as f64;
+            writeln!(
+                self.log,
+                "cross-camera matching: {} tracks, matched both ways {}, inside the second image {}; distance from the epipolar line (px): quartiles {:.2} {:.2} {:.2}, within 1.5 px {:.0} %, 3 px {:.0} %, 6 px {:.0} % (gate {} px)",
+                s.xdn[0],
+                s.xdn[1],
+                s.xdn[2],
+                q(0.25),
+                q(0.5),
+                q(0.75),
+                within(1.5),
+                within(3.0),
+                within(6.0),
+                g(self.o.xepi, 6)
+            )
+            .unwrap();
         }
         if s.xst[0] > 0 {
             writeln!(self.log, "cross-camera matching: {} candidates, tracked both ways {}, forward-backward ok {}, epipolar ok {}", s.xst[0], s.xst[1], s.xst[2], s.xst[3]).unwrap();
@@ -1183,4 +1723,78 @@ pub fn run_timed(trackers: &mut [Tracker], timing: Option<&Path>) -> Result<(f64
         .unwrap();
     }
     Ok((t_begin.elapsed().as_secs_f64(), nimg, tload, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `XLive` finds the rotation that was put between the header's extrinsics and the matches, uses it once enough
+    /// of them have been seen, does not let a vehicle at rest repeat its matches, and keeps its estimate through
+    /// matches that agree on nothing.
+    #[test]
+    fn xlive_finds_the_rotation() {
+        let fu = 280.0;
+        // header: second camera 8 cm beside the first, same attitude
+        let t10 = [-0.08, 0.0, 0.0];
+        let ess = [[0.0, -t10[2], t10[1]], [t10[2], 0.0, -t10[0]], [-t10[1], t10[0], 0.0]];
+        let d_true = [4e-3, -2e-3, 1e-3];
+        let rt = rot_exp([-d_true[0], -d_true[1], -d_true[2]]);
+        let mut s = 12345u64;
+        let mut rnd = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f64) / (1u64 << 31) as f64
+        };
+        // points all over the field of view at 1 to 30 m; `off`: px of error across the epipolar plane, up to
+        let mut rows_of = |n: usize, d: &M3, off: f64| -> Vec<(f64, [f64; 3])> {
+            (0..n)
+                .map(|_| {
+                    let z = 1.0 + 29.0 * rnd();
+                    let x0 = [z * (1.6 * rnd() - 0.8), z * (1.2 * rnd() - 0.6), z];
+                    let x1 = mat3_vec(d, &[x0[0] + t10[0], x0[1] + t10[1], x0[2] + t10[2]]);
+                    let (e0, j) = XLive::row(&ess, fu, unit(x0), unit(x1));
+                    (e0 + off * (2.0 * rnd() - 1.0), j)
+                })
+                .collect()
+        };
+        let places = |k: usize| -> Vec<(i64, [f32; 2])> { (0..40).map(|i| (i as i64, [10.0 * i as f32 + 8.0 * k as f32, 100.0])).collect() };
+        let mut xl = XLive::new();
+        // at rest: 200 frames of the same matches
+        let rest = rows_of(50, &rt, 0.0);
+        for _ in 0..200 {
+            xl.frame(&places(0), &rest);
+        }
+        assert_eq!((xl.used, xl.seen), (1, 50), "a vehicle at rest gives its matches once");
+        assert!(!xl.ok);
+        assert_eq!(xl.gate(1.0, &[fu, 0.0, 0.0], 1.5), (1.0, 1.5), "without an estimate the gate is the calibration's");
+        // in motion
+        let mut all = Vec::new();
+        for k in 1..=40 {
+            let r = rows_of(50, &rt, 0.3);
+            xl.frame(&places(k), &r);
+            assert_eq!(xl.ok, k >= 14, "used from the tenth fit accepted on, the first one with 300 matches (frame {k})");
+            all.extend(r);
+        }
+        for x in 0..3 {
+            assert!((xl.d[x] - d_true[x]).abs() < 2e-4, "axis {x}: {} against {}", xl.d[x], d_true[x]);
+        }
+        let worst = all.iter().map(|(e0, j)| xl.gate(*e0, j, 1.5).0.abs()).fold(0.0, f64::max);
+        assert!(worst < 0.5, "matches {worst} px from their epipolar planes at the estimate");
+        let (_, g1) = xl.gate(all[0].0, &all[0].1, 1.5);
+        assert!(g1 < 1.6, "the gate with fits that agree: {g1}");
+        // matches spread over 6 px either way: no fit of them is accepted, the estimate stays
+        // (the first of these frames still share the 2000 rows with the good ones)
+        for k in 41..=100 {
+            xl.frame(&places(k), &rows_of(50, &rt, 6.0));
+        }
+        let (d, n) = (xl.d, xl.fits[0].len());
+        for k in 101..=140 {
+            xl.frame(&places(k), &rows_of(50, &rt, 6.0));
+        }
+        assert_eq!(xl.rows.len(), XL_ROWS);
+        assert!(xl.fits[0].len() == n && xl.d == d && xl.ok, "{} fits accepted after {}", xl.fits[0].len(), n);
+        for x in 0..3 {
+            assert!((xl.d[x] - d_true[x]).abs() < 5e-4, "axis {x} after the spread: {} against {}", xl.d[x], d_true[x]);
+        }
+    }
 }

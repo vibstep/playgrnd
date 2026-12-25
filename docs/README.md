@@ -4,6 +4,7 @@
 
 What to take up again, with where each item stands and what should be true first:
 
+- **N, new since 2026-12-09**: place rigs that keep their frame's points, what the causal ties left open, and more.
 - **B3, three ideas for after the release**: Schmidt (consider) states to switch calibration components on and off
   online; RTS smoothing, a trajectory re-estimated backwards at the linearization points; matcher rigs active only
   where tracking is hard (by the average track length).

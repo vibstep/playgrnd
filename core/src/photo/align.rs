@@ -101,6 +101,9 @@ pub fn patch_samp(t: &[f32], m: i32, x: Real, y: Real) -> Option<f32> {
 /// image. The same cost as `linearize_in` otherwise (gain of the target patch, zncc, rms).
 #[allow(clippy::too_many_arguments)]
 pub fn linearize_xblur(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &V2, vt: &V2, vh: &V2, ns: usize) -> Option<Lin> {
+    if let Some(thr) = sat_thr() {
+        return linearize_xblur_masked(im, pat, tm, m, a, p, vt, vh, ns, thr).map(|x| x.0);
+    }
     let n = pat.off.len();
     let (mut iv, mut gx, mut gy, mut tv) = (vec![0.0 as Real; n], vec![0.0 as Real; n], vec![0.0 as Real; n], vec![0.0 as Real; n]);
     let ns = ns.max(1);
@@ -155,10 +158,121 @@ pub fn linearize_xblur(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &
 /// same step rule and floor), then the result at the place found
 #[allow(clippy::too_many_arguments)]
 pub fn align_xblur(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut V2, vt: &V2, vh: &V2, ns: usize, floor_g: Real) -> Option<AlignOut> {
+    align_xblur_c(im, pat, tm, m, a, p, vt, vh, ns, floor_g, false).map(|x| x.0)
+}
+
+/// What the iterations of a cross-blurred alignment did: ended by a step under the tolerance (`conv`) or by the
+/// limit on the steps; the steps taken; the lengths of the last six (px, before the limit of 1 px per step); the
+/// correlation of the cross-blurred cost at the start (`z0`, the plain alignment's place), the best one among the
+/// places linearized (`zb`), the linearizations (`nl`) and, damped, the halvings of a step (`back`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct XbIt {
+    pub conv: bool,
+    pub n: usize,
+    pub last: [Real; 6],
+    pub z0: Real,
+    pub zb: Real,
+    pub nl: usize,
+    pub back: usize,
+}
+impl XbIt {
+    fn push(&mut self, sn: Real) {
+        self.last.rotate_left(1);
+        self.last[5] = sn;
+        self.n += 1;
+    }
+}
+
+/// (PHXBCONV=2) the cross-blurred alignment with a damped iteration: the Gauss-Newton step of `align_xblur` (the same
+/// rule, floor and limit of 1 px) is taken only when the rms residual at the place it leads to is lower; otherwise it
+/// is halved until it is, or until it is shorter than the stop tolerance (then the place is a minimum along the step
+/// to that tolerance: converged). The undamped iteration does not converge for over a quarter of the alignments at
+/// night (its steps grow or go back and forth), and what it ends with is then a function of the last bit of its
+/// start. At most `stop().0` steps and twice as many linearizations; a trial that leaves the image or has no
+/// contrast counts as no improvement. The result is never worse than the start in rms.
+#[allow(clippy::too_many_arguments)]
+fn align_xblur_damped(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut V2, vt: &V2, vh: &V2, ns: usize, floor_g: Real) -> Option<(AlignOut, XbIt)> {
+    let n = pat.off.len() as Real;
+    let (nmax, tol) = stop();
+    let mut pl = *p;
+    let mut li = linearize_xblur(im, pat, tm, m, a, &pl, vt, vh, ns)?;
+    let mut xi = XbIt { z0: li.zncc, zb: li.zncc, nl: 1, ..Default::default() };
+    'it: while xi.n < nmax {
+        let (lam, v) = eig2(&li.h);
+        let mut step = V2::zeros();
+        for j in 0..2 {
+            if lam[j] - floor_g * n > 0.0 && lam[j] > 1e-3 * lam[1] {
+                let s = (v[(0, j)] * li.b.x + v[(1, j)] * li.b.y) / lam[j];
+                step.x -= v[(0, j)] * s;
+                step.y -= v[(1, j)] * s;
+            }
+        }
+        let sn = step.norm();
+        xi.push(sn);
+        if sn < tol {
+            xi.conv = true;
+            break;
+        }
+        let mut len = sn;
+        if sn > 1.0 {
+            step /= sn;
+            len = 1.0;
+        }
+        loop {
+            if xi.nl >= 2 * nmax {
+                break 'it;
+            }
+            xi.nl += 1;
+            if let Some(l2) = linearize_xblur(im, pat, tm, m, a, &(pl + step), vt, vh, ns) {
+                if l2.rms < li.rms {
+                    pl += step;
+                    li = l2;
+                    break;
+                }
+            }
+            step *= 0.5;
+            len *= 0.5;
+            xi.back += 1;
+            if len < tol {
+                xi.conv = true;
+                break 'it;
+            }
+        }
+    }
+    xi.zb = li.zncc;
+    let (lam, v) = eig2(&li.h);
+    let mut h = M2::zeros();
+    for j in 0..2 {
+        let s = (lam[j] - floor_g * n).max(0.0);
+        let u = V2::new(v[(0, j)], v[(1, j)]);
+        h += s * u * u.transpose();
+    }
+    *p = pl;
+    Some((AlignOut { h, zncc: li.zncc, rms: li.rms }, xi))
+}
+
+/// `align_xblur` with the account of its iterations (PHXBCONV, PHALNDBG); the same arithmetic. With PHSATMASK the
+/// account says converged without looking (the masked alignment keeps none). `damp`: the damped iteration instead
+/// (`align_xblur_damped`; not with PHSATMASK).
+#[allow(clippy::too_many_arguments)]
+pub fn align_xblur_c(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut V2, vt: &V2, vh: &V2, ns: usize, floor_g: Real, damp: bool) -> Option<(AlignOut, XbIt)> {
+    if let Some(thr) = sat_thr() {
+        return align_xblur_masked(im, pat, tm, m, a, p, vt, vh, ns, floor_g, thr).map(|o| (o, XbIt { conv: true, ..Default::default() }));
+    }
+    if damp {
+        return align_xblur_damped(im, pat, tm, m, a, p, vt, vh, ns, floor_g);
+    }
     let n = pat.off.len() as Real;
     let mut pl = *p;
-    for _ in 0..12 {
+    let mut xi = XbIt::default();
+    for _ in 0..stop().0 {
         let li = linearize_xblur(im, pat, tm, m, a, &pl, vt, vh, ns)?;
+        if xi.nl == 0 {
+            xi.z0 = li.zncc;
+            xi.zb = li.zncc;
+        }
+        xi.nl += 1;
+        xi.zb = xi.zb.max(li.zncc);
         let (lam, v) = eig2(&li.h);
         let mut step = V2::zeros();
         for j in 0..2 {
@@ -173,11 +287,15 @@ pub fn align_xblur(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut 
             step /= sn;
         }
         pl += step;
-        if sn < 0.01 {
+        xi.push(sn);
+        if sn < stop().1 {
+            xi.conv = true;
             break;
         }
     }
     let li = linearize_xblur(im, pat, tm, m, a, &pl, vt, vh, ns)?;
+    xi.nl += 1;
+    xi.zb = xi.zb.max(li.zncc);
     let (lam, v) = eig2(&li.h);
     let mut h = M2::zeros();
     for j in 0..2 {
@@ -186,7 +304,7 @@ pub fn align_xblur(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut 
         h += s * u * u.transpose();
     }
     *p = pl;
-    Some(AlignOut { h, zncc: li.zncc, rms: li.rms })
+    Some((AlignOut { h, zncc: li.zncc, rms: li.rms }, xi))
 }
 
 /// (PHXBLUR=2) the smallest common blur of the host's smear segment `vh` and the target's `vt`, both in target pixels:
@@ -371,6 +489,9 @@ pub struct Lin {
 
 /// `linearizeAt`: None when the patch leaves the image or has no contrast. `a` is the 2x2 warp of the pattern.
 pub fn linearize_at(im: &Img, pat: &Pattern, t: &[f32], a: &M2, pl: &V2) -> Option<Lin> {
+    if let Some(thr) = sat_thr() {
+        return linearize_at_masked(im, pat, t, a, pl, thr).map(|x| x.0);
+    }
     // (scratch for the samples: on the stack for the usual pattern sizes, 5x5 by default)
     let n = pat.off.len();
     if n <= 32 {
@@ -752,6 +873,12 @@ pub struct AlignOut {
 /// eigenvalues of the Hessian, so that a pure edge has no information along itself; the step is taken along the
 /// informative direction(s) only. None: the patch left the image or has no contrast at level 0 (p may have moved).
 pub fn align(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_level: i32, floor_g: Real) -> Option<AlignOut> {
+    if let Some(thr) = sat_thr() {
+        return align_masked(py, pat, t, a, p, max_level, floor_g, thr);
+    }
+    if damp() {
+        return align_damped(py, pat, t, a, p, max_level, floor_g);
+    }
     let n = pat.off.len() as Real;
     let mut l = max_level.min(py.len() as i32 - 1);
     while l >= 0 {
@@ -762,7 +889,8 @@ pub fn align(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_
         }
         let mut pl = V2::new(lvl(p.x, lu), lvl(p.y, lu));
         let mut ok = true;
-        for _ in 0..12 {
+        let mut hit = true;
+        for _ in 0..stop().0 {
             let li = match linearize_at(&py[lu], pat, &t[lu], a, &pl) {
                 Some(li) => li,
                 None => {
@@ -785,7 +913,8 @@ pub fn align(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_
                 step.y /= sn;
             }
             pl += step;
-            if sn < 0.01 {
+            if sn < stop().1 {
+                hit = false;
                 break;
             }
         }
@@ -794,6 +923,9 @@ pub fn align(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_
                 return None;
             }
             continue; // coarse patch off the image: try the finer level from the same start
+        }
+        if lu == 0 {
+            count0(hit);
         }
         *p = V2::new(unlvl(pl.x, lu), unlvl(pl.y, lu));
     }
@@ -809,6 +941,368 @@ pub fn align(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_
         h[(1, 1)] += sv1 * v[(1, j)];
     }
     Some(AlignOut { h, zncc: li.zncc, rms: li.rms })
+}
+
+/// The alignments whose finest level ran (`AL0[0]`) and, of those, the ones that ended there by the limit on the
+/// steps rather than by a small step (`AL0[1]`); in the summary of a run. Counted by `align` and `align_damped`.
+pub static AL0: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+#[inline]
+fn count0(hit: bool) {
+    AL0[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if hit {
+        AL0[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (PHALIGNDAMP=1) the damped iteration for every alignment of the CPU front end (`align_damped`). Read once.
+pub fn damp() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::config::env("PHALIGNDAMP", 0.0) != 0.0)
+}
+
+/// (PHALIGNDAMP=1) `align` with a damped iteration at every level: the same Gauss-Newton step (rule, floor, limit
+/// of 1 px), taken only when the rms residual at the place it leads to is lower; otherwise halved until it is or
+/// until it is shorter than the stop tolerance (a minimum along the step to that tolerance). At most `stop().0`
+/// steps and twice as many linearizations per level. A level whose patch is off the image at the start is passed
+/// over (level 0: None), a trial off the image counts as no improvement. Not with PHSATMASK.
+fn align_damped(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_level: i32, floor_g: Real) -> Option<AlignOut> {
+    let n = pat.off.len() as Real;
+    let (nmax, tol) = stop();
+    let mut l = max_level.min(py.len() as i32 - 1);
+    let mut last: Option<Lin> = None;
+    while l >= 0 {
+        let lu = l as usize;
+        l -= 1;
+        if t[lu].is_empty() {
+            continue;
+        }
+        let mut pl = V2::new(lvl(p.x, lu), lvl(p.y, lu));
+        let mut li = match linearize_at(&py[lu], pat, &t[lu], a, &pl) {
+            Some(li) => li,
+            None => {
+                if lu == 0 {
+                    return None;
+                }
+                continue;
+            }
+        };
+        let (mut steps, mut nl, mut hit) = (0usize, 1usize, true);
+        'it: while steps < nmax {
+            let (lam, v) = eig2(&li.h);
+            let mut step = V2::zeros();
+            for j in 0..2 {
+                if lam[j] - floor_g * n > 0.0 && lam[j] > 1e-3 * lam[1] {
+                    let s = (v[(0, j)] * li.b.x + v[(1, j)] * li.b.y) / lam[j];
+                    step.x -= v[(0, j)] * s;
+                    step.y -= v[(1, j)] * s;
+                }
+            }
+            let sn = step.norm();
+            steps += 1;
+            if sn < tol {
+                hit = false;
+                break;
+            }
+            let mut len = sn;
+            if sn > 1.0 {
+                step /= sn;
+                len = 1.0;
+            }
+            loop {
+                if nl >= 2 * nmax {
+                    break 'it;
+                }
+                nl += 1;
+                if let Some(l2) = linearize_at(&py[lu], pat, &t[lu], a, &(pl + step)) {
+                    if l2.rms < li.rms {
+                        pl += step;
+                        li = l2;
+                        break;
+                    }
+                }
+                step *= 0.5;
+                len *= 0.5;
+                if len < tol {
+                    hit = false;
+                    break 'it;
+                }
+            }
+        }
+        *p = V2::new(unlvl(pl.x, lu), unlvl(pl.y, lu));
+        if lu == 0 {
+            count0(hit);
+            last = Some(li);
+        }
+    }
+    // (the linearization at the place found, of level 0: the last one accepted there)
+    let li = match last {
+        Some(li) => li,
+        None => linearize_at(&py[0], pat, &t[0], a, p)?,
+    };
+    let (lam, v) = eig2(&li.h);
+    let mut h = M2::zeros();
+    for j in 0..2 {
+        let s = (lam[j] - floor_g * n).max(0.0);
+        let u = V2::new(v[(0, j)], v[(1, j)]);
+        h += s * u * u.transpose();
+    }
+    Some(AlignOut { h, zncc: li.zncc, rms: li.rms })
+}
+
+/// (PHALIGNIT=n, PHALIGNTOL=px) the stop rule of the alignment's iterations: at most n steps (12), ended by the first
+/// step shorter than the tolerance (0.01 px of the level). The rule makes the aligned position a discontinuous function
+/// of its seed (one more or one less step moves it by up to the tolerance), which is where two runs that differ in the
+/// last bit part; a small tolerance with a larger n makes it continuous to that tolerance. Read once; unset, the
+/// values are the constants the code had.
+pub fn stop() -> (usize, Real) {
+    static V: std::sync::OnceLock<(usize, Real)> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let n = crate::config::env("PHALIGNIT", 12.0);
+        let t = crate::config::env("PHALIGNTOL", 0.01);
+        (if n >= 1.0 { n as usize } else { 12 }, if t > 0.0 { t } else { 0.01 })
+    })
+}
+
+/// (PHALNDBG=f, PHALNDBGN=n (3)) the frames f .. f+n-1 whose alignments are printed with every digit (track.rs,
+/// lines ALNDBG); unset: none. Read once; the estimate never depends on it.
+pub fn dbg(fid: i32) -> bool {
+    static V: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
+    let (f, n) = *V.get_or_init(|| match crate::config::env_str("PHALNDBG") {
+        Some(v) => (crate::fmt::atof(&v) as i32, (crate::config::env("PHALNDBGN", 3.0) as i32).max(1)),
+        None => (i32::MAX, 0),
+    });
+    n > 0 && fid >= f && fid - f < n
+}
+
+/// (PHSATMASK=v, 8-bit level, 0 = off) the level above which a sample is left out of the alignment cost, in the
+/// square-root intensity units of the images (`PHGAMMA=1`: 8-bit value p is sqrt(257 p)): sqrt(257 v). None: off,
+/// and every function of this file runs the code it ran before the switch existed. Read once.
+pub fn sat_thr() -> Option<f64> {
+    static V: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = crate::config::env("PHSATMASK", 0.0) as f64;
+        if v > 0.0 {
+            Some((257.0 * v).sqrt())
+        } else {
+            None
+        }
+    })
+}
+
+/// `linearize_at` with the number of samples of the cost: the pattern's size, or with PHSATMASK the samples kept
+/// (for a floor on the eigenvalues of `h` that scales with the number of samples)
+pub fn linearize_at_n(im: &Img, pat: &Pattern, t: &[f32], a: &M2, pl: &V2) -> Option<(Lin, usize)> {
+    if let Some(thr) = sat_thr() {
+        return linearize_at_masked(im, pat, t, a, pl, thr);
+    }
+    linearize_at(im, pat, t, a, pl).map(|li| (li, pat.off.len()))
+}
+
+/// (PHSATMASK) the sums of `linearize_in` in double precision over the samples k of the n kept, those with
+/// template value t < thr and image value i < thr (`s(k)` = (i, gx, gy, t)): the two means, the gradient means, the
+/// gain, the normal equations, zncc and rms over them only. None when fewer than half the samples are kept or the
+/// kept ones have no contrast (as `linearize_in`). Returned with the number kept.
+fn lin_masked(n: usize, thr: f64, s: impl Fn(usize) -> (f64, f64, f64, f64)) -> Option<(Lin, usize)> {
+    let keep = |v: &(f64, f64, f64, f64)| v.0 < thr && v.3 < thr;
+    let (mut nk, mut mi, mut mt, mut mgx, mut mgy) = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let v = s(k);
+        if keep(&v) {
+            nk += 1;
+            mi += v.0;
+            mgx += v.1;
+            mgy += v.2;
+            mt += v.3;
+        }
+    }
+    if 2 * nk < n || nk == 0 {
+        return None;
+    }
+    let nf = nk as f64;
+    mi /= nf;
+    mt /= nf;
+    mgx /= nf;
+    mgy /= nf;
+    let (mut sii, mut sit, mut stt) = (0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let v = s(k);
+        if keep(&v) {
+            let (av, tv) = (v.0 - mi, v.3 - mt);
+            sii += av * av;
+            sit += av * tv;
+            stt += tv * tv;
+        }
+    }
+    if sii < 1e-3 * nf || stt < 1e-3 * nf {
+        return None;
+    }
+    let al = (sit / sii).max(0.5).min(2.0); // gain of the target patch
+    let (mut h00, mut h10, mut h11, mut b0, mut b1, mut rr) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for k in 0..n {
+        let v = s(k);
+        if keep(&v) {
+            let r = al * (v.0 - mi) - (v.3 - mt);
+            let (j0, j1) = (al * (v.1 - mgx), al * (v.2 - mgy));
+            h00 += j0 * j0;
+            h10 += j1 * j0;
+            h11 += j1 * j1;
+            b0 += j0 * r;
+            b1 += j1 * r;
+            rr += r * r;
+        }
+    }
+    let lin = Lin {
+        h: M2::new(h00 as Real, h10 as Real, h10 as Real, h11 as Real),
+        b: V2::new(b0 as Real, b1 as Real),
+        zncc: (sit / (sii * stt).sqrt()) as Real,
+        rms: (rr / nf).sqrt() as Real,
+    };
+    Some((lin, nk))
+}
+
+/// (PHSATMASK) `linearize_at` with the saturated samples left out (`lin_masked`, threshold `thr` in image units);
+/// the samples as `sample_scalar` takes them (the bits of the AVX2 form). Returned with the number kept.
+pub fn linearize_at_masked(im: &Img, pat: &Pattern, t: &[f32], a: &M2, pl: &V2, thr: f64) -> Option<(Lin, usize)> {
+    let n = pat.off.len();
+    let t = &t[..n];
+    let mut sm = [[0f32; 32]; 3];
+    let mut big: Vec<f32> = Vec::new();
+    let (iv, gx, gy): (&mut [f32], &mut [f32], &mut [f32]) = if n <= 32 {
+        let [i, x, y] = &mut sm;
+        (&mut i[..n], &mut x[..n], &mut y[..n])
+    } else {
+        big.resize(3 * n, 0.0);
+        let (i, r) = big.split_at_mut(n);
+        let (x, y) = r.split_at_mut(n);
+        (i, x, y)
+    };
+    if !sample_scalar(im, pat, a, pl, 0, iv, gx, gy) {
+        return None;
+    }
+    lin_masked(n, thr, |k| (iv[k] as f64, gx[k] as f64, gy[k] as f64, t[k] as f64))
+}
+
+/// (PHSATMASK) `linearize_xblur` with the saturated samples left out: a sample is kept when both smeared values
+/// compared (template and image) are below `thr`. Returned with the number kept.
+#[allow(clippy::too_many_arguments)]
+pub fn linearize_xblur_masked(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &V2, vt: &V2, vh: &V2, ns: usize, thr: f64) -> Option<(Lin, usize)> {
+    let n = pat.off.len();
+    let (mut iv, mut gx, mut gy, mut tv) = (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
+    let ns = ns.max(1);
+    for (k, o) in pat.off.iter().enumerate() {
+        let (mut si, mut sx, mut sy, mut st) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for j in 0..ns {
+            let s = if ns == 1 { 0.0 } else { j as Real / (ns - 1) as Real - 0.5 };
+            st += patch_samp(tm, m, o.x + s * vt.x, o.y + s * vt.y)? as f64;
+            let (qx, qy) = (p.x + a[(0, 0)] * o.x + a[(0, 1)] * o.y + s * vh.x, p.y + a[(1, 0)] * o.x + a[(1, 1)] * o.y + s * vh.y);
+            if !im.inside(qx, qy) {
+                return None;
+            }
+            let (v, dx, dy) = im.samp(qx, qy);
+            si += v as f64;
+            sx += dx as f64;
+            sy += dy as f64;
+        }
+        let f = 1.0 / ns as f64;
+        iv[k] = si * f;
+        gx[k] = sx * f;
+        gy[k] = sy * f;
+        tv[k] = st * f;
+    }
+    lin_masked(n, thr, |k| (iv[k], gx[k], gy[k], tv[k]))
+}
+
+/// (PHSATMASK) the Gauss-Newton step of `align` / `align_xblur` from a linearization over nk samples: along the
+/// eigenvectors of h whose eigenvalue exceeds the floor `floor_g` nk, at most 1 px long
+fn masked_step(li: &Lin, nk: usize, floor_g: Real) -> (V2, Real) {
+    let n = nk as Real;
+    let (lam, v) = eig2(&li.h); // ascending
+    let mut step = V2::zeros();
+    for j in 0..2 {
+        if lam[j] - floor_g * n > 0.0 && lam[j] > 1e-3 * lam[1] {
+            let s = (v[(0, j)] * li.b.x + v[(1, j)] * li.b.y) / lam[j];
+            step.x -= v[(0, j)] * s;
+            step.y -= v[(1, j)] * s;
+        }
+    }
+    let sn = (step.x * step.x + step.y * step.y).sqrt();
+    if sn > 1.0 {
+        step.x /= sn;
+        step.y /= sn;
+    }
+    (step, sn)
+}
+
+/// (PHSATMASK) the result of `align` / `align_xblur` from the final linearization over nk samples (floor `floor_g` nk)
+fn masked_out(li: &Lin, nk: usize, floor_g: Real) -> AlignOut {
+    let n = nk as Real;
+    let (lam, v) = eig2(&li.h);
+    let mut h = M2::zeros();
+    for j in 0..2 {
+        let s = (lam[j] - floor_g * n).max(0.0);
+        let (sv0, sv1) = (s * v[(0, j)], s * v[(1, j)]);
+        h[(0, 0)] += sv0 * v[(0, j)];
+        h[(1, 0)] += sv1 * v[(0, j)];
+        h[(0, 1)] += sv0 * v[(1, j)];
+        h[(1, 1)] += sv1 * v[(1, j)];
+    }
+    AlignOut { h, zncc: li.zncc, rms: li.rms }
+}
+
+/// (PHSATMASK) `align` with the saturated samples left out at every level (`linearize_at_masked`); the floor of
+/// the eigenvalues is `floor_g` times the number of samples kept in each linearization
+#[allow(clippy::too_many_arguments)]
+pub fn align_masked(py: &[Img], pat: &Pattern, t: &[Vec<f32>], a: &M2, p: &mut V2, max_level: i32, floor_g: Real, thr: f64) -> Option<AlignOut> {
+    let mut l = max_level.min(py.len() as i32 - 1);
+    while l >= 0 {
+        let lu = l as usize;
+        l -= 1;
+        if t[lu].is_empty() {
+            continue;
+        }
+        let mut pl = V2::new(lvl(p.x, lu), lvl(p.y, lu));
+        let mut ok = true;
+        for _ in 0..stop().0 {
+            let (li, nk) = match linearize_at_masked(&py[lu], pat, &t[lu], a, &pl, thr) {
+                Some(x) => x,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            let (step, sn) = masked_step(&li, nk, floor_g);
+            pl += step;
+            if sn < stop().1 {
+                break;
+            }
+        }
+        if !ok {
+            if lu == 0 {
+                return None;
+            }
+            continue;
+        }
+        *p = V2::new(unlvl(pl.x, lu), unlvl(pl.y, lu));
+    }
+    let (li, nk) = linearize_at_masked(&py[0], pat, &t[0], a, p, thr)?;
+    Some(masked_out(&li, nk, floor_g))
+}
+
+/// (PHSATMASK) `align_xblur` with the saturated samples left out (`linearize_xblur_masked`); floor as `align_masked`
+#[allow(clippy::too_many_arguments)]
+pub fn align_xblur_masked(im: &Img, pat: &Pattern, tm: &[f32], m: i32, a: &M2, p: &mut V2, vt: &V2, vh: &V2, ns: usize, floor_g: Real, thr: f64) -> Option<AlignOut> {
+    let mut pl = *p;
+    for _ in 0..stop().0 {
+        let (li, nk) = linearize_xblur_masked(im, pat, tm, m, a, &pl, vt, vh, ns, thr)?;
+        let (step, sn) = masked_step(&li, nk, floor_g);
+        pl += step;
+        if sn < stop().1 {
+            break;
+        }
+    }
+    let (li, nk) = linearize_xblur_masked(im, pat, tm, m, a, &pl, vt, vh, ns, thr)?;
+    *p = pl;
+    Some(masked_out(&li, nk, floor_g))
 }
 
 /// `sqrtInfo`: symmetric square root of the information H / sig_i^2, the position sigma floored at min_sig pixels
@@ -1089,6 +1583,135 @@ mod tests {
         eprintln!("xblur test: mode 3: extras template {} image {} px, error {} (zncc {})", et.norm(), ei.norm(), (p3 - u - shift).norm(), out3.zncc);
         assert!(out3.zncc > 0.98, "zncc {}", out3.zncc);
         assert!((p3 - u - shift).norm() < 0.1, "mode-3 error {:?}", p3 - u - shift);
+    }
+    /// (PHSATMASK) with no sample at or above the threshold, the masked linearizations (plain and cross-blurred) are
+    /// the unmasked ones to rounding (the plain one may be summed by `lin_sums_avx2`, in another order)
+    #[test]
+    fn satmask_without_saturation_is_the_plain_cost() {
+        let thr = (257.0f64 * 235.0).sqrt();
+        let (w, h) = (64usize, 48usize);
+        let mut d = vec![0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as Real - 30.0, y as Real - 22.0);
+                d[y * w + x] = (100.0 * (-(dx * dx + 0.6 * dy * dy + 0.3 * dx * dy) / 30.0).exp() + 20.0 + 15.0 * (0.7 * x as Real).sin() * (0.5 * y as Real).cos()) as f32;
+            }
+        }
+        let im = Img { w, h, d };
+        assert!(im.d.iter().all(|v| (*v as f64) < thr));
+        let py = super::super::img::pyramid(Img { w, h, d: im.d.clone() }, 0);
+        let mut pat = Pattern::default();
+        pat.set(2);
+        let close = |x: &Lin, y: &Lin| {
+            let tl = crate::tol(1e-9);
+            (x.h - y.h).norm() <= tl * (1.0 + y.h.norm()) && (x.b - y.b).norm() <= tl * (1.0 + y.b.norm()) && (x.zncc - y.zncc).abs() <= tl && (x.rms - y.rms).abs() <= tl * (1.0 + y.rms)
+        };
+        let a = M2::new(1.05, 0.1, -0.05, 0.95);
+        let (vt, vh) = (V2::new(1.5, 0.5), V2::new(-0.5, 2.0));
+        let mut nt = 0;
+        for u in [V2::new(27.0, 20.0), V2::new(30.0, 22.0), V2::new(33.0, 25.0), V2::new(24.0, 18.0)] {
+            let t = make_template(&py, &pat, &u).unwrap();
+            let tm = make_patch(&im, &u, 2 + 5).unwrap();
+            for d in [V2::new(0.0, 0.0), V2::new(0.37, -0.21), V2::new(-0.8, 0.45)] {
+                let p = u + d;
+                let l0 = linearize_at(&im, &pat, &t[0], &a, &p).unwrap();
+                let (l1, nk) = linearize_at_masked(&im, &pat, &t[0], &a, &p, thr).unwrap();
+                assert_eq!(nk, 25);
+                assert!(close(&l1, &l0), "plain: {:?} vs {:?}", l1, l0);
+                for ns in [1usize, 5] {
+                    let x0 = linearize_xblur(&im, &pat, &tm, 2 + 5, &a, &p, &vt, &vh, ns).unwrap();
+                    let (x1, nk) = linearize_xblur_masked(&im, &pat, &tm, 2 + 5, &a, &p, &vt, &vh, ns, thr).unwrap();
+                    assert_eq!(nk, 25);
+                    assert!(close(&x1, &x0), "xblur: {:?} vs {:?}", x1, x0);
+                }
+                nt += 1;
+            }
+        }
+        assert_eq!(nt, 12);
+    }
+    /// (PHSATMASK) a bright blob clipped in the target only (target = min(2 I, 255) in 8-bit units, sqrt(257 .) as
+    /// the front end loads it; the host unclipped), a patch on the blob's flank with part of it in the clipped
+    /// area, the target shifted by (0.6, -0.4): the plain alignment is pulled off (0.3 px when written), the masked
+    /// one (v = 235) lands on the shift (0.004 px; the rest is the bilinear interpolation of a non-linear image)
+    #[test]
+    fn satmask_removes_the_clipping_bias() {
+        let tex = |x: Real, y: Real| -> Real {
+            let bl = [(30.0, 22.0, 4.0, 110.0), (36.0, 25.0, 2.0, -20.0), (25.0, 27.0, 2.5, 25.0), (34.0, 17.0, 2.0, 30.0)];
+            let mut v = 30.0;
+            for (cx, cy, s, a) in bl {
+                let (dx, dy) = (x - cx, y - cy);
+                v += a * (-(dx * dx + dy * dy) / (2.0 * s * s)).exp();
+            }
+            v
+        };
+        let mk = |sx: Real, sy: Real, k: Real| {
+            let (w, h) = (64usize, 48usize);
+            let mut d = vec![0f32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let i8 = (k * tex(x as Real - sx, y as Real - sy)).min(255.0);
+                    d[y * w + x] = (257.0 * i8).sqrt() as f32;
+                }
+            }
+            super::super::img::pyramid(Img { w, h, d }, 0)
+        };
+        let shift = V2::new(0.6, -0.4);
+        let (a, b) = (mk(0.0, 0.0, 1.0), mk(shift.x, shift.y, 2.0));
+        let thr = (257.0f64 * 235.0).sqrt();
+        let mut pat = Pattern::default();
+        pat.set(2);
+        let u = V2::new(27.0, 19.0);
+        let t = make_template(&a, &pat, &u).unwrap();
+        // part of the patch is clipped in the target at the true place, none of the template
+        let clipped = pat.off.iter().filter(|o| b[0].d[(u.y + o.y + shift.y).round() as usize * b[0].w + (u.x + o.x + shift.x).round() as usize] as f64 >= (257.0f64 * 255.0).sqrt() - 1e-3).count();
+        assert!(clipped >= 3 && t[0].iter().all(|v| (*v as f64) < thr), "clipped {}", clipped);
+        let mut p0 = u;
+        let plain = align(&b, &pat, &t, &M2::identity(), &mut p0, 0, 0.0).expect("plain alignment");
+        let mut p1 = u;
+        let out = align_masked(&b, &pat, &t, &M2::identity(), &mut p1, 0, 0.0, thr).expect("masked alignment");
+        let (_, nk) = linearize_at_masked(&b[0], &pat, &t[0], &M2::identity(), &p1, thr).unwrap();
+        eprintln!("satmask test: {} samples clipped, plain error {} (zncc {}), masked error {} (zncc {}, {} samples kept)", clipped, (p0 - u - shift).norm(), plain.zncc, (p1 - u - shift).norm(), out.zncc, nk);
+        assert!((p0 - u - shift).norm() > 0.05, "plain error {:?}", p0 - u - shift);
+        assert!((p1 - u - shift).norm() < 0.02, "masked error {:?}", p1 - u - shift);
+        // the cross-blurred alignment with no smear is the plain cost: the same with the mask
+        let tm = make_patch(&a[0], &u, 2 + 5).unwrap();
+        let mut p2 = u;
+        align_xblur_masked(&b[0], &pat, &tm, 2 + 5, &M2::identity(), &mut p2, &V2::zeros(), &V2::zeros(), 1, 0.0, thr).expect("masked cross-blurred alignment");
+        assert!((p2 - u - shift).norm() < 0.02, "masked cross-blurred error {:?}", p2 - u - shift);
+    }
+    /// (PHSATMASK) more than half of the patch at or above the threshold: no linearization (as a patch off the image)
+    #[test]
+    fn satmask_mostly_saturated_patch_has_no_linearization() {
+        let thr = (257.0f64 * 235.0).sqrt();
+        let (w, h) = (40usize, 30usize);
+        let mut d = vec![0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // columns x <= 20 at 8-bit 250 (above the threshold), the rest a textured darker area
+                d[y * w + x] = if x <= 20 { (257.0f64 * 250.0).sqrt() as f32 } else { (100.0 + 30.0 * (0.9 * y as Real).sin() + 5.0 * x as Real) as f32 };
+            }
+        }
+        let im = Img { w, h, d };
+        let py = super::super::img::pyramid(Img { w, h, d: im.d.clone() }, 0);
+        let mut pat = Pattern::default();
+        pat.set(2);
+        // 3 of the 5 columns bright: 15 of 25 samples left out, 10 kept (< 13)
+        let u = V2::new(20.0, 15.0);
+        let t = make_template(&py, &pat, &u).unwrap();
+        let p = V2::new(20.2, 15.1);
+        assert!(linearize_at(&im, &pat, &t[0], &M2::identity(), &p).is_some());
+        assert!(linearize_at_masked(&im, &pat, &t[0], &M2::identity(), &p, thr).is_none());
+        let mut pq = p;
+        assert!(align_masked(&py, &pat, &t, &M2::identity(), &mut pq, 0, 0.0, thr).is_none());
+        // (the smears along the bright columns, so that the template's column 20 stays bright)
+        let tm = make_patch(&im, &u, 2 + 5).unwrap();
+        assert!(linearize_xblur(&im, &pat, &tm, 2 + 5, &M2::identity(), &p, &V2::new(0.0, 1.0), &V2::new(0.0, 1.0), 3).is_some());
+        assert!(linearize_xblur_masked(&im, &pat, &tm, 2 + 5, &M2::identity(), &p, &V2::new(0.0, 1.0), &V2::new(0.0, 1.0), 3, thr).is_none());
+        // two bright columns: 10 left out, 15 kept, a linearization
+        let u2 = V2::new(21.0, 15.0);
+        let t2 = make_template(&py, &pat, &u2).unwrap();
+        let (_, nk) = linearize_at_masked(&im, &pat, &t2[0], &M2::identity(), &u2, thr).unwrap();
+        assert_eq!(nk, 15);
     }
     /// (PHXBLUR=2) the extra segments: the brief's examples, and for random pairs A + et et^T/12 = B + ei ei^T/12,
     /// that common matrix dominates A and B with trace at most tr(A + B), and swapping host and target swaps them

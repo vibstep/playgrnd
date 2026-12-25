@@ -6,7 +6,7 @@
 //! known given the rest of the dense block (what fast.cpp does with its dropped directions).
 use crate::Real;
 use crate::brk::Brk;
-use crate::kern::{is_upper, qr_add_rows, qr_blocked, qr_blocked_par, QrWs};
+use crate::kern::{is_upper, qr_add_rows, qr_blocked_par, qr_blocked_rows, QrWs};
 use crate::mat::*;
 use crate::points::Pt;
 use crate::prof::Tic;
@@ -49,8 +49,13 @@ impl Brk {
         if p.nrows() == 0 {
             return;
         }
+        if crate::inglog8::on() {
+            // (INGLOG8) the dense block before the first rows enter
+            self.ing8_snapshot();
+        }
         let (k, np) = (self.w.k, p.nrows());
         if np <= 96 && is_upper(self.rx.as_slice(), k.max(1), k) {
+            crate::prof::count("rows: np (added to the triangle)", np as Real);
             // few rows under a triangular block: each reflection involves one of its rows and the new ones
             let mut r = M::zeros(k, k + 1);
             set_blk(&mut r, 0, 0, &self.rx);
@@ -66,6 +71,8 @@ impl Brk {
             // chunks depend on the sizes only, so the result does not depend on the number of threads.
             let c = (3 * k).max(256);
             let nc = if k > 0 && self.w.cfg.rows_chunks { np / c } else { 0 };
+            crate::prof::count(if nc >= 2 { "rows: np (chunks)" } else { "rows: np (one stack)" }, np as Real);
+            let _tc = Tic::new("b:rows:chunks");
             let tri: Vec<Vec<Real>> = if nc >= 2 {
                 let pd = p.as_slice();
                 (0..nc)
@@ -77,7 +84,10 @@ impl Brk {
                         for j in 0..k + 1 {
                             b[j * m..(j + 1) * m].copy_from_slice(&pd[j * np + r0..j * np + r1]);
                         }
-                        qr_blocked(&mut b, m, m, k + 1, k, &mut QrWs::default());
+                        // (the columns behind a panel updated in parallel parts, inside the parallel chunks: with two
+                        //  chunks and more threads than that the other threads have work; the same numbers as
+                        //  `qr_blocked`, a column of the update does not depend on the columns updated with it)
+                        qr_blocked_par(&mut b, m, m, k + 1, k, &mut QrWs::default());
                         // (the triangle and the right-hand side: K rows)
                         let mut t = vec![0.0; k * (k + 1)];
                         for j in 0..k + 1 {
@@ -90,6 +100,8 @@ impl Brk {
             } else {
                 Vec::new()
             };
+            drop(_tc);
+            let _ts = Tic::new("b:rows:stack");
             let ns = if nc >= 2 { nc * k } else { np };
             let mut s = M::zeros(k + ns, k + 1);
             set_blk(&mut s, 0, 0, &self.rx);
@@ -105,7 +117,24 @@ impl Brk {
             } else {
                 set_blk(&mut s, k, 0, p);
             }
-            qr_blocked_par(s.as_mut_slice(), k + ns, k + ns, k + 1, k, &mut QrWs::default());
+            // (the block on top is triangular as a rule, and so are the chunks' triangles: under the panel of the
+            //  columns j0..j1 the rows j1..K of each are zero, and `qr_blocked_rows` leaves them out; the same numbers.
+            //  Where the block is not triangular the kernel finds the hint wrong and takes all the rows.)
+            let (ms, ntri) = (k + ns, if nc >= 2 { nc } else { 0 });
+            let hint = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| {
+                if j1 >= k {
+                    out.push((j0, ms));
+                } else if ntri == 0 {
+                    out.push((j0, j1));
+                    out.push((k, ms));
+                } else {
+                    out.push((j0, j1));
+                    for i in 0..ntri {
+                        out.push((k + i * k, k + i * k + j1));
+                    }
+                }
+            };
+            qr_blocked_rows(s.as_mut_slice(), k + ns, k + ns, k + 1, k, &mut QrWs::default(), true, &hint);
             self.rx = blk(&s, 0, 0, k, k);
             self.dx = V::from_fn(k, |i, _| s[(i, k)]);
         }
@@ -113,6 +142,9 @@ impl Brk {
     }
     /// Dense columns j..j+n-1 that nothing depends on any more (no point has an entry there): removed, exactly.
     pub fn elim_free(&mut self, j: usize, n: usize) {
+        if crate::inglog8::on() {
+            self.ing8_elim(&(j..j + n).collect::<Vec<usize>>(), 0, 2);
+        }
         let k = self.w.k;
         // the columns removed may still carry rows (information on them and on the others): exact marginalization
         let mut t = M::zeros(k, k + 1); // [removed (n) | left of them (j) | right of them | rhs]
@@ -121,7 +153,8 @@ impl Brk {
         set_blk_from(&mut t, 0, n + j, &self.rx, 0, j + n, k, k - n - j);
         t.view_mut((0, k), (k, 1)).copy_from(&self.dx);
         let piv = partial_qr(&mut t, n, crate::prec!(1e-11, 1e-5));
-        let r = tri_qr(&blk(&t, piv, n, k - piv, k - n + 1));
+        let mut r = blk(&t, piv, n, k - piv, k - n + 1);
+        tri_qr_in_place(&mut r);
         self.rx = M::zeros(k - n, k - n);
         self.dx = V::zeros(k - n);
         let rr = r.nrows().min(k - n);
@@ -202,6 +235,9 @@ impl Brk {
         let ne = ecols.len();
         if ne == 0 {
             return;
+        }
+        if crate::inglog8::on() {
+            self.ing8_elim(ecols, kind, 0);
         }
         let pol = self.w.cfg.pol;
         if self.w.cfg.elim_chk > 0 && (0..=2).contains(&pol) {
@@ -318,7 +354,14 @@ impl Brk {
         s.view_mut((0, k), (k, 1)).copy_from(&self.dx);
         {
             let _t = Tic::new("b:elim:dense");
-            qr_blocked_par(s.as_mut_slice(), k, k, k + 1, k, &mut QrWs::default());
+            crate::prof::count("elim: scalars of a block elimination", ne as Real);
+            // (the dense block being triangular, the stack is zero below row max(j, E) in column j, E the last of
+            //  the eliminated columns, and stays so while the columns before j are reduced: the rows from
+            //  max(j1, E + 1) on are zero under the panel j0..j1, and `qr_blocked_rows` leaves them out; the same
+            //  numbers. Where the block is not triangular the kernel finds the hint wrong and takes all the rows.)
+            let emax = ecols.iter().copied().max().unwrap_or(0);
+            let hint = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| out.push((j0, j1.max(emax + 1).min(k)));
+            qr_blocked_rows(s.as_mut_slice(), k, k, k + 1, k, &mut QrWs::default(), true, &hint);
         }
         // every scalar must be held by the dense block (the sequential test, on the factor left at its turn)
         let mut sc = vec![0.0 as Real; k + 1];
@@ -761,6 +804,9 @@ impl Brk {
     /// as n passes of elim_scalar (the conditional mean given the rest is the same whichever way it is reached), with one
     /// triangularization and one pass over the points.
     pub fn elim_block_known(&mut self, j: usize, n: usize, kind: usize) {
+        if crate::inglog8::on() {
+            self.ing8_elim(&(j..j + n).collect::<Vec<usize>>(), kind, 1);
+        }
         let was = self.ds_host_begin();
         self.elim_block_known_host(j, n, kind);
         self.ds_host_end(was);

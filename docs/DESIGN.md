@@ -107,6 +107,39 @@ the weak collective directions such as scale).
   observations, `init_depth` searches the inverse distance on a grid (0.003 to 8, factor 1.25) and refines it by a
   few Gauss-Newton steps, the frames fixed. A point seen again after a gap takes its value from its rows. A track
   seen again after more than `GAPMAX` frames (C 30, S 300) is a new point (`io.rs`).
+- **Which points outlive a gap** (`hold.rs`). By default the reader gives every track the last frame it is observed
+  in the whole file (`Brk::last_fr`), and a point with rows and no raw observations is removed only once that frame
+  is past: a point survives a gap because the file says it returns (an oracle. The corner tracks of `srif-track`
+  have no gaps: there it only keeps a point whose observations were gated while its track goes on, which the newest
+  frame also tells. On merged tracks with gaps, such as the `O` rows, it holds a point for as long as the file
+  says). `HOLD=1` (off) makes this
+  causal: `last_fr` is the newest frame seen so far, a track seen in the newest frame is taken to go on (so a
+  point whose raw observations were all gated stays while its track is reported, and goes one frame after the
+  track's end instead of at it), and the points of `O` rows are held across a gap by a rule
+  of the past only (age, quality, per-cell and total budget, least recently observed first); a held point
+  observed again is an ordinary point with rows, as with the oracle.
+- **Ties across a revisit** (`place.rs`). Holding points does not reach minutes: every point that might return
+  would have to stay. `PLACE` (C off, P `PLACE=2`) keeps the old rig instead of the old points. The tracker of the `O` rows, which
+  looks backwards only, names place frames along the way (a `K` line per feature of the frame) and retires them
+  (`D` lines), and it searches for revisits only among the place frames that stand. In the filter a place frame is a
+  keyframe that becomes a historical keyrig (section 13) holding its pixels: 6 pose scalars in the dense block and a
+  list outside the estimator. When an `O` row of the newest frame carries the identifier of a pixel of a standing
+  place rig that is old enough, a point is made at that moment from the rig's pixel, hosted in the rig (bearing in
+  the rig's body chart; inverse distance from the rig's two cameras, or a wide prior around the two-view value), and
+  the row is a raw factor on (newest frame, rig pose, point). The point goes when its observations end. Nothing is
+  carried between the two visits but the rig's pose in the prior, with its covariance. What this leaves out: the
+  rig-side pixel has no intrinsics columns and no row-time shift, and the points of a rig are independent given its
+  pose. A known cost, with or without a tie: a place frame is a keyframe whatever the ordinary rule says, and its
+  rig is made instead of an ordinary keyrig, so the frame's own kept points are not taken along. Where every
+  frame is a new place and nothing is seen again (riding a vehicle) this shortens the estimated path a little, so
+  the tracks should name no place frame there; a place rig that also keeps the frame's points is the open
+  alternative. Also: with `PLACE` (as with `HOLD`) a track of the file ends one frame later than its last row,
+  for the filter's own corner tracks too, so a run with the switch and no tie is not bit-identical to one
+  without it.
+- **Where the `O`, `K`, `D` rows come from** (`livesift.rs`, crate `srif/sift`). `LIVESIFT=1` (C off, P on): a SIFT
+  tracker on its own threads beside the filter takes every second pair of grey images and the filter's predicted
+  poses, and hands its rows over at a fixed frame, so the result does not depend on the timing or the number of
+  threads. With `LIVESIFT=0` the rows are read from the tracks file (`TRACKS=<file>`), if it has any.
 
 Observations are in **whitened ideal image coordinates**: the pixel is unprojected with the real camera model and
 re-projected with an ideal camera (pinhole, or with `KB=1` (S) an equidistant-like fisheye), scaled so the noise is
@@ -409,6 +442,28 @@ rules that are on (`TRKWIN`; `TRKPTSWIN + TRKPTSLOOK`), so that h is still held 
 would be the oldest pose of the segment still held). The rule does not need the gate.
 It assumes a scene with points within 1 / `HLRHO` of the camera; a recording that stays for seconds without such
 points (open spaces, a platform that moves fast) will be cut there.
+`TRKPTSWINRUN=s` (off) gives the loss mid-run a window of its own (`TrkCfg::pts_win_at`): at a frame later than
+`TRKSN` s after the filter's start in the segment the rule asks for the last s seconds instead of `TRKPTSWIN`; a
+start not held is declared as before, and the values kept and the lines held cover the longer window. On a vehicle
+the count sits near N for seconds at a time (points seen through a window are passed within a second; a look into
+the cabin shows none), and whether a 3 s window fires is then decided by single frames; a longer window lets the
+filter go on through such a stretch. It is not the default: what the filter gives through the stretch has to be
+better than the bridge that would replace it, which on a vehicle it need not be.
+
+`VIAHAND=s` (off) lets a segment lost mid-run hand its velocity to the starts after it (`restart::dead_reckon`,
+`start::Hand`): the state of its last kept pose, dead-reckoned by the inertial samples to a start's first frame,
+gives the body velocity with a standard deviation that grows with the time since. The start's tests are those of a
+carrier on foot (a speed bound, rest when there is little parallax, the safety net's speed), and on a vehicle each
+of them fails in its own way: the true velocity is refused, and a view of the cabin gives a start at rest that
+holds in the cabin's frame. The handed velocity is used only while it says faster than a person walks (so a loss
+on foot starts again as without it), and then it replaces those tests: no start at rest, candidates must agree
+with it, and at the end of the grace time it is the start's velocity. It does not make tracking on a vehicle good;
+it keeps the start from being wrong there.
+
+On a vehicle the bridge's ends need the same care (`core/README.md`, "An end on a vehicle"): the speed and the
+gyroscope bias of an end that moves faster than a person walks are estimates, not exact conditions (`BRGENDV`,
+`BRGENDBG`). A second switch, which replaces the barometer of such an end by the barometer of the segment's slow
+lines carried to the end (`BRGBAROV`), was not supported by the tests and stays off.
 
 The rules are tested in the order `VIASN`, `DIVV`, `TRKLOST`, `TRKPTS`; the first that fires at a frame acts. Log
 lines `TRKLOST: ...` and `TRKPTS: ...` (parameters, declarations, summary; with both on the summary is
@@ -419,7 +474,7 @@ on every segment line has a 14th column `lost_by` after `gap_s` (`share`, `point
 the health log; it needs `GATEMODE=1`. That rule assumes that a healthy filter keeps most of the corner tracks; the
 threshold is a property of the scene and the tracker as much as of the filter.
 
-**Start at rest fix** (`RESTPH=1`, off). After a start at rest, the photometric front end makes and follows no
+**Start at rest fix** (`RESTPH=1`; C off, P on). After a start at rest, the photometric front end makes and follows no
 points until a frame's samples show motion (rate minus gyro bias above `RESTW` 0.25 rad/s, or accelerometer sd
 above `RESTA` 0.5 m/s2; at most `RESTMAX` 10 s): points made at rest have no parallax for their depth. On
 sequence_4_2 they made the run diverge; with the fix it runs to the end
@@ -467,7 +522,10 @@ are the estimator's. Per frame, from the inertially predicted state (`Photo::tra
    later frames for `PHTRACE` (5) frames. Caps: far points `PHFAR` (S 0.2), corner-like only `PHCORN` (S 0.1).
 5. **After the solve** (`photo_after`): far points above `SKYEL` deg of elevation are dropped (S 3; P -100, which
    switches it off: in the Aria profile the sky is left to the label maps when they are given; clouds move), the
-   host pose of new points is set at the solved state, and the observation log is written (`OBSLOG`).
+   host pose of new points is set at the solved state, and the observation log is written (`OBSLOG`: one line
+   `frame id cam px py kind r00 r01 r11` per observation of the newest frame; R is the upper-triangular square
+   root of the alignment's Hessian per unit intensity variance in the pixel axes of that image, `0 0 0` for an
+   observation without an alignment; `photo/mod.rs`, `OBS_H`).
 
 **Semantic masks** (`SEMMASK=<file>`, off by default; `photo/sem.rs`). A separate tool writes, for some frames and per
 camera, a low-resolution map of class ids of the raw image (other, sky, person, animal, vehicle, vegetation, water).
@@ -695,18 +753,23 @@ key can be overridden per run. Without a rig file the rig is built from the plai
 `RGB*`, `CAL`) and computes the same numbers; the default uses none. Rig files: `aria` (the two SLAM cameras, `shift`
 time), `aria_rgb`, `tumvi`, `sim_c4` (four simulated timed cameras). Per camera (`CAM<k>_*`): calibration
 (`phcal:<line>`, a `K E S T` file, or `vrs:rgb`), image stream (`slam`, `vrs:rgb`, `png:<dir>`), the records of a
-stream with its own stamps (`RECORDS`, `LEAD`, `STEP`, `TEMAX`), shutter (global, rolling), readout, offset, time
+stream with its own stamps (`RECORDS`, `LEAD`, `STEP`, `TEMAX`, `BLURF`), shutter (global, rolling), readout, offset, time
 mode and window (section 10), which parameters are states (`STATES`, letters `r t i o u`), and the front-end role
 (`FE`: `slam` for the primary pair 0 and 1, `aux` for a camera that follows the pair's points and makes its own,
 `none`).
 
-**The RGB camera** (`RGB=1`, off; profile `aria_rgb`): the Aria RGB camera (1408 x 1408 JPEG, 10 Hz, rolling
+**The RGB camera** (`RGB=1`; C off, P on where the recording has its `.vrs`): the Aria RGB camera (1408 x 1408 JPEG, 10 Hz, rolling
 shutter, own stamps) as camera 2: an auxiliary camera of the front end (`RGBUSE` bit 1: SLAM points followed into it;
 bit 2: points made on it) and a `full` camera of the estimator. The profile sets `RGBUSE=3 RGBTRY=100`, the offset
 `RGBTD=-2.5` ms (the centre row is 2.5 ms after the stamp) and the readout `RGBRO=5` ms as constants, and its
 extrinsics and focal length as states (`CAL` + `r2t2i2`; without them RGB hurts). **Exposure limit**: images exposed
 longer than `RGBTEMAX` (10 ms) are not used; at night that is every image, and the camera stays configured without
-observations. Calibration and records come from the `.vrs` unless `RGBCAL`, `RGBCSV` are given (`srif_vrs::rgb`).
+observations. **Blur gates** (C off; P `RGBTEMAX=15 RGBBLURP=1.5 RGBBLURTE=10`, a limited use at night): `RGBBLURF=<px>`
+drops at set-up, as `RGBTEMAX` does, an image whose predicted rotational smear (raw gyroscope rotation over the
+exposure of the top, centre and bottom rows, times the focal length of the image as used) is longer. `RGBBLURP=<px>`
+does not align a point in the RGB image of a frame when its predicted blur (the motion of its projection between the
+body at its row time -/+ half the exposure, rotation and translation, at its current distance) is longer.
+`RGBBLURLOG=<file>` writes one line per frame with an image that passed `RGBTEMAX`. Calibration and records come from the `.vrs` unless `RGBCAL`, `RGBCSV` are given (`srif_vrs::rgb`).
 Measured: better on set 1 than without RGB, about +80 % time per frame ([rgb_camera.md](reports/rgb_camera.md) section 9).
 
 Not general yet (`srif/core/README.md`, consistent with the refusals read in the code): more than two primary
@@ -715,9 +778,9 @@ paths with more than three cameras or a moved-pose camera; lifted points with a 
 
 Where: `srif/core/src/rig.rs`: `apply_file`, `Rig::load`, `CamCfg`; `srif/core/src/timing.rs`: `setup`, `pre_setup`
 (extrinsics of cameras 2+), `replay_model`; `srif/core/src/photo/mod.rs` `AuxO`; `srif/core/rigs/*.rig`;
-`srif/profiles/aria_rgb.env`; `srif/vrs/src/rgb.rs`.
-Switches: `RIG`, `RIG_NCAM`, `CAM<k>_*`, `RGB`, `RGBUSE`, `RGBTRY`, `RGBTEMAX`, `RGBTD`, `RGBRO`, `RGBCAL`, `RGBCSV`,
-`RGBDIAG`, `PROFILE=aria_rgb`.
+`srif/profiles/aria.env`; `srif/vrs/src/rgb.rs`.
+Switches: `RIG`, `RIG_NCAM`, `CAM<k>_*`, `RGB`, `RGBUSE`, `RGBTRY`, `RGBTEMAX`, `RGBBLURF`, `RGBBLURP`, `RGBBLURLOG`, `RGBTD`, `RGBRO`, `RGBCAL`, `RGBCSV`,
+`RGBDIAG`.
 More: [general_rig.md](reports/general_rig.md), [rgb_camera.md](reports/rgb_camera.md).
 
 ## 13. Matcher rigs: external correspondences
@@ -825,10 +888,10 @@ More: `srif/core/README.md` ("How the work is done", "Single precision"); `srif/
   `ROUNDING=1` accepts rounding differences on another machine; `REGEN=1` rewrites the references. Most of its runs
   use run.sh's settings **without** the start alignment and without the Aria profile (`ref`) and variations of them
   (`nolat7`, `fej0`, `lift*`, `onecam`, `cal`, `calfg`, `fixed`: the estimator on `ref`'s observation log with
-  `PHOTO=0`; full mode adds TUM-VI `room1`). Three runs go through `srif/run.sh` itself and test the default: `default`
-  (R_01_easy with the Aria profile `aria_v2`, pinned so that its reference stays valid: start alignment, calibration
-  start, row time, Earth's rotation, keyrigs), `default_aria` (R_01_easy with the current Aria profile `aria`, named
-  explicitly, without label maps) and
+  `PHOTO=0`; full mode adds TUM-VI `room1`). Four runs go through `srif/run.sh` itself: `default`
+  (R_01_easy with the earlier Aria profile `aria_v2`, pinned so that its reference stays valid: start alignment, calibration
+  start, row time, Earth's rotation, keyrigs), `default_v3` (the same with `aria_v3`, the default of baseline n.5),
+  `default_aria` (R_01_easy with the current Aria profile `aria`, named explicitly, without label maps) and
   `default_room1` (TUM-VI room1). Without the recordings R_01_easy and room1 the runs on them
   are skipped and the suite ends with `REGRESS INCOMPLETE`. The tracks of all these runs are stored in
   `srif/regress/tracks/` (the first 300 frames of the files the references were recorded with).
@@ -842,9 +905,9 @@ More: [one_crate.md](reports/one_crate.md) (how this crate was checked bit for b
 | topic | what to know | where |
 |---|---|---|
 | Running | `srif/run.sh <tag> <seq> [ENV=val ...]`: estimator and evaluation on a tracks file made by `srif/tracks.sh`; outputs `<work>/out/<seq>_<tag>.{txt,log,sum,rpe,obs}`. A LaMAria recording is one with a folder `<data>/lamaria/<seq>/raw`, anything else a TUM-VI sequence. Later `ENV=val` override everything (`BIN=`, `MAXF=`, `PROFILE=`). Data root, work root, binaries: `srif/tools/paths.sh` and [srif/README.md](../README.md) "Settings"; download and evaluation helpers `get_tumvi.sh`, `get_lamaria.sh`, `eval_tumvi.sh`, `eval_lamaria.sh` | `srif/run.sh`, `srif/README.md` |
-| Profiles | `KEY=value` lines added after run.sh's settings; `RP_*` keys resolved per recording (`RP_LAMARIA_ONLY`, `RP_NEEDS_EXPO`, `RP_NEEDS_SEM`, `RP_LATTAB`, `RP_CALMEANDIR`); `aria` (default on LaMAria), `aria_rgb` (the RGB camera, on demand), `tumvi` (empty), `aria_v2`, `aria_v1` (earlier Aria profiles); `PROFILE=none`; label maps from `SRIF_SEM`, `SRIF_SEMDELAY`, `SRIF_SEMLIVE` | `srif/run_profile.sh`, `srif/profiles/` |
+| Profiles | `KEY=value` lines added after run.sh's settings; `RP_*` keys resolved per recording (`RP_LAMARIA_ONLY`, `RP_NEEDS_EXPO`, `RP_NEEDS_VRS`, `RP_VRS_CAL`, `RP_NEEDS_SEM`, `RP_LATTAB`, `RP_CALMEANDIR`); `aria` (default on LaMAria), `aria_v3` (the default of n.5), `aria_v2`, `aria_v1` (earlier Aria profiles), `aria_rgb` (`aria_v2` + the RGB camera), `tumvi` (empty); `PROFILE=none`; label maps from `SRIF_SEM`, `SRIF_SEMDELAY`, `SRIF_SEMLIVE` | `srif/run_profile.sh`, `srif/profiles/` |
 | Batch, score | `batch.sh <jobs file>` runs run.sh lines in parallel; `score.sh <tag>` computes LaMAria's official score with the benchmark's code | `srif/batch.sh`, `srif/score.sh` |
-| Building | `TARGET=vrs srif/build.sh build --release -p srif -p srif-track -p srif-vrs -p srif-eval --features srif/vrs,srif-track/vrs`: the binaries the run scripts take (`srif/target/vrs/release/`); cargo inside the memory guard (`srif/tools/memguard.sh`), `TARGET=<name>` per builder (default `target/main`); features `vrs`, `f32`, `cuda`. run.sh also caps virtual memory (`MEMCAP`, 6000 MB) | `srif/build.sh`, `srif/core/Cargo.toml` |
+| Building | `TARGET=vrs srif/build.sh build --release -p srif -p srif-track -p srif-vrs -p srif-eval --features srif/vrs,srif-track/vrs`: the binaries the run scripts take (`srif/target/vrs/release/`); cargo inside the memory guard (`srif/tools/memguard.sh`), `TARGET=<name>` per builder (default `target/main`); features `vrs`, `f32`, `cuda`. run.sh also caps virtual memory (`MEMCAP`, 6000 MB, 12000 with the SIFT tracker inside; a cap, a run uses about 2 GB) | `srif/build.sh`, `srif/core/Cargo.toml` |
 | Tracks file | from `srif-track` (via `srif/tracks.sh`): header `S` focal, `E`/`E1` extrinsics, `C` cameras, `I` initial state, `N` noise densities; per frame `F t ni no`, segments `dt w a`, corners `id cam x y` (normalized) | `srif/track/README.md`, `srif/core/src/io.rs` |
 | Command line | `srif real <tracks> <obs log or -> <out>`, `srif sim`, `srif spin`, `srif dump <tracks> <obs> <out tracks>`, `srif selftest` | `srif/core/src/main.rs` |
 | Replay | an observation log replaces the front end (`srif real <tracks> <log> <out>` with `PHOTO=0`); `KINDS` selects corners, photometric, found again | `srif/core/src/io.rs` |

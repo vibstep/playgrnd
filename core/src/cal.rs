@@ -142,7 +142,12 @@ pub fn setup(e: &mut Brk, d: &Data, cal_set: &CalSet, sim: bool) -> Result<(), i
                         env("CALROT", 3.49)
                     };
                     sg.push(1e-3 * crate::rig::cam_num(k, if tr == 1 { "TRSIG" } else { "ROTSIG" }, dflt));
-                    rw.push(if tr == 1 { 1e-3 * env("CALTRRW", 1.75e-2) } else { 1e-3 * env("CALROTRW", 3.16e-3) });
+                    // (CALROTRW<k>, experimental, cross-camera study of 2026-12-14: the rotation walk of one camera's
+                    // extrinsics, e.g. a slow relative rotation of the frame's two halves: the body IMU is on the
+                    // right camera's side, so the bending is in cameras 0 and 2; unset: the common CALROTRW, bit for
+                    // bit)
+                    let rot_rw = env(&format!("CALROTRW{}", k), env("CALROTRW", 3.16e-3));
+                    rw.push(if tr == 1 { 1e-3 * env("CALTRRW", 1.75e-2) } else { 1e-3 * rot_rw });
                 }
             }
         }
@@ -226,6 +231,7 @@ impl Brk {
         if nc == 0 || self.w.cal_w.nrows() != nc || !(dt > 0.0) {
             return;
         }
+        let _t1 = Tic::new("b:cw:stack");
         let mut s = M::zeros(k + nc, k + nc + 1); // columns [c | c' | rest | rhs]
         set_blk_from(&mut s, 0, 0, &self.rx, 0, 0, k, nc);
         set_blk_from(&mut s, 0, 2 * nc, &self.rx, 0, nc, k, k - nc);
@@ -240,12 +246,22 @@ impl Brk {
                 s[(k + i, nc + j)] = v / sq;
             }
         }
+        drop(_t1);
         // (RTS, rts.rs) the calibration record of this step: the old copy given the new one and the rest
         if self.rts.on {
             self.rts_cal(&s, crate::rts::SUB_WALK);
         }
+        if crate::inglog8::on() {
+            self.ing8_cal(0, dt as f64, &M::from_fn(nc, nc, |i, j| s[(k + i, nc + j)]));
+        }
+        let _t2 = Tic::new("b:cw:qr1");
         let piv = partial_qr(&mut s, nc, crate::prec!(1e-11, 1e-5));
-        let r = tri_qr(&blk(&s, piv, nc, k + nc - piv, k + 1));
+        drop(_t2);
+        let _t3 = Tic::new("b:cw:qr2");
+        let mut r = blk(&s, piv, nc, k + nc - piv, k + 1);
+        tri_qr_in_place(&mut r);
+        drop(_t3);
+        let _t4 = Tic::new("b:cw:out");
         self.rx = M::zeros(k, k);
         self.dx = V::zeros(k);
         let rr = r.nrows().min(k);

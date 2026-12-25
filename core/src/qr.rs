@@ -6,6 +6,10 @@
 use crate::Real;
 use crate::mat::*;
 
+/// The shortest reflector whose zero blocks are looked for (`partial_qr`, `tri_qr_in_place`: the reflections that skip
+/// the blocks of 16 entries of a reflector that are zero; the same numbers either way).
+const SPARSE_MIN: usize = 96;
+
 /// Householder triangularization of the first np columns of T; all columns are transformed. Returns the number of pivot
 /// rows: the rows below them have nothing in the first np columns.
 pub fn partial_qr(t: &mut M, np: usize, tol: Real) -> usize {
@@ -17,6 +21,7 @@ pub fn partial_qr(t: &mut M, np: usize, tol: Real) -> usize {
     let scale = amax_slice(&data[..np.min(n) * m]);
     let mut piv = 0;
     let mut v = vec![0.0; m];
+    let mut nzb: Vec<usize> = Vec::new();
     for c in 0..np {
         if piv >= m {
             break;
@@ -37,10 +42,25 @@ pub fn partial_qr(t: &mut M, np: usize, tol: Real) -> usize {
             let vn2 = sq_norm(v);
             if vn2 > 0.0 {
                 let k = 2.0 / vn2;
-                for j in c..n {
-                    let cj = &mut data[j * m + piv..(j + 1) * m];
-                    let w = k * dot(v, cj);
-                    axpy(cj, -w, v);
+                // (a reflector that is mostly zeros, as under a triangular block: only its blocks with a nonzero
+                //  entry are visited; the same numbers, `dot_blk`)
+                //  (short reflectors, as those of a point's rows: the plain loop, without looking)
+                let sparse = len >= SPARSE_MIN && {
+                    nz_blocks16(v, &mut nzb);
+                    4 * 16 * nzb.len() <= 3 * len
+                };
+                if sparse {
+                    for j in c..n {
+                        let cj = &mut data[j * m + piv..(j + 1) * m];
+                        let w = k * dot_blk(v, cj, &nzb);
+                        axpy_blk(cj, -w, v, &nzb);
+                    }
+                } else {
+                    for j in c..n {
+                        let cj = &mut data[j * m + piv..(j + 1) * m];
+                        let w = k * dot(v, cj);
+                        axpy(cj, -w, v);
+                    }
                 }
             }
             data[c * m + piv] = alpha;
@@ -65,6 +85,7 @@ pub fn tri_qr_in_place(r: &mut M) {
     let size = m.min(n);
     let data = r.as_mut_slice();
     let mut ess = vec![0.0; m];
+    let mut nzb: Vec<usize> = Vec::new();
     for k in 0..size {
         let c0 = data[k * m + k];
         let tail_sq = sq_norm(&data[k * m + k + 1..(k + 1) * m]);
@@ -90,11 +111,27 @@ pub fn tri_qr_in_place(r: &mut M) {
         for x in &mut data[k * m + k + 1..(k + 1) * m] {
             *x = 0.0;
         }
-        for j in k + 1..n {
-            let cj = &mut data[j * m + k..(j + 1) * m];
-            let tmp = dot(e, &cj[1..]) + cj[0];
-            cj[0] -= tau * tmp;
-            axpy(&mut cj[1..], -tau * tmp, e);
+        // (a reflector that is mostly zeros, as when rows are stacked under a triangular block: only its blocks with
+        //  a nonzero entry are visited; the same numbers, `dot_blk`)
+        //  (short reflectors: the plain loop, without looking)
+        let sparse = len >= SPARSE_MIN && {
+            nz_blocks16(e, &mut nzb);
+            4 * 16 * nzb.len() <= 3 * len
+        };
+        if sparse {
+            for j in k + 1..n {
+                let cj = &mut data[j * m + k..(j + 1) * m];
+                let tmp = dot_blk(e, &cj[1..], &nzb) + cj[0];
+                cj[0] -= tau * tmp;
+                axpy_blk(&mut cj[1..], -tau * tmp, e, &nzb);
+            }
+        } else {
+            for j in k + 1..n {
+                let cj = &mut data[j * m + k..(j + 1) * m];
+                let tmp = dot(e, &cj[1..]) + cj[0];
+                cj[0] -= tau * tmp;
+                axpy(&mut cj[1..], -tau * tmp, e);
+            }
         }
     }
     // (the entries below the diagonal are zero already; columns beyond the last reflection keep rows below `size` only
@@ -816,6 +853,127 @@ mod tests {
         let piv = partial_qr(&mut t, 2, crate::prec!(1e-11, 1e-5));
         assert_eq!(piv, 2);
         assert!((t.transpose() * &t - s.transpose() * &s).norm() < crate::tol(1e-13));
+    }
+    /// the reflections that skip the zero blocks of a reflector give the numbers of the plain loops, bit for bit:
+    /// a stack as `cal_walk` makes it (a triangular block with columns of zeros in front, dense rows under it)
+    #[test]
+    fn sparse_reflectors_same_bits() {
+        // the plain loops (what `tri_qr_in_place` and `partial_qr` were before the blocks)
+        fn tri_plain(r: &mut M) {
+            let (m, n) = r.shape();
+            let data = r.as_mut_slice();
+            let mut ess = vec![0.0; m];
+            for k in 0..m.min(n) {
+                let c0 = data[k * m + k];
+                let tail_sq = sq_norm(&data[k * m + k + 1..(k + 1) * m]);
+                if tail_sq <= Real::MIN_POSITIVE {
+                    for x in &mut data[k * m + k + 1..(k + 1) * m] {
+                        *x = 0.0;
+                    }
+                    continue;
+                }
+                let mut beta = (c0 * c0 + tail_sq).sqrt();
+                if c0 >= 0.0 {
+                    beta = -beta;
+                }
+                let len = m - k - 1;
+                let e = &mut ess[..len];
+                let den = c0 - beta;
+                for (ei, x) in e.iter_mut().zip(&data[k * m + k + 1..(k + 1) * m]) {
+                    *ei = x / den;
+                }
+                let tau = (beta - c0) / beta;
+                data[k * m + k] = beta;
+                for x in &mut data[k * m + k + 1..(k + 1) * m] {
+                    *x = 0.0;
+                }
+                for j in k + 1..n {
+                    let cj = &mut data[j * m + k..(j + 1) * m];
+                    let tmp = dot(e, &cj[1..]) + cj[0];
+                    cj[0] -= tau * tmp;
+                    axpy(&mut cj[1..], -tau * tmp, e);
+                }
+            }
+        }
+        fn partial_plain(t: &mut M, np: usize, tol: Real) -> usize {
+            let (m, n) = t.shape();
+            let data = t.as_mut_slice();
+            let scale = amax_slice(&data[..np.min(n) * m]);
+            let mut piv = 0;
+            let mut v = vec![0.0; m];
+            for c in 0..np {
+                if piv >= m {
+                    break;
+                }
+                let len = m - piv;
+                let nrm = sq_norm(&data[c * m + piv..(c + 1) * m]).sqrt();
+                if !(nrm > tol * scale) || nrm == 0.0 {
+                    for x in &mut data[c * m + piv..(c + 1) * m] {
+                        *x = 0.0;
+                    }
+                    continue;
+                }
+                if len > 1 {
+                    let v = &mut v[..len];
+                    v.copy_from_slice(&data[c * m + piv..(c + 1) * m]);
+                    let alpha = if v[0] > 0.0 { -nrm } else { nrm };
+                    v[0] -= alpha;
+                    let vn2 = sq_norm(v);
+                    if vn2 > 0.0 {
+                        let k = 2.0 / vn2;
+                        for j in c..n {
+                            let cj = &mut data[j * m + piv..(j + 1) * m];
+                            let w = k * dot(v, cj);
+                            axpy(cj, -w, v);
+                        }
+                    }
+                    data[c * m + piv] = alpha;
+                    for x in &mut data[c * m + piv + 1..(c + 1) * m] {
+                        *x = 0.0;
+                    }
+                }
+                piv += 1;
+            }
+            piv
+        }
+        // (the sign of a zero is not compared: a skipped entry keeps the sign it had)
+        let same = |a: &M, b: &M| a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits() || (*x == 0.0 && *y == 0.0));
+        for &(k, nc) in &[(70usize, 6usize), (133, 12), (260, 30)] {
+            let top = blk(&tri_qr(&rnd(k + 5, k, (k + nc) as u64)), 0, 0, k, k);
+            let rhs = rnd(k, 1, 77);
+            let wk = rnd(nc, nc, 78);
+            // columns [c | c' | rest | rhs]
+            let mut s = M::zeros(k + nc, k + nc + 1);
+            set_blk_from(&mut s, 0, 0, &top, 0, 0, k, nc);
+            set_blk_from(&mut s, 0, 2 * nc, &top, 0, nc, k, k - nc);
+            set_blk(&mut s, 0, k + nc, &rhs);
+            for j in 0..nc {
+                for i in 0..nc {
+                    s[(k + i, j)] = -wk[(i, j)];
+                    s[(k + i, nc + j)] = wk[(i, j)];
+                }
+            }
+            let (mut a, mut b) = (s.clone(), s.clone());
+            let (pa, pb) = (partial_qr(&mut a, nc, crate::prec!(1e-11, 1e-5)), partial_plain(&mut b, nc, crate::prec!(1e-11, 1e-5)));
+            assert_eq!(pa, pb);
+            assert!(same(&a, &b), "partial_qr {} {}", k, nc);
+            let (mut ra, mut rb) = (blk(&a, pa, nc, k + nc - pa, k + 1), blk(&b, pb, nc, k + nc - pb, k + 1));
+            tri_qr_in_place(&mut ra);
+            tri_plain(&mut rb);
+            assert!(same(&ra, &rb), "tri_qr {} {}", k, nc);
+        }
+        // a dense matrix goes the plain way
+        let d = rnd(90, 60, 5);
+        let (mut a, mut b) = (d.clone(), d.clone());
+        tri_qr_in_place(&mut a);
+        tri_plain(&mut b);
+        assert!(same(&a, &b));
+        let x: Vec<Real> = (0..100).map(|i| if (32..80).contains(&i) { 0.0 } else { 0.5 + i as Real }).collect();
+        let y: Vec<Real> = (0..100).map(|i| 1.0 / (1.0 + i as Real)).collect();
+        let mut nzb = Vec::new();
+        nz_blocks16(&x, &mut nzb);
+        assert_eq!(nzb, vec![0, 16, 80]);
+        assert_eq!(dot_blk(&x, &y, &nzb).to_bits(), dot(&x, &y).to_bits());
     }
     #[test]
     fn ldlt_solves() {

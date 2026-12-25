@@ -1,4 +1,5 @@
-//! The two camera models of the tracker, ported from klt_frontend.py operation by operation (the track files hold
+//! The camera models of the tracker (the third, radial-tangential, is not a port: see `radtan_unproj`). The two
+//! first, ported from klt_frontend.py operation by operation (the track files hold
 //! the undistorted normalized coordinates, so these decide the written numbers): Project Aria's
 //! FisheyeRadTanThinPrism (6 radial, 2 tangential, 4 thin-prism coefficients) and Kannala-Brandt as
 //! cv::fisheye::undistortPoints inverts it.
@@ -9,6 +10,8 @@ pub type M3 = [[f64; 3]; 3];
 pub enum Model {
     Aria,
     Kb,
+    /// pinhole with radial-tangential distortion (k1 k2 p1 p2 and, when given, k3; EuRoC's sensor.yaml)
+    RadTan,
 }
 
 #[derive(Clone)]
@@ -130,10 +133,38 @@ impl Cam {
         }
     }
 
+    /// the normalized image point of a pixel of the radial-tangential model (Newton on the two equations)
+    pub fn radtan_unproj(&self, p: [f64; 2]) -> [f64; 2] {
+        let (k1, k2, p1, p2, k3) = (self.d[0], self.d[1], self.d[2], self.d[3], self.d.get(4).copied().unwrap_or(0.0));
+        let (xd, yd) = ((p[0] - self.cu) / self.fu, (p[1] - self.cv) / self.fv);
+        let (mut x, mut y) = (xd, yd);
+        for _ in 0..30 {
+            let r2 = x * x + y * y;
+            let cd = 1.0 + r2 * (k1 + r2 * (k2 + k3 * r2));
+            let ex = x * cd + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x) - xd;
+            let ey = y * cd + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y - yd;
+            let dcd = 2.0 * (k1 + r2 * (2.0 * k2 + 3.0 * k3 * r2));
+            let j00 = cd + x * x * dcd + 2.0 * p1 * y + 6.0 * p2 * x;
+            let j01 = x * y * dcd + 2.0 * p1 * x + 2.0 * p2 * y;
+            let j11 = cd + y * y * dcd + 6.0 * p1 * y + 2.0 * p2 * x;
+            let det = j00 * j11 - j01 * j01;
+            if !(det.abs() > 1e-12) {
+                return [-1000000.0, -1000000.0];
+            }
+            x -= (j11 * ex - j01 * ey) / det;
+            y -= (-j01 * ex + j00 * ey) / det;
+            if ex * ex + ey * ey < 1e-24 {
+                break;
+            }
+        }
+        [x, y]
+    }
+
     pub fn undist(&self, p: [f64; 2]) -> [f64; 2] {
         match self.model {
             Model::Aria => self.aria_unproj(p),
             Model::Kb => self.kb_unproj(p),
+            Model::RadTan => self.radtan_unproj(p),
         }
     }
 }

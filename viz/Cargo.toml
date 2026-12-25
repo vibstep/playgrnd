@@ -1,0 +1,24 @@
+# srif-viz: the visualizer of the filter. Library `srif_viz` = the record format (format.rs: the stream the estimator
+# writes with VIZREC and the viewer reads); binary `srif-viz` = the viewer program: `serve` (reads a record while it
+# grows or afterwards, reads the images from the recording, serves the page of web/ on a local port), `import` (a
+# record from the stored logs of a past run), `info`. README.md.
+[package]
+name = "srif-viz"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "srif_viz"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srif-viz"
+path = "src/main.rs"
+
+[features]
+# the images of an Aria recording (.vrs) through the crate srif-vrs; without it only PNG folders are served
+vrs = ["dep:srif-vrs"]
+
+[dependencies]
+flate2 = "1"
+srif-vrs = { path = "../vrs", optional = true }

@@ -11,6 +11,14 @@ of the repository this folder comes from; nothing of them is needed.) The run sc
                                                    #   -> <prefix>c0.txt c1.txt 2.txt 2ns.txt, c0.klt.log c1.klt.log
     srif-track klt <mav0> <out.txt> --tumvi --stereo --t0 -4 --zero-bg --maxr 230 --mindist 22 --angular 2.5 --anchor 3
                                                    # the TUM-VI `anc` tracks (tracks.sh)
+    srif-track klt <mav0> <out.txt> --tumvi --stereo --t0 1.2 --dur 1e9 --maxr 330 --mindist 22 --angular 2.5 --anchor 3 \
+                   --step 1 --xcal-live --mask <masks0.txt>,<masks1.txt>
+                                                   # the UZH-FPV tracks (tracks.sh; CAUSAL=0: --t0 -4 --dur <s>
+                                                   # --xcal 200 --mask <mask0.png>,<mask1.png>)
+    srif-track mask <mav0> <out.png> [--cam cam0] [--n 300] [--grow 10]
+                                                   # the vehicle in a camera's images (below)
+    srif-track mask <mav0> <out.txt> --live [--cam cam0] [--every 5] [--grow 10] [--dur <s>]
+                                                   # the same as it is known while the recording runs (below)
     srif-track merge <a> <b> <out> [--noshared]    # lamaria_merge.py
     srif-track init-att <raw> <in> <out> [--before 1] [--after 1]      # init_att.py
     srif-track bench <a.png> <b.png>               # time of each primitive on an image pair
@@ -32,14 +40,62 @@ equally valid set of tracks, to see how much a result downstream depends on the 
 | `epi.rs` | `findFundamentalMat(FM_RANSAC)`: 7-point samples with OpenCV's generator and seed, `solveCubic`, adaptive iteration count |
 | `cam.rs` | Aria FisheyeRadTanThinPrism projection / unprojection, `cv2.fisheye.undistortPoints` (Kannala-Brandt) |
 | `klt.rs` | the tracker loop: frame-to-frame search both ways, anchor re-matching (`--anchor`), epipolar test (`--angular`, or the RANSAC inlier mask without it), detection, cross-camera matches (`--stereo`: rotated second camera for `--aria`, direct for `--tumvi`), IMU packets, the file |
+| `mask.rs` | `srif-track mask`: the parts of the vehicle a camera sees (not in the Python tracker) |
 | `tools.rs` | `lamaria_merge.py`, `init_att.py` |
 | `gpu.rs`, `klt_gpu.rs` | (feature `cuda`) the GPU path, see below |
 
 Options of `klt_frontend.py` kept (same names): `--aria --tumvi --stereo --cam --cam2 --t0 --dur --zero-bg --maxr
---mindist --nfeat --step --angular --anchor --fb`. Not ported: the radial-tangential (EuRoC) model, the search of a
+--mindist --nfeat --step --angular --anchor --fb`. `--euroc`: the pinhole model with radial-tangential distortion
+(`distortion_coefficients` k1 k2 p1 p2 and, if there, k3 in `cam<k>/sensor.yaml`; EuRoC, and KITTI drives written
+by `tools/kitti_prep.py`). Not ported: the search of a
 static segment (no `--t0`), `--harris --fisheye --snap --snapwin --reacq* --xgain --overlap --ovdist --overlap-base
 --gyro --lkwin --lklevels --quality --blocksize --reacq2* --anchor-far --epi2* --xfollow* --probation --mincon
 --xzncc* --xdmin`, and colour or palette PNGs.
+
+## Additions for a camera pair on a vehicle (`--tumvi --stereo`; not in the Python tracker)
+
+Made for the UZH-FPV drone (docs/reports/uzhfpv.md); all off unless the option is given, and without them the tracks
+file is the same bytes as before.
+
+- `--xcal <n>`: before the tracking the rotation of the second camera against the first is refined. Corners of n
+  images of the first camera, spread over the whole recording, are searched in the second camera's image of the same
+  time (forwards and back, as the cross-camera matching of the tracking does), and the small rotation of the second
+  camera that brings the matches onto their epipolar planes is fitted (Gauss-Newton with Huber weights at 1 px, a
+  prior of 20 mrad). It goes into the `E1` line of the tracks file and into the epipolar gate of the tracking; the
+  baseline and the first camera stay as calibrated. Matches on the second camera's mask are left out (of a list of
+  masks, below, the last one: this fit looks at the whole recording anyway). The fit is refused when the median distance does not shrink or
+  the rotation is above 50 mrad. The log line `cross-camera calibration:` gives the rotation, its formal sigmas and
+  the distances before and after.
+- `--xepi <px>` (default 1.5): the gate of a cross-camera match, its distance from the epipolar line. The log line
+  `cross-camera matching:` gives the quartiles of that (signed) distance over the run and the share within 1.5, 3
+  and 6 px: a median away from zero is a rotated camera. (This line is in the log of every `--tumvi --stereo` run,
+  with or without the options of this section.)
+- `srif-track mask <mav0> <out.png>` and `--mask <png>[,<png>]` (the tracked and the second camera): an 8-bit image,
+  0 where the camera sees the vehicle itself. `mask` finds those pixels from n images in which the scene has moved
+  (`mask.rs`: static edges, the gradient of the mean image against the mean gradient magnitude, grown by `--grow`
+  px, plus what they cut off from the middle of the image). With `--mask` no corner is detected there, a track that
+  moves onto it ends, and a cross-camera match on the second camera's mask is refused (log line `mask:`).
+
+The two above look at the whole recording before the first frame is tracked. Their causal forms take nothing from
+later than the frame at hand (the ones `tracks.sh` uses on UZH-FPV unless `CAUSAL=0`):
+
+- `--xcal-live` (in place of `--xcal`): the same rotation from the cross-camera matches seen so far (`XLive` in
+  `klt.rs`). A match that passed the search forwards and back is a row of the fit. The rows of a frame are taken
+  when the image has moved since the last frame whose rows were taken (median displacement of the tracks above
+  5 px): a vehicle at rest shows the same matches, right or wrong, in every frame. The last 2000 rows are kept and
+  after each such frame the rotation is fitted to them, from the calibration, with Tukey's weight (no say for a row
+  more than 8, 6, then 4 px from its epipolar plane) and the same prior of 20 mrad. A fit is accepted when at least
+  300 of its rows are within 1.5 px, they are 80 % of the rows within 4 px, and the rotation is below 50 mrad. The
+  gate is placed by the median, axis by axis, of all the fits accepted so far (from the tenth on; by the
+  calibration before), and is wider by three sigma of what their scatter leaves open at the match. The `E1` line of
+  the tracks file stays as calibrated: the estimator starts from the calibration and its own extrinsics states take
+  the rest. Log line `cross-camera calibration, live:` (matches, frames with motion, fits accepted, the frame from
+  which an estimate was used, the estimate at the end and the scatter of the fits).
+- `srif-track mask <mav0> <out.txt> --live`: the images in time order, every `--every`-th one; whenever the number
+  of images in which the scene has moved reaches 30, 45, 68, ... (a factor 1.5) the mask of the images so far is
+  made, and written when it differs from the one before: `<out>_<nnn>.png` beside the list `<out.txt>`, whose lines
+  are `<time of the last image used, s> <file>`. `--mask <list.txt>[,<list.txt>]` takes such lists: a mask holds
+  from its time on, and before the first one nothing is masked. (The estimator reads the same lists: `PHMASK`.)
 
 ## How close to OpenCV
 

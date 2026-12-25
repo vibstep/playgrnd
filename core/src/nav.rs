@@ -173,6 +173,10 @@ impl Default for Imu {
 pub struct Inertial {
     pub grav: V3,
     pub ba_walk: Real,
+    /// (BAWZ) the walk of the accelerometer bias along the sensor's z axis where it is not `ba_walk` (negative: it
+    /// is). On a board that stands level this is the axis along gravity, whose bias is the one that moves with the
+    /// board's temperature (docs/reports/uzhfpv.md: 0.1 to 0.4 m/s2 in the seconds after a take-off).
+    pub ba_walk_z: Real,
     pub bg_walk: Real,
     pub ba_rate: V3,
     pub bg_rate: V3,
@@ -192,7 +196,11 @@ pub struct Inertial {
 }
 impl Inertial {
     pub fn new(gravity: Real) -> Self {
-        Inertial { grav: V3::new(0.0, 0.0, -gravity), ba_walk: 0.002, bg_walk: 0.0002, ba_rate: V3::zeros(), bg_rate: V3::zeros(), earth_on: false, earth_w: V3::zeros(), earth_c: V3::zeros(), earth_jac: false }
+        Inertial { grav: V3::new(0.0, 0.0, -gravity), ba_walk: 0.002, ba_walk_z: -1.0, bg_walk: 0.0002, ba_rate: V3::zeros(), bg_rate: V3::zeros(), earth_on: false, earth_w: V3::zeros(), earth_c: V3::zeros(), earth_jac: false }
+    }
+    /// the walk of the accelerometer bias along axis `i` of the sensor
+    pub fn ba_walk_of(&self, i: usize) -> Real {
+        if i == 2 && self.ba_walk_z >= 0.0 { self.ba_walk_z } else { self.ba_walk }
     }
 }
 /// The Earth's rate (rad/s; one turn per sidereal day)
@@ -291,7 +299,7 @@ pub fn predict(g: &Inertial, x: &Nav, imu: &[Imu], sa: Real, sg: Real, mut cov: 
             gg.fixed_view_mut::<3, 3>(0, 0).copy_from(&(-0.25 * dt * dt * dt * ms * jh));
             let mut q = (sa * sa / dt) * ga * ga.transpose() + (sg * sg / dt) * gg * gg.transpose();
             for i in 0..3 {
-                q[(9 + i, 9 + i)] += g.ba_walk * g.ba_walk * dt;
+                q[(9 + i, 9 + i)] += g.ba_walk_of(i) * g.ba_walk_of(i) * dt;
                 q[(12 + i, 12 + i)] += g.bg_walk * g.bg_walk * dt;
             }
             *c = f * *c * f.transpose() + q;
@@ -539,6 +547,29 @@ mod tests {
         let e = 1e-6;
         let num = log_r(&(exp_r(&w).transpose() * exp_r(&(w + V3::new(e, 0.0, 0.0))))) / e;
         assert!((jr(&w).column(0) - num).norm() < crate::tol(1e-5));
+    }
+    #[test]
+    fn ba_walk_z_is_the_walk_of_the_third_axis_only() {
+        let mut g = Inertial::new(9.81);
+        let x = Nav::default();
+        let imu: Vec<Imu> = (0..20).map(|k| Imu { a: V3::new(0.3, 0.1 * k as Real, 9.7), w: V3::new(0.2, -0.1, 0.05 * k as Real), dt: 0.005 }).collect();
+        let cov = |g: &Inertial| {
+            let mut c = M15::zeros();
+            predict(g, &x, &imu, 0.03, 0.004, Some(&mut c));
+            c
+        };
+        // not given (negative): the common walk on the three axes, the same numbers as with that value given
+        let c0 = cov(&g);
+        g.ba_walk_z = g.ba_walk;
+        assert_eq!(cov(&g), c0);
+        // given: the variance of the third bias grows by its square per second, those of the other two as before
+        g.ba_walk_z = 0.05;
+        let c1 = cov(&g);
+        let t = 20.0 * 0.005;
+        assert!((c0[(11, 11)] - g.ba_walk * g.ba_walk * t).abs() < crate::tol(1e-15));
+        assert!((c1[(11, 11)] - 0.05 * 0.05 * t).abs() < crate::tol(1e-13));
+        assert_eq!((c1[(9, 9)], c1[(10, 10)]), (c0[(9, 9)], c0[(10, 10)]));
+        assert_eq!(c1.fixed_view::<3, 3>(12, 12), c0.fixed_view::<3, 3>(12, 12));
     }
     #[test]
     fn transition_is_the_derivative_of_predict() {

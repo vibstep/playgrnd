@@ -68,7 +68,7 @@
 //! solve about 25 kB per frame. A calibration record: 8 x n_cal x (n_cal + columns of the keyrigs and block frames).
 use crate::Real;
 use crate::brk::Brk;
-use crate::mat::{M, M3, V3};
+use crate::mat::{M, M3, V, V3};
 use crate::nav::Nav;
 use crate::prof::Tic;
 use nalgebra::{DMatrix, DVector, Matrix3, Vector3};
@@ -205,6 +205,9 @@ impl Nav64 {
 
 // ---- the conditional (a pure function)
 
+/// (`conditional`) the size of the right-hand side (entries) from which its columns are solved in parallel parts
+const COND_PAR_MIN: usize = 8192;
+
 /// The conditional of the columns `e` given the columns `r`, the columns `m` marginalized, of the quadratic with
 /// Hessian `h` and gradient `g` (cost 0.5 x' H x + g' x in the deviations x from the present values): the E part of
 /// the minimum over E and M with R held is `e0 + S dr`. Returns `(e0, S)` (S: |e| x |r|, its columns in the order of
@@ -233,13 +236,116 @@ pub fn conditional(h: &DMatrix<f64>, g: &DVector<f64>, e: &[usize], r: &[usize],
         }
     }
     let ch = a.cholesky()?;
-    let x = ch.solve(&b);
+    // (the solve takes the columns of the right-hand side one by one, each by itself: with many of them, in parallel
+    //  parts of a few columns; the same numbers)
+    let mut x = b;
+    if nq * (nr + 1) >= COND_PAR_MIN {
+        use rayon::prelude::*;
+        x.as_mut_slice().par_chunks_mut(nq * 8).for_each(|part| {
+            let mut v = nalgebra::DMatrixViewMut::from_slice(part, nq, part.len() / nq);
+            ch.solve_mut(&mut v);
+        });
+    } else {
+        ch.solve_mut(&mut x);
+    }
     if !x.iter().all(|v| v.is_finite()) {
         return None;
     }
     let e0 = DVector::from_iterator(ne, (0..ne).map(|i| x[(i, 0)]));
     let s = DMatrix::from_fn(ne, nr, |i, j| x[(i, j + 1)]);
     Some((e0, s))
+}
+
+/// `a.tr_mul(a)` (A'A as nalgebra forms it: every entry the dot product of two columns, with eight running sums
+/// over the rows taken eight at a time, the sums added in a fixed order, then the rows left over one by one), bit
+/// for bit, at the cost of the entries that are not zero. The stack of a calibration step is a triangular block over
+/// a few rows: most of a column is zero. For each column the blocks of eight rows that hold a nonzero entry are
+/// listed; the product of two columns runs over the blocks both hold (a block one of them does not hold adds
+/// products with zero to the running sums, which leaves them as they are). The two orders of a product of columns
+/// are the same sums of the same terms: the upper triangle is computed (its columns in parallel) and mirrored.
+pub fn gram_cols(a: &DMatrix<f64>) -> DMatrix<f64> {
+    use rayon::prelude::*;
+    let (m, n) = a.shape();
+    let nb = m / 8;
+    let ad = a.as_slice();
+    // per column: its blocks (offsets into `bl`), and whether they are consecutive
+    let mut bo: Vec<usize> = Vec::with_capacity(n + 1);
+    let mut bl: Vec<u32> = Vec::new();
+    let mut run: Vec<bool> = Vec::with_capacity(n);
+    bo.push(0);
+    for j in 0..n {
+        let c = &ad[j * m..(j + 1) * m];
+        let b0 = bl.len();
+        for b in 0..nb {
+            if c[8 * b..8 * b + 8].iter().any(|x| *x != 0.0) {
+                bl.push(b as u32);
+            }
+        }
+        run.push(bl.len() == b0 || (bl[bl.len() - 1] - bl[b0]) as usize + 1 == bl.len() - b0);
+        bo.push(bl.len());
+    }
+    let (bo, bl, run) = (&bo, &bl, &run);
+    #[inline(always)]
+    fn block(acc: &mut [f64; 8], x: &[f64], y: &[f64]) {
+        let (x, y) = (&x[..8], &y[..8]);
+        for t in 0..8 {
+            acc[t] += x[t] * y[t];
+        }
+    }
+    let mut h = DMatrix::<f64>::zeros(n, n);
+    if n == 0 {
+        return h;
+    }
+    h.as_mut_slice().par_chunks_mut(n).enumerate().for_each(|(j, hj)| {
+        let cj = &ad[j * m..(j + 1) * m];
+        let lj = &bl[bo[j]..bo[j + 1]];
+        for i in 0..=j {
+            let ci = &ad[i * m..(i + 1) * m];
+            let li = &bl[bo[i]..bo[i + 1]];
+            let mut acc = [0.0f64; 8];
+            if run[i] && run[j] {
+                if !li.is_empty() && !lj.is_empty() {
+                    let lo = li[0].max(lj[0]) as usize;
+                    let hi = (li[li.len() - 1].min(lj[lj.len() - 1]) as usize) + 1;
+                    let mut b = lo;
+                    while b < hi {
+                        block(&mut acc, &ci[8 * b..], &cj[8 * b..]);
+                        b += 1;
+                    }
+                }
+            } else {
+                let (mut p, mut q) = (0, 0);
+                while p < li.len() && q < lj.len() {
+                    let (x, y) = (li[p], lj[q]);
+                    if x == y {
+                        block(&mut acc, &ci[8 * x as usize..], &cj[8 * x as usize..]);
+                        p += 1;
+                        q += 1;
+                    } else if x < y {
+                        p += 1;
+                    } else {
+                        q += 1;
+                    }
+                }
+            }
+            let mut res = 0.0f64;
+            res += acc[0] + acc[4];
+            res += acc[1] + acc[5];
+            res += acc[2] + acc[6];
+            res += acc[3] + acc[7];
+            for t in 8 * nb..m {
+                res += ci[t] * cj[t];
+            }
+            hj[i] = res;
+        }
+    });
+    let hd = h.as_mut_slice();
+    for j in 0..n {
+        for i in 0..j {
+            hd[i * n + j] = hd[j * n + i];
+        }
+    }
+    h
 }
 
 // ---- records
@@ -799,6 +905,14 @@ pub struct Rts {
     pub path: String,
     pub out: Option<std::io::BufWriter<std::fs::File>>,
     pub cap: Option<Box<Cap>>,
+    /// (`add_frame`) the capture of the solve that runs now is decided by the caller, after the gate: `solve` sets
+    /// `pending` instead of capturing (a capture that a second solve of the frame replaces is never read)
+    pub defer: bool,
+    pub pending: bool,
+    /// RTSSTEP=1: the capture is made from the system of the solve's last iteration, moved by its step (`sys`,
+    /// left by `solve`), and not from a linearization at the solve's end
+    pub step: bool,
+    pub sys: Option<(M, V)>,
     pub n_cap: u64,
     pub n_valid: u64,
     /// records without a conditional: the solve of the conditional failed; its columns were not in the capture; no
@@ -1009,7 +1123,10 @@ impl Brk {
             return Err(1);
         }
         eprintln!("RTS: records of the leaving frames and keyrigs and of the calibration steps to {} (backward pass: srif smooth)", path);
-        self.rts = Rts { on: true, path, out: Some(out), bytes: HDR, hold: crate::config::env("CALHOLD", 0.0) > 0.0, ..Default::default() };
+        self.rts = Rts { on: true, path, out: Some(out), bytes: HDR, hold: crate::config::env("CALHOLD", 0.0) > 0.0, step: crate::config::env("RTSSTEP", 0.0) > 0.0, ..Default::default() };
+        if self.rts.step {
+            eprintln!("RTS: RTSSTEP=1: the captures are the normal equations of the solve's last iteration with the gradient moved by the step (H dx added), not a linearization at the estimates the solve ends with; the trajectory of the run is unchanged, the records and the smoothed trajectory are not those of RTSSTEP=0");
+        }
         // (the names of the calibration columns, for the calibration table of `srif smooth`)
         let names: Vec<String> = (0..self.w.n_cal).map(|j| self.w.x.names.get(j).cloned().unwrap_or_else(|| format!("c{}", j))).collect();
         self.rts.write(KIND_NAMES, &encode_names(&names));
@@ -1022,21 +1139,30 @@ impl Brk {
         if !self.rts.on {
             return;
         }
+        self.rts.pending = false;
         // (RTS, open) the last solve of a frame is the one captured (a second solve after the gate, or after the front
         // end's realignment, captures again); observations the gate removes without a second solve (GATEMIN) are
         // still in the captured system. The calibration columns are taken in the coordinates of `dense_delta`
         // (log of rc0' rc for a camera rotation), which the solve's step (rc exp(d)) follows only to first order.
         let _t = Tic::new("b:rts");
-        let sv: Vec<(M3, V3, Real, Real)> = self.pt.values().map(|p| (p.minv, p.bp, p.sr, p.c0)).collect();
-        let cost = self.sv.buf.cost;
-        let (h, g) = self.linearize(0.0);
-        self.sv.buf.cost = cost;
-        for (p, s) in self.pt.values_mut().zip(sv) {
-            p.minv = s.0;
-            p.bp = s.1;
-            p.sr = s.2;
-            p.c0 = s.3;
-        }
+        let (h, g) = match self.rts.sys.take() {
+            // (RTSSTEP=1) the system `solve` left: nothing is linearized, nothing to put back
+            Some(sys) => sys,
+            None => {
+                let sv: Vec<(M3, V3, Real, Real)> = self.pt.values().map(|p| (p.minv, p.bp, p.sr, p.c0)).collect();
+                let cost = self.sv.buf.cost;
+                let (h, g) = self.linearize(0.0);
+                self.sv.buf.cost = cost;
+                for (p, s) in self.pt.values_mut().zip(sv) {
+                    p.minv = s.0;
+                    p.bp = s.1;
+                    p.sr = s.2;
+                    p.c0 = s.3;
+                }
+                (h, g)
+            }
+        };
+        let _tcp = Tic::new("b:rts:copy");
         let w = &self.w;
         let n = h.nrows();
         // the column map: [calibration | keyrigs | latents | block frames] of the dense part, the raw frames behind
@@ -1068,7 +1194,7 @@ impl Brk {
         let dl = w.dense_delta();
         let cap = Cap {
             back_id: w.fr.back().map(|f| f.id).unwrap_or(i32::MIN),
-            h: DMatrix::from_fn(n, n, |i, j| f64::from(h[(i, j)])),
+            h: DMatrix::from_iterator(n, n, h.as_slice().iter().map(|&x| f64::from(x))),
             g: DVector::from_iterator(n, g.iter().map(|&x| f64::from(x))),
             map,
             frames: w.fr.iter().map(|f| (f.id, f.t, Nav64::of(&f.x))).collect(),
@@ -1079,6 +1205,22 @@ impl Brk {
         };
         self.rts.cap = Some(Box::new(cap));
         self.rts.n_cap += 1;
+    }
+    /// (`add_frame`, after the gate of the newest frame) the capture `solve` left to its caller. `again`: the solve of
+    /// the frame is repeated, and the capture at its end replaces this one before any record is made from it: it is
+    /// not made (it is counted, as the capture it stands for). Otherwise it is made here: nothing a capture reads has
+    /// changed since the solve ended (the caller sees to that).
+    pub fn rts_capture_pending(&mut self, again: bool) {
+        if !self.rts.on || !self.rts.pending {
+            return;
+        }
+        self.rts.pending = false;
+        if again {
+            self.rts.n_cap += 1;
+            self.rts.sys = None;
+        } else {
+            self.rts_capture();
+        }
     }
     /// (`elim_frame`) the record of frame fi before it leaves: all its 15 scalars, or (`adopt`: it becomes a keyrig)
     /// its velocity and biases
@@ -1184,10 +1326,13 @@ impl Brk {
         for d in nc..k {
             v[nc + d] = f64::from(dl[d]);
         }
-        let a = DMatrix::<f64>::from_fn(s.nrows(), n, |i, j| f64::from(s[(i, j)]));
+        let _tg = Tic::new("b:rc:gram");
+        let a = DMatrix::<f64>::from_iterator(s.nrows(), n, s.as_slice()[..s.nrows() * n].iter().map(|&x| f64::from(x)));
         let rhs = DVector::<f64>::from_iterator(s.nrows(), (0..s.nrows()).map(|i| f64::from(s[(i, n)])));
-        let h = a.tr_mul(&a);
+        let h = gram_cols(&a);
         let g = a.tr_mul(&(&a * &v - rhs));
+        drop(_tg);
+        let _tc = Tic::new("b:rc:cond");
         // the artificial phase of the safe start. (RTS, open) read as: CALHOLD on and not yet released (the release
         // step itself, `cal_inflate`, still in it), or the opening (`open_now`), for the states of calx.rs only; a
         // CALRESET without CALHOLD and the pin of CALPIN are not flagged. Not recorded at all: the shift of the values
@@ -1382,6 +1527,36 @@ mod tests {
         let a = DMatrix::<f64>::from_fn(n + 4, n, |_, _| rnd(&mut *s));
         a.transpose() * &a + DMatrix::<f64>::identity(n, n) * 0.05
     }
+    /// `gram_cols` is `tr_mul` bit for bit: on a dense matrix, and on the stack of a calibration step (a triangular
+    /// block, columns of zeros, a few dense rows under it)
+    #[test]
+    fn gram_cols_is_tr_mul() {
+        let mut s = 11u64;
+        for &(m, n) in &[(1usize, 1usize), (7, 3), (8, 5), (37, 21), (83, 80), (130, 97)] {
+            let a = DMatrix::<f64>::from_fn(m, n, |_, _| rnd(&mut s));
+            let (h, want) = (gram_cols(&a), a.tr_mul(&a));
+            assert!(h.iter().zip(want.iter()).all(|(x, y)| x.to_bits() == y.to_bits()), "dense {} x {}", m, n);
+        }
+        for &(k, nc) in &[(40usize, 6usize), (97, 12), (150, 30)] {
+            // columns [c | c' | rest], rows [triangular block (k) | walk rows (nc)]
+            let (m, n) = (k + nc, k + nc);
+            let mut a = DMatrix::<f64>::zeros(m, n);
+            for j in 0..k {
+                let col = if j < nc { j } else { nc + j };
+                for i in 0..=j {
+                    // (a few exact zeros inside the triangle, of both signs)
+                    a[(i, col)] = if (i + 3 * j) % 11 == 0 { if j % 2 == 0 { 0.0 } else { -0.0 } } else { rnd(&mut s) };
+                }
+            }
+            for j in 0..nc {
+                let v = 1.0 + rnd(&mut s);
+                a[(k + j, j)] = -v;
+                a[(k + j, nc + j)] = v;
+            }
+            let (h, want) = (gram_cols(&a), a.tr_mul(&a));
+            assert!(h.iter().zip(want.iter()).all(|(x, y)| x.to_bits() == y.to_bits()), "stack {} {}", k, nc);
+        }
+    }
     fn pick(h: &DMatrix<f64>, a: &[usize], b: &[usize]) -> DMatrix<f64> {
         DMatrix::from_fn(a.len(), b.len(), |i, j| h[(a[i], b[j])])
     }
@@ -1436,6 +1611,41 @@ mod tests {
             let xq = pick(&h, &q, &q).try_inverse().unwrap() * rhs;
             for a in 0..e.len() {
                 assert!((xq[a] - de[a]).abs() < 1e-6 * (1.0 + xq[a].abs()), "case {}: minimum {} against {}", case, xq[a], de[a]);
+            }
+        }
+    }
+    /// `conditional` with a right-hand side large enough for the parallel parts gives the numbers of the solve of
+    /// the whole right-hand side at once, bit for bit
+    #[test]
+    fn conditional_parallel_same_bits() {
+        let mut s = 5u64;
+        let n = 230;
+        let a = DMatrix::<f64>::from_fn(n + 20, n, |_, _| rnd(&mut s));
+        let h = a.tr_mul(&a);
+        let g = DVector::from_iterator(n, (0..n).map(|_| rnd(&mut s)));
+        let e: Vec<usize> = (40..55).collect();
+        let m: Vec<usize> = (100..215).collect();
+        let r: Vec<usize> = (0..n).filter(|c| !e.contains(c) && !m.contains(c)).collect();
+        let q: Vec<usize> = e.iter().chain(m.iter()).copied().collect();
+        assert!(q.len() * (r.len() + 1) >= COND_PAR_MIN);
+        let (e0, sm) = conditional(&h, &g, &e, &r, &m).unwrap();
+        // the solve as it was: the whole right-hand side at once
+        let mut aq = pick(&h, &q, &q);
+        for i in 0..q.len() {
+            aq[(i, i)] += EPS;
+        }
+        let mut b = DMatrix::<f64>::zeros(q.len(), r.len() + 1);
+        for (i, &qi) in q.iter().enumerate() {
+            b[(i, 0)] = -g[qi];
+            for (j, &rj) in r.iter().enumerate() {
+                b[(i, j + 1)] = -h[(qi, rj)];
+            }
+        }
+        let x = aq.cholesky().unwrap().solve(&b);
+        for i in 0..e.len() {
+            assert_eq!(e0[i].to_bits(), x[(i, 0)].to_bits());
+            for j in 0..r.len() {
+                assert_eq!(sm[(i, j)].to_bits(), x[(i, j + 1)].to_bits(), "S {} {}", i, j);
             }
         }
     }

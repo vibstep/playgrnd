@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>srif viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #14171c; color: #d7dbe0; font: 13px/1.35 system-ui, sans-serif; overflow: hidden; }
+  #app { display: grid; grid-template-rows: auto 1fr auto; height: 100%; }
+  #top { display: flex; gap: 14px; align-items: center; padding: 5px 10px; background: #1c2028; border-bottom: 1px solid #2c323c; flex-wrap: wrap; }
+  #top b { color: #fff; }
+  #main { display: grid; grid-template-columns: minmax(280px, 44%) 1fr; min-height: 0; }
+  #imgs { display: grid; grid-template-columns: 1fr; grid-template-rows: 1fr; gap: 4px; padding: 4px; min-height: 0; min-width: 0; border-right: 1px solid #2c323c; }
+  .pane { position: relative; min-height: 0; min-width: 0; background: #0c0e11; overflow: hidden; }
+  .pane canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  .pane .tag { position: absolute; left: 4px; top: 3px; color: #c3cad2; font-size: 11px; background: rgba(12, 14, 17, 0.72); padding: 0 5px; border-radius: 3px; pointer-events: none; }
+  .pane.off { display: none; }
+  .pane.rigp .tag { color: #ff9fe8; }
+  #view { position: relative; min-height: 0; min-width: 0; }
+  #gl { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+  #panel { position: absolute; right: 8px; top: 8px; width: 230px; background: rgba(24, 28, 35, 0.88); border: 1px solid #2c323c; border-radius: 6px; padding: 8px 10px; max-height: calc(100% - 40px); overflow: auto; }
+  #panel h4 { margin: 8px 0 3px; font-size: 11px; color: #8d96a1; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600; }
+  #panel h4:first-child { margin-top: 0; }
+  #panel label { display: flex; align-items: center; gap: 6px; padding: 1px 0; cursor: pointer; }
+  #panel label .n { margin-left: auto; color: #8d96a1; font-variant-numeric: tabular-nums; }
+  #panel select { background: #232831; color: #d7dbe0; border: 1px solid #39414d; border-radius: 4px; padding: 1px 4px; font: inherit; }
+  .row { display: flex; align-items: center; gap: 6px; justify-content: space-between; padding: 1px 0; }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  #info { position: absolute; left: 8px; top: 8px; background: rgba(24, 28, 35, 0.8); border: 1px solid #2c323c; border-radius: 6px; padding: 6px 9px; white-space: pre; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; pointer-events: none; max-width: 46%; overflow: hidden; }
+  #sel { position: absolute; left: 8px; bottom: 8px; background: rgba(24, 28, 35, 0.88); border: 1px solid #5c5320; border-radius: 6px; padding: 6px 9px; white-space: pre; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; display: none; }
+  #help { position: absolute; right: 8px; bottom: 8px; color: #6f7883; font-size: 11px; pointer-events: none; text-align: right; }
+  #bar { display: flex; gap: 10px; align-items: center; padding: 6px 10px; background: #1c2028; border-top: 1px solid #2c323c; }
+  #bar button { background: #2a303a; color: #e6e9ed; border: 1px solid #3b4350; border-radius: 4px; padding: 3px 10px; font: inherit; cursor: pointer; min-width: 34px; }
+  #bar button:hover { background: #343b47; }
+  #bar button.on { background: #1f5f3a; border-color: #2f8a55; }
+  #time { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #tl { width: 100%; height: 9px; display: block; }
+  #slider { width: 100%; margin: 0; accent-color: #4fa3ff; }
+  #bar select { background: #232831; color: #d7dbe0; border: 1px solid #39414d; border-radius: 4px; padding: 2px 4px; font: inherit; }
+  #clock { font-variant-numeric: tabular-nums; min-width: 190px; text-align: right; color: #b9c0c8; }
+  #msg { color: #e0b050; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top"><b id="name">srif viewer</b><span id="state"></span><span id="msg"></span></div>
+  <div id="main">
+    <div id="imgs">
+      <!-- one pane per camera is put here by app.js (setupCams), before the two panes of the place rig -->
+      <div class="pane rigp off"><canvas id="r0"></canvas><div class="tag" id="rt0">place rig</div></div>
+      <div class="pane rigp off"><canvas id="r1"></canvas><div class="tag" id="rt1"></div></div>
+    </div>
+    <div id="view">
+      <canvas id="gl"></canvas>
+      <div id="info"></div>
+      <div id="sel"></div>
+      <div id="panel">
+        <h4>Points by kind</h4>
+        <label><input type="checkbox" id="k1" checked><span class="sw" style="background:#3ddc84"></span>photometric patch<span class="n" id="n1"></span></label>
+        <label><input type="checkbox" id="k0" checked><span class="sw" style="background:#ffb020"></span>corner track<span class="n" id="n0"></span></label>
+        <label><input type="checkbox" id="k2" checked><span class="sw" style="background:#ff4fd8"></span>feature tie<span class="n" id="n2"></span></label>
+        <label><input type="checkbox" id="k3" checked><span class="sw" style="background:#4fc3f7"></span>matcher<span class="n" id="n3"></span></label>
+        <h4>Observations by state</h4>
+        <label><input type="checkbox" id="s0" checked>used (dot)<span class="n" id="m0"></span></label>
+        <label><input type="checkbox" id="s1" checked>gated (cross)<span class="n" id="m1"></span></label>
+        <label><input type="checkbox" id="s4">not used (hollow)<span class="n" id="m4"></span></label>
+        <h4>Images</h4>
+        <label><input type="checkbox" id="tails" checked>track tails</label>
+        <label><input type="checkbox" id="resid" checked>residual vectors</label>
+        <div id="camsel"></div>
+        <label><input type="checkbox" id="strip" checked>place rig of the ties</label>
+        <h4>3-D view</h4>
+        <div class="row">follow <select id="follow"><option value="track">position</option><option value="behind">behind the wearer</option><option value="top">top-down</option><option value="all">the whole run</option><option value="free">free</option></select></div>
+        <div class="row">depth uncertainty <select id="unc"><option value="cond">given the poses</option><option value="marg">marginal</option><option value="both">both</option><option value="off">off</option></select></div>
+        <div class="row">interval <select id="ksig"><option value="1">1 sigma</option><option value="2" selected>2 sigma</option><option value="3">3 sigma</option></select></div>
+        <div class="row">colour by <select id="colour"><option value="kind">kind</option><option value="unc">uncertainty</option></select></div>
+        <label><input type="checkbox" id="map" checked>map (points that left)<span class="n" id="nmap"></span></label>
+        <label><input type="checkbox" id="far">far points (directions)</label>
+        <label><input type="checkbox" id="refs" checked>reference trajectories</label>
+        <div id="reflist"></div>
+      </div>
+      <div id="help">drag: turn · right drag or shift: move · wheel: zoom · space: play · arrows: step · F: follow · click: select</div>
+    </div>
+  </div>
+  <div id="bar">
+    <button id="play" title="play / pause (space)">&#9654;</button>
+    <button id="back" title="one frame back">&#9664;&#9664;</button>
+    <button id="fwd" title="one frame on">&#9654;&#9654;</button>
+    <select id="rate" title="speed"><option value="0.25">0.25x</option><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="4">4x</option><option value="10">10x</option></select>
+    <div id="time"><canvas id="tl" title="segments of the trajectory; red: restarts; magenta: tie points made"></canvas><input type="range" id="slider" min="0" max="0" value="0" step="1"></div>
+    <button id="live" title="follow the newest frame">live</button>
+    <span id="clock"></span>
+  </div>
+</div>
+<script src="gl.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

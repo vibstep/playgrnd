@@ -164,6 +164,21 @@ impl Brk {
 /// STILL: the inertial samples of the first `win` seconds after the start (the packets of the frames that follow the
 /// first one): still when the largest angular rate is below `g_max` and the standard deviation of the accelerometer
 /// vector (root of the summed variances of its components) is below `a_sd`. Returns (still, largest rate, sd).
+/// (VIAHAND) What a segment lost mid-run hands to the starts after it: its last kept state dead-reckoned by the
+/// inertial samples to the start's first frame gives the velocity in the body frame `vb` (m/s) with the standard
+/// deviation `sd` (it grows with the time since that state). main gives it to the start only when it says that the
+/// device moves faster than a person walks (|vb| - 2 sd above VIAVMAX): on a vehicle the start's own tests (no
+/// start faster than a person, VIAVMAX; little parallax and quiet samples mean rest) do not hold, and a start in the
+/// frame of the vehicle's inside must not be taken. With it the start
+///   - is never 'at rest' (the alignment goes on, and at the end of the grace time `via_fallback` takes `vb`);
+///   - accepts a candidate up to |vb| + 2 sd fast instead of VIAVMAX;
+///   - accepts or keeps a candidate only if its body velocity lies within 3 sd + VIAHANDREL (0.2) x |vb| of `vb`.
+#[derive(Clone, Copy, Debug)]
+pub struct Hand {
+    pub vb: V3,
+    pub sd: Real,
+}
+
 pub fn still_test(imu: &[Vec<Imu>], win: f64, g_max: Real, a_sd: Real) -> (bool, Real, Real) {
     let mut t = 0.0f64;
     let (mut gm, mut n) = (0.0 as Real, 0usize);
@@ -962,7 +977,9 @@ impl Brk {
             let msg = format!("{}; scale test {}", msg, g6(scale_ratio));
             let par_lim = env("VIAPAR", 0.03);
             let quiet = a_sd < env("VIAQUIET", 1.2);
-            if par_med < par_lim && (!v0n.is_finite() || v0n < env("VIARESTV", 0.3) || quiet) {
+            // (VIAHAND) the lost segment says the device moves faster than a person walks
+            let hand = self.via_hand;
+            if hand.is_none() && par_med < par_lim && (!v0n.is_finite() || v0n < env("VIARESTV", 0.3) || quiet) {
                 give_up(self, &format!("no parallax, start at rest: {}", msg));
                 self.via_state = 1;
                 self.rest_hold_on();
@@ -971,11 +988,20 @@ impl Brk {
             let tilt_deg = (th[3] * th[3] + th[4] * th[4]).sqrt().to_degrees();
             let tilt_ok = tilt_deg <= env("VIATILTMAX", 6.0);
             let scale_ok = scale_ratio >= 1.0 + f64::from(env("VIASCALE", 0.2));
-            let usable = fit_med < env("VIAFIT", 6.0) && v0n.is_finite() && v0n <= 10.0 && par_med < 1.0;
+            let v_hand = hand.map_or(0.0, |h| h.vb.norm() + 2.0 * h.sd);
+            // (no candidate faster than 10 m/s, unless the bound on the start's speed is set above that: a vehicle)
+            let usable = fit_med < env("VIAFIT", 6.0) && v0n.is_finite() && v0n <= v_hand.max(10.0).max(env("VIAVMAX", 3.0)) && par_med < 1.0;
             // (VIARULE=2) no start faster than a walking person's head moves (VIAVMAX, 3 m/s): a faster
             // solution is the scale-tilt valley of far points, not a speed
             let rule2 = env("VIARULE", 0.0) >= 2.0;
-            let speed_ok = !rule2 || v0n <= env("VIAVMAX", 3.0);
+            let speed_ok = !rule2 || v0n <= env("VIAVMAX", 3.0).max(v_hand);
+            // (VIAHAND) the candidate's body velocity against the handed-over one
+            let hand_ok = hand.map_or(true, |h| (vb - h.vb).norm() <= 3.0 * h.sd + env("VIAHANDREL", 0.2) * h.vb.norm());
+            let speed_ok = speed_ok && hand_ok;
+            let msg = match hand {
+                None => msg,
+                Some(h) => format!("{}; VIAHAND: handed-over body velocity {} {} {} (sd {}), the candidate {} from it: {}", msg, g6(h.vb[0]), g6(h.vb[1]), g6(h.vb[2]), g6(h.sd), g6((vb - h.vb).norm()), if hand_ok { "consistent" } else { "not consistent" }),
+            };
             let det = usable && par_med >= par_lim && scale_ok && tilt_ok && speed_ok;
             // (v7) a candidate without parallax is never taken: its velocity is not determined by the tracks
             let low_par = par_med < par_lim;
@@ -1253,6 +1279,23 @@ impl Brk {
             let v: Vec<f64> = s.split(',').filter_map(|t| t.trim().parse::<f64>().ok()).collect();
             if v.len() == 3 { Some(V3::new(v[0] as Real, v[1] as Real, v[2] as Real)) } else { None }
         });
+        // (VIAHAND) the velocity handed over by the lost segment goes before the carried candidate
+        if let Some(h) = self.via_hand {
+            let v0 = self.w.fr[0].x.r * h.vb;
+            self.via_set(&v0, &V2::zeros());
+            if !ids.is_empty() {
+                let fm = self.w.fr.len() - 1;
+                self.via_cost(ids, fm, true, None);
+                for p in Brk::select_mut(&mut self.pt, ids) {
+                    p.tri = true;
+                }
+            }
+            self.w.fr[0].lin.v = v0;
+            self.build_refs();
+            let (sa, sx) = self.via_prior(&v0, h.sd, h.sd);
+            eprintln!("VIA frame {}: no usable alignment at the end of the grace time: the velocity handed over by the lost segment (VIAHAND), v0 {} {} {} (|v0| {} m/s); prior sd along {} across {}", back_id, g6(v0[0]), g6(v0[1]), g6(v0[2]), g6(v0.norm()), g6(sa), g6(sx));
+            return true;
+        }
         if let Some(vb) = carried {
             let v0 = self.w.fr[0].x.r * vb;
             self.via_set(&v0, &V2::zeros());

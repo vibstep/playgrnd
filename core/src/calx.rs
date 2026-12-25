@@ -466,6 +466,21 @@ impl CalX {
             o.z = self.shifted(e, o.cam);
         }
     }
+    /// A pixel made with the factory model (ideal coordinates z0), moved to the current intrinsics: z0 + Gz(z0) dK.
+    /// For pixels that are not observations of a frame (the pixels of a place rig, place.rs) and so have no entry.
+    pub fn shift_now(&self, ideal: &Ideal, cam: usize, z0: &V2) -> V2 {
+        let nk = self.nk;
+        if nk == 0 {
+            return *z0;
+        }
+        let mut e = vec![0.0 as Real; 2 + 2 * nk];
+        e[0] = z0[0];
+        e[1] = z0[1];
+        if !self.gz(ideal, cam, z0, &mut e[2..]) {
+            return *z0;
+        }
+        self.shifted(&e, cam)
+    }
     /// z0 + Gz dK of an entry
     #[inline]
     pub fn shifted(&self, e: &[Real], cam: usize) -> V2 {
@@ -1287,6 +1302,9 @@ impl crate::brk::Brk {
         if self.rts.on {
             self.rts_cal(&s, crate::rts::SUB_RELEASE);
         }
+        if crate::inglog8::on() {
+            self.ing8_cal(1, 0.0, &M::from_fn(nc, nc, |i, j| s[(k + i, nc + j)]));
+        }
         let piv = partial_qr(&mut s, nc, crate::prec!(1e-11, 1e-5));
         let r = tri_qr(&blk(&s, piv, nc, k + nc - piv, k + 1));
         self.rx = M::zeros(k, k);
@@ -1564,8 +1582,15 @@ pub fn setup(e: &mut crate::brk::Brk, s: &str, sg: &mut Vec<Real>, rw: &mut Vec<
             e.w.n_cal += idx.len();
             for &i in &idx {
                 let proj = i < np;
-                sg.push(if proj { env("CALINP", ps[i] as Real) } else { env("CALIND", ps[i] as Real) });
-                rw.push(if proj { env("CALINPRW", pw[i] as Real) } else { env("CALINDRW", pw[i] as Real) });
+                let (mut s0, mut w0) = if proj { (env("CALINP", ps[i] as Real), env("CALINPRW", pw[i] as Real)) } else { (env("CALIND", ps[i] as Real), env("CALINDRW", pw[i] as Real)) };
+                if proj && i + 2 >= np {
+                    // (CALINCP<k>, CALINCPRW<k>; unset = as the other projection parameters) prior sigma and walk of
+                    // camera k's principal point alone, px and px / sqrt(s): one camera's held, or constant in time
+                    s0 = env(&format!("CALINCP{}", k), s0);
+                    w0 = env(&format!("CALINCPRW{}", k), w0);
+                }
+                sg.push(s0);
+                rw.push(w0);
                 e.w.x.names.push(format!("i{}.{}", k, pn[i]));
             }
         }

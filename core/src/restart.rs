@@ -44,7 +44,10 @@
 //!       together (TRKMIN, TRKWIN belong to TRKLOST; TRKSTART, TRKSN, TRKBACK are shared). Lines are held back for
 //!       the longer of DIVHOLD (with DIVV) and W + TRKBACK + 1 s, W the longest reach of the rules that are on
 //!       (TRKWIN; TRKPTSWIN + TRKPTSLOOK), so that h is always still held; were it not, h would be the oldest pose
-//!       of the segment still held.
+//!       of the segment still held. TRKPTSWINRUN=s (0: off): a window of its own for a loss mid-run: at a frame
+//!       later than TRKSN seconds after the filter's start in the segment the rule looks at the last s seconds
+//!       instead of TRKPTSWIN (`TrkCfg::pts_win_at`); a start not held is declared as without it, and W takes the
+//!       longer of the two windows.
 //!   BAJUMP=d (0: off), BAJLO (0.05), BAJWIN (12 s), BAJLAG (2 s), BAJSTART (60 s), BAJLOOK (10 s), BAJBACK (1 s)   a
 //!       jump of the accelerometer bias, a test that looks neither at the speed nor at the points. A filter whose
 //!       cameras follow a scene that moves with the carrier (the inside of a vehicle) sees healthy tracking, but when
@@ -181,6 +184,17 @@ pub fn propagate_att(r0: &M3, bg: &V3, earth: Option<&V3>, imu: &[Vec<Imu>], fro
     r
 }
 
+/// (VIAHAND) the state `x` of frame `from` dead-reckoned to frame `to`: the filter's inertial prediction
+/// (`nav::predict`) over the samples of the frames from + 1 ..= to (`imu[k]`: the samples between frame k - 1 and
+/// frame k), with the biases of `x`
+pub fn dead_reckon(g: &Inertial, x: &Nav, imu: &[Vec<Imu>], from: usize, to: usize) -> Nav {
+    let mut y = *x;
+    for pk in imu.iter().take(to + 1).skip(from + 1) {
+        y = predict(g, &y, pk, 0.0, 0.0, None);
+    }
+    y
+}
+
 /// the rotation about the vertical that brings `r_new` closest to `r_ref` (both body -> world, z up): the angle psi
 /// with Rz(psi) r_new nearest to r_ref (largest trace of Rz' r_ref r_new'), and the angle of the rotation left
 /// (the disagreement of the tilts)
@@ -276,6 +290,10 @@ pub struct TrkCfg {
     /// rule is off), and its window (s, TRKPTSWIN)
     pub pts: f64,
     pub pts_win: f64,
+    /// (TRKPTS) the window of a loss mid-run (s, TRKPTSWINRUN; 0: off, `pts_win` throughout): at a frame later than
+    /// `sn` seconds after the filter's start in the segment (where a declaration ends the segment and no longer
+    /// discards the start) the rule looks at this window instead of `pts_win` (`pts_win_at`)
+    pub pts_win_run: f64,
     /// (TRKPTS) a loss mid-run: the level n_fin must reach to end the low stretch looked back over (TRKPTSOK, at
     /// least `pts`), and how far back from the window's first frame (s, TRKPTSLOOK; 0: no look-back)
     pub pts_ok: f64,
@@ -302,6 +320,7 @@ impl TrkCfg {
             win: f("TRKWIN", 5.0).max(0.0),
             pts: if pts_on { pts } else { 0.0 },
             pts_win: f("TRKPTSWIN", 3.0).max(0.0),
+            pts_win_run: f("TRKPTSWINRUN", 0.0).max(0.0),
             pts_ok: f("TRKPTSOK", 3.0 * pts).max(pts),
             pts_look: f("TRKPTSLOOK", 10.0).max(0.0),
             start: f("TRKSTART", 5.0).max(0.0),
@@ -329,12 +348,25 @@ impl TrkCfg {
     /// window; TRKPTS its window and its look-back), the step back, one second to spare
     pub fn hold(&self) -> f64 {
         let w = if self.share_on() { self.win } else { 0.0 };
-        let wp = if self.pts_on() { self.pts_win + self.pts_look } else { 0.0 };
+        let wp = if self.pts_on() { self.pts_win_max() + self.pts_look } else { 0.0 };
         w.max(wp) + self.back + 1.0
     }
     /// (TRKPTS) the seconds of n_fin values kept: the window, the look-back, one second to spare
     pub fn pts_keep(&self) -> f64 {
-        self.pts_win + self.pts_look + 1.0
+        self.pts_win_max() + self.pts_look + 1.0
+    }
+    /// (TRKPTS) the window at time `t_i` of a segment whose filter started at `t_on`: `pts_win` while a declaration
+    /// would discard the start (`trk_start_not_held`) and whenever TRKPTSWINRUN is off, `pts_win_run` later
+    pub fn pts_win_at(&self, t_i: f64, t_on: f64) -> f64 {
+        if self.pts_win_run > 0.0 && !trk_start_not_held(t_i, t_on, self.sn) {
+            self.pts_win_run
+        } else {
+            self.pts_win
+        }
+    }
+    /// (TRKPTS) the longer of its two windows (`pts_win` with TRKPTSWINRUN off)
+    pub fn pts_win_max(&self) -> f64 {
+        self.pts_win.max(self.pts_win_run)
     }
 }
 
@@ -596,9 +628,10 @@ pub fn trk_test(fr: &[(usize, f64, f64)], t_on: f64, c: &TrkCfg) -> Option<TrkDe
 /// TRKPTS at the newest frame of `fr` ((frame, time, n_fin) of the segment's solved frames, in order, the newest last;
 /// older frames may be missing): the window is the frames with t > t_i - pts_win, under the conditions of `trk_test`
 /// (after the first `start` seconds from `t_on`, its frames spanning at least 80 % of `pts_win`); the loss when n_fin
-/// is below `pts` in every frame of the window
+/// is below `pts` in every frame of the window. With TRKPTSWINRUN the window is `pts_win_run` at a frame later than
+/// `sn` seconds after `t_on` (`TrkCfg::pts_win_at`)
 pub fn trk_pts_test(fr: &[(usize, f64, f64)], t_on: f64, c: &TrkCfg) -> Option<TrkDecl> {
-    let w = trk_window(fr, t_on, c.pts_win, c.start)?;
+    let w = trk_window(fr, t_on, c.pts_win_at(fr.last()?.1, t_on), c.start)?;
     if w.iter().all(|r| r.2 < c.pts) {
         let mx = w.iter().fold(f64::NEG_INFINITY, |m, r| m.max(r.2));
         Some(TrkDecl { rule: TrkRule::Pts, val: mx, w0: (w[0].0, w[0].1), n: w.len(), low0: (w[0].0, w[0].1) })
@@ -747,6 +780,9 @@ pub struct Traj {
     dropped: usize,
     tail: VecDeque<Entry>,
     anchor: Option<Anchor>,
+    /// (VIAHAND) what a segment lost mid-run by TRKLOST or TRKPTS hands to the starts after it: the frame, the time
+    /// and the state of its last kept pose h (None after any other end of a segment)
+    hand: Option<(usize, f64, Nav)>,
     xf: Option<Yaw>,
 }
 
@@ -783,6 +819,7 @@ impl Traj {
             dropped: 0,
             tail: VecDeque::new(),
             anchor: None,
+            hand: None,
             xf: None,
         }
     }
@@ -1026,8 +1063,13 @@ impl Traj {
     }
 
     /// the current segment `s` ends at its held pose `hf` (time `ht`): the poses after it removed (returns how many),
+    /// (VIAHAND) the last kept pose of a segment lost mid-run by TRKLOST or TRKPTS: frame, time, state
+    pub fn hand(&self) -> Option<(usize, f64, Nav)> {
+        self.hand
+    }
     /// the pose at h the anchor of the next segment's splice
     fn cut(&mut self, s: usize, hf: usize, ht: f64) -> usize {
+        self.hand = None;
         let before = self.tail.len();
         self.tail.retain(|e| e.seg != s || e.fi <= hf);
         let removed = before - self.tail.len();
@@ -1058,6 +1100,9 @@ impl Traj {
             Some((k, at_first)) => {
                 let (hf, ht) = recs[k];
                 let removed = self.cut(s, hf, ht);
+                if d.rule != TrkRule::Bias {
+                    self.hand = self.anchor.as_ref().map(|a| (a.fi, a.t, a.x));
+                }
                 eprintln!(
                     "{}: frame {} (t {}, segment {}): tracking lost mid-run, {} {} over the {} frames from frame {} (t {}){}; last kept frame h {} (t {}; {}); {} poses after it removed; restart {} of at most {} from frame {}",
                     name,
@@ -1522,7 +1567,7 @@ mod tests {
     }
 
     fn trk_cfg() -> TrkCfg {
-        TrkCfg { share: 0.6, min: 20.0, win: 5.0, pts: 0.0, pts_win: 3.0, pts_ok: 0.0, pts_look: 0.0, start: 5.0, sn: 15.0, back: 1.0, k: 50 }
+        TrkCfg { share: 0.6, min: 20.0, win: 5.0, pts: 0.0, pts_win: 3.0, pts_win_run: 0.0, pts_ok: 0.0, pts_look: 0.0, start: 5.0, sn: 15.0, back: 1.0, k: 50 }
     }
 
     #[test]
@@ -1632,6 +1677,47 @@ mod tests {
         assert_eq!(TrkCfg { pts: 10.0, pts_win: 8.0, ..trk_cfg() }.hold(), 10.0);
         assert_eq!(TrkCfg { pts: 10.0, ..trk_cfg() }.tag(), "TRKLOST+TRKPTS");
         assert_eq!(trk_cfg().tag(), "TRKLOST");
+    }
+
+    #[test]
+    fn restart_dead_reckon() {
+        // (VIAHAND) level, not turning, 0.5 m/s2 along x: over the samples of frames 2 ..= 5 (0.4 s) from 1 m/s
+        let g = Inertial::new(9.81);
+        let x = Nav { v: V3::new(1.0, 0.0, 0.0), ..Nav::default() };
+        let pk: Vec<Imu> = (0..10).map(|_| Imu { a: V3::new(0.5, 0.0, 9.81), w: V3::zeros(), dt: 0.01 }).collect();
+        let imu = vec![pk; 6];
+        let y = dead_reckon(&g, &x, &imu, 1, 5);
+        assert!((y.v - V3::new(1.2, 0.0, 0.0)).norm() < 1e-4 && (y.p - V3::new(0.44, 0.0, 0.0)).norm() < 1e-4, "{:?} {:?}", y.v, y.p);
+        assert!(dead_reckon(&g, &x, &imu, 3, 3).v == x.v);
+    }
+
+    #[test]
+    fn restart_trk_pts_window_run() {
+        // TRKPTSWINRUN 8 s: the window of a loss mid-run; a start not held is declared as without it
+        let c = TrkCfg { share: 0.0, pts: 10.0, pts_win_run: 8.0, ..trk_cfg() };
+        let c0 = TrkCfg { pts_win_run: 0.0, ..c };
+        let t_on = 2.0;
+        let upto = |v: &[(usize, f64, f64)], f: usize| -> Vec<(usize, f64, f64)> { v.iter().filter(|r| r.0 <= f).copied().collect() };
+        let first = |v: &[(usize, f64, f64)], c: &TrkCfg| (20..400).find(|&k| trk_pts_test(&upto(v, k), t_on, c).is_some());
+        assert_eq!((c.pts_win_at(17.0, t_on), c.pts_win_at(17.1, t_on), c0.pts_win_at(17.1, t_on)), (3.0, 8.0, 3.0));
+        assert_eq!((c.pts_win_max(), c0.pts_win_max()), (8.0, 3.0));
+        // lost from the start (n_fin 3 throughout): frame 100 with or without it, within TRKSN of the start
+        let fr: Vec<(usize, f64, f64)> = (20..400).map(|f| (f, f as f64 / 10.0, 3.0)).collect();
+        assert_eq!((first(&fr, &c), first(&fr, &c0)), (Some(100), Some(100)));
+        // the fall at frame 130 (11 s after the start): the 3 s window is full at frame 159, 13.9 s after the start
+        let lost_at = |f0: usize, f1: usize| -> Vec<(usize, f64, f64)> { (20..400).map(|f| (f, f as f64 / 10.0, if f < f0 || f >= f1 { 50.0 } else { 2.0 })).collect() };
+        assert_eq!((first(&lost_at(130, 400), &c), first(&lost_at(130, 400), &c0)), (Some(159), Some(159)));
+        // the fall at frame 150: without it declared at frame 179 (15.9 s after the start, a loss mid-run); with it
+        // when the 8 s window is lost, frame 229 (frames 150 ..= 229)
+        assert_eq!((first(&lost_at(150, 400), &c), first(&lost_at(150, 400), &c0)), (Some(229), Some(179)));
+        let d = trk_pts_test(&upto(&lost_at(150, 400), 229), t_on, &c).unwrap();
+        assert_eq!((d.w0.0, d.n, d.val), (150, 80, 2.0));
+        // a low stretch of 5 s mid-run (frames 200 ..= 249) is a loss without it and none with it; one of 8 s is
+        // declared at its last frame
+        assert_eq!((first(&lost_at(200, 250), &c), first(&lost_at(200, 250), &c0)), (None, Some(229)));
+        assert_eq!(first(&lost_at(200, 280), &c), Some(279));
+        // the values kept and the lines held cover the longer window
+        assert_eq!((c.pts_keep(), c0.pts_keep(), c.hold(), c0.hold()), (9.0, 4.0, 10.0, 5.0));
     }
 
     #[test]

@@ -4,9 +4,22 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "srif-track: corner tracks for the estimator (klt_frontend.py, lamaria_merge.py, init_att.py without OpenCV)
-  srif-track klt <mav0 dir> <out.txt> --aria|--tumvi [--stereo] [--cam cam0] [--cam2 <dir>] --t0 <s> [--dur <s>]
+  srif-track klt <mav0 dir> <out.txt> --aria|--tumvi|--euroc [--stereo] [--cam cam0] [--cam2 <dir>] --t0 <s> [--dur <s>]
         [--zero-bg] [--maxr <px>] [--mindist 30] [--nfeat 100] [--step 2] [--angular <px>] [--anchor <px>] [--fb 1]
+        [--xepi 1.5] (--tumvi --stereo: largest distance, px, of a cross-camera match from its epipolar line)
+        [--xcal <n>] (--tumvi --stereo: before the tracking, the second camera's rotation against the first refined
+                      from the cross-camera matches of n images spread over the recording)
+        [--xcal-live] (--tumvi --stereo: the same fit from the cross-camera matches seen so far, nothing later, for
+                      the gate only: the tracks file keeps the extrinsics as calibrated)
+        [--mask <png>[,<png>]] (--tumvi: masks of the tracked and the second camera, 0 = the vehicle: no corners there;
+                      a .txt file: the list of `mask --live`, each mask from its time on)
         one camera, the options of klt_frontend.py (t0 < 0: the quietest second among the first -t0 seconds)
+  srif-track mask <mav0> <out.png> [--cam cam0] [--n 300] [--grow 10]
+        the parts of the vehicle that the camera sees (static edges of n images spread over the recording, grown
+        by --grow px, and what they cut off from the middle of the image): an 8-bit mask, 255 usable, 0 vehicle
+  srif-track mask <mav0> <out.txt> --live [--cam cam0] [--every 5] [--grow 10] [--dur <s>]
+        the masks as they are known while the recording runs (every 5th image in time order; a mask after 30, 45,
+        68, ... images with motion): <out>_<nnn>.png and the list <out.txt> of lines <time> <file>, a mask from its time on
   srif-track lamaria <raw dir> <out prefix> <t0> [tracker options] [--no-initatt]
         tools/lamaria_track.sh: both cameras in one pass (--aria --stereo --zero-bg --maxr 300 --mindist 22
         --angular 2.5 --anchor 3), merged, initial attitude recomputed: <prefix>c0.txt, c1.txt, 2.txt, 2ns.txt, *.klt.log
@@ -25,9 +38,9 @@ struct Args {
     opt: HashMap<String, String>,
 }
 
-const FLAGS: [&str; 9] = ["--stereo", "--tumvi", "--aria", "--zero-bg", "--noshared", "--no-initatt", "--overwrite", "--help", "--gpu"];
-const VALUED: [&str; 18] = [
-    "--seed", "--step", "--nfeat", "--mindist", "--t0", "--dur", "--maxr", "--angular", "--fb", "--anchor", "--cam", "--cam2", "--threads", "--before", "--after", "--log",
+const FLAGS: [&str; 12] = ["--stereo", "--tumvi", "--aria", "--euroc", "--zero-bg", "--noshared", "--no-initatt", "--overwrite", "--help", "--gpu", "--xcal-live", "--live"];
+const VALUED: [&str; 24] = [
+    "--every", "--mask", "--n", "--grow", "--xcal", "--xepi", "--seed", "--step", "--nfeat", "--mindist", "--t0", "--dur", "--maxr", "--angular", "--fb", "--anchor", "--cam", "--cam2", "--threads", "--before", "--after", "--log",
     "--timing", "--vrs",
 ];
 
@@ -99,6 +112,16 @@ impl Args {
         if let Some(v) = self.f("--anchor")? {
             o.anchor = v;
         }
+        if let Some(v) = self.opt.get("--mask") {
+            let mut it = v.split(',');
+            o.mask = [it.next().filter(|p| !p.is_empty()).map(PathBuf::from), it.next().filter(|p| !p.is_empty()).map(PathBuf::from)];
+        }
+        if let Some(v) = self.u("--xcal")? {
+            o.xcal = v as usize;
+        }
+        if let Some(v) = self.f("--xepi")? {
+            o.xepi = v;
+        }
         if let Some(v) = self.u("--seed")? {
             o.seed = v as u64;
         }
@@ -111,8 +134,10 @@ impl Args {
         o.stereo |= self.has("--stereo");
         o.tumvi |= self.has("--tumvi");
         o.aria |= self.has("--aria");
+        o.euroc |= self.has("--euroc");
         o.zero_bg |= self.has("--zero-bg");
         o.gpu |= self.has("--gpu");
+        o.xlive |= self.has("--xcal-live");
         Ok(())
     }
 }
@@ -170,6 +195,22 @@ fn main_r() -> Result<(), String> {
             }
             eprint!("{}", gs);
             eprintln!("{} images in {:.1} s: {:.2} ms per image ({} threads); {}", n, sec, 1e3 * sec / n.max(1) as f64, threads, phases(&tr, tl, n));
+        }
+        "mask" => {
+            if a.pos.len() != 2 {
+                return Err(USAGE.into());
+            }
+            let cam = a.opt.get("--cam").cloned().unwrap_or_else(|| "cam0".to_string());
+            let out = PathBuf::from(&a.pos[1]);
+            guard(&out, ow)?;
+            if a.has("--live") {
+                let dur = a.f("--dur")?.unwrap_or(1e9);
+                println!("{}", srif_track::mask::make_live(Path::new(&a.pos[0]), &cam, a.u("--every")?.unwrap_or(5), a.u("--grow")?.unwrap_or(10), dur, &out)?);
+            } else {
+                let (m, line) = srif_track::mask::make(Path::new(&a.pos[0]), &cam, a.u("--n")?.unwrap_or(300), a.u("--grow")?.unwrap_or(10))?;
+                srif_track::mask::save(&m, &out)?;
+                println!("{}", line);
+            }
         }
         "lamaria" => {
             if a.pos.len() != 3 {

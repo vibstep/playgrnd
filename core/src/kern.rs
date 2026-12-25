@@ -158,17 +158,42 @@ pub struct QrWs {
 /// to all n columns: the same reflections as `tri_qr_in_place`, a panel of columns at a time, the columns behind the
 /// panel updated with matrix products. Below the diagonal the factored columns are set to zero.
 pub fn qr_blocked(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws: &mut QrWs) {
-    qr_blocked_impl(a, lda, m, n, nf, ws, false)
+    qr_blocked_impl(a, lda, m, n, nf, ws, false, None)
 }
 /// The same; the columns behind a panel are updated in four fixed parts, in parallel, when there are enough of them.
 pub fn qr_blocked_par(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws: &mut QrWs) {
-    qr_blocked_impl(a, lda, m, n, nf, ws, true)
+    qr_blocked_impl(a, lda, m, n, nf, ws, true, None)
 }
-fn qr_blocked_impl(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws: &mut QrWs, par: bool) {
+/// The block of the inner dimension of a product of `matrixmultiply` (its `D_KC` and `S_KC`; the crate's version is
+/// pinned by Cargo.lock): an entry of a product is, block after block of that many terms from the first one, a chain
+/// of fused multiply-adds over the terms of the block, the blocks added one after the other.
+const GEMM_KC: usize = 256;
+
+/// A hint for `qr_blocked_rows`: for the panel of the columns j0..j1 it lists ranges of rows `[r0, r1)` (increasing,
+/// disjoint) outside of which the reflectors of the panel are zero.
+pub type PanelRows<'a> = &'a (dyn Fn(usize, usize, &mut Vec<(usize, usize)>) + Sync);
+
+/// `qr_blocked` (`par` false) or `qr_blocked_par` (`par` true) for a matrix with rows that are zero under a panel
+/// (rows stacked under a triangular block, stacked triangles, a triangular block with a few columns moved to the
+/// front): the same numbers, bit for bit, at the cost of the rows that are not zero. The reflectors of a panel are
+/// zero in such rows, so the update of the columns behind the panel, A2 := A2 - V T' (V' A2), leaves those rows of
+/// A2 as they are, and their terms in V' A2 are products with zero. With the ranges of `rows` the products are made
+/// on the other rows only: V' A2 block by block of `GEMM_KC` rows as `gemm` cuts it (within a block from the first to
+/// the last row of the ranges: a chain of fused multiply-adds does not change with a term that is zero, a block
+/// without rows adds nothing), the update of A2 range by range (an entry of that product does not depend on the
+/// rows computed with it). The hint is checked against the reflectors of every panel: where one is not zero outside
+/// the ranges, that panel is updated on all its rows. So a wrong hint costs time, never the result.
+#[allow(clippy::too_many_arguments)]
+pub fn qr_blocked_rows(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws: &mut QrWs, par: bool, rows: PanelRows) {
+    qr_blocked_impl(a, lda, m, n, nf, ws, par, Some(rows))
+}
+#[allow(clippy::too_many_arguments)]
+fn qr_blocked_impl(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws: &mut QrWs, par: bool, rows: Option<PanelRows>) {
     const NB: usize = 16;
     let nf = nf.min(m).min(n);
     let mut t = [0.0 as Real; NB * NB];
     let mut tau = [0.0 as Real; NB];
+    let mut rg: Vec<(usize, usize)> = Vec::new();
     let mut j0 = 0;
     while j0 < nf {
         let nb = NB.min(nf - j0);
@@ -227,12 +252,63 @@ fn qr_blocked_impl(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws
                 }
                 t[i * NB + i] = tau[i];
             }
+            // (`qr_blocked_rows`) the ranges of rows of this panel, from its first row; none: all its rows
+            rg.clear();
+            if let Some(f) = rows {
+                f(j0, j1, &mut rg);
+                for r in rg.iter_mut() {
+                    let r1 = r.1.min(m).max(j0) - j0;
+                    *r = (r.0.max(j0).min(m) - j0, r1);
+                }
+                rg.retain(|r| r.0 < r.1);
+                // (increasing and disjoint, and the reflectors zero outside them; else all the rows)
+                let mut ok = !rg.is_empty() && rg.windows(2).all(|x| x[0].1 <= x[1].0);
+                if ok {
+                    let mut g0 = 0;
+                    for q in 0..=rg.len() {
+                        let g1 = if q < rg.len() { rg[q].0 } else { mr };
+                        if g0 < g1 {
+                            for i in 0..nb {
+                                ok = ok && ws.v[i * mr + g0..i * mr + g1].iter().all(|x| *x == 0.0);
+                            }
+                        }
+                        if q < rg.len() {
+                            g0 = rg[q].1;
+                        }
+                    }
+                }
+                if !ok || (rg.len() == 1 && rg[0] == (0, mr)) {
+                    rg.clear();
+                }
+            }
+            let rgr: &[(usize, usize)] = &rg;
             // A2 := (I - V T' V') A2, on the columns `a2` (nc of them) with the scratch `w`
             let (v, tt): (&[Real], &[Real; NB * NB]) = (&ws.v, &t);
             let update = |a2: &mut [Real], nc: usize, w: &mut Vec<Real>| {
                 w.clear();
                 w.resize(nb * nc, 0.0);
-                gemm_tn(nb, mr, nc, 1.0, v, mr, a2, lda, 0.0, w, nb);
+                if rgr.is_empty() {
+                    gemm_tn(nb, mr, nc, 1.0, v, mr, a2, lda, 0.0, w, nb);
+                } else {
+                    let mut first = true;
+                    let mut b0 = 0;
+                    while b0 < mr {
+                        let b1 = (b0 + GEMM_KC).min(mr);
+                        let (mut lo, mut hi) = (usize::MAX, 0usize);
+                        for &(r0, r1) in rgr {
+                            let (x0, x1) = (r0.max(b0), r1.min(b1));
+                            if x0 < x1 {
+                                lo = lo.min(x0);
+                                hi = hi.max(x1);
+                            }
+                        }
+                        if lo < hi {
+                            gemm_tn(nb, hi - lo, nc, 1.0, &v[lo..], mr, &a2[lo..], lda, if first { 0.0 } else { 1.0 }, w, nb);
+                            first = false;
+                        }
+                        b0 = b1;
+                    }
+                }
                 for j in 0..nc {
                     let wj = &mut w[j * nb..(j + 1) * nb];
                     for r in (0..nb).rev() {
@@ -243,7 +319,13 @@ fn qr_blocked_impl(a: &mut [Real], lda: usize, m: usize, n: usize, nf: usize, ws
                         wj[r] = s;
                     }
                 }
-                gemm(mr, nb, nc, -1.0, v, mr, w, nb, 1.0, a2, lda);
+                if rgr.is_empty() {
+                    gemm(mr, nb, nc, -1.0, v, mr, w, nb, 1.0, a2, lda);
+                } else {
+                    for &(r0, r1) in rgr {
+                        gemm(r1 - r0, nb, nc, -1.0, &v[r0..], mr, w, nb, 1.0, &mut a2[r0..], lda);
+                    }
+                }
             };
             let a2 = &mut a[j1 * lda + j0..];
             if par && n2 >= 48 && mr * n2 >= 1 << 14 {
@@ -379,6 +461,89 @@ mod tests {
                     assert_eq!(a[(i, j)], 0.0);
                 }
             }
+        }
+    }
+    /// `qr_blocked_rows` gives the bits of `qr_blocked_par` / `qr_blocked`: rows under a triangle, stacked triangles,
+    /// a triangle with columns moved to the front, a wrong hint, and no structure at all
+    #[test]
+    fn blocked_qr_with_row_ranges_same_bits() {
+        let same = |a: &M, b: &M| a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits());
+        for &(k, np) in &[(150usize, 400usize), (333, 700), (120, 100), (300, 130)] {
+            let top = blk(&tri_qr(&rnd(k + 3, k + 1, (k * np) as u64)), 0, 0, k, k + 1);
+            // (1) dense rows under the triangle
+            let mut s = M::zeros(k + np, k + 1);
+            set_blk(&mut s, 0, 0, &top);
+            set_blk(&mut s, k, 0, &rnd(np, k + 1, 3));
+            let ms = k + np;
+            let hint = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| {
+                if j1 >= k {
+                    out.push((j0, ms));
+                } else {
+                    out.push((j0, j1));
+                    out.push((k, ms));
+                }
+            };
+            for par in [false, true] {
+                let (mut a, mut b) = (s.clone(), s.clone());
+                if par {
+                    qr_blocked_par(a.as_mut_slice(), ms, ms, k + 1, k, &mut QrWs::default());
+                } else {
+                    qr_blocked(a.as_mut_slice(), ms, ms, k + 1, k, &mut QrWs::default());
+                }
+                qr_blocked_rows(b.as_mut_slice(), ms, ms, k + 1, k, &mut QrWs::default(), par, &hint);
+                assert!(same(&a, &b), "rows under a triangle {} {} {}", k, np, par);
+            }
+            // (2) three triangles
+            let mut s = M::zeros(3 * k, k + 1);
+            set_blk(&mut s, 0, 0, &top);
+            for i in 1..3 {
+                let t = blk(&tri_qr(&rnd(k + 9, k + 1, 50 + i as u64)), 0, 0, k, k + 1);
+                set_blk(&mut s, i * k, 0, &t);
+            }
+            let hint = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| {
+                if j1 >= k {
+                    out.push((j0, 3 * k));
+                } else {
+                    out.push((j0, j1));
+                    out.push((k, k + j1));
+                    out.push((2 * k, 2 * k + j1));
+                }
+            };
+            let (mut a, mut b) = (s.clone(), s.clone());
+            qr_blocked_par(a.as_mut_slice(), 3 * k, 3 * k, k + 1, k, &mut QrWs::default());
+            qr_blocked_rows(b.as_mut_slice(), 3 * k, 3 * k, k + 1, k, &mut QrWs::default(), true, &hint);
+            assert!(same(&a, &b), "stacked triangles {}", k);
+            // (3) columns e0..e0+9 of the triangle moved to the front
+            let e0 = k / 2;
+            let mut s = M::zeros(k, k + 1);
+            for t in 0..9 {
+                set_blk_from(&mut s, 0, t, &top, 0, e0 + t, k, 1);
+            }
+            let mut c = 9;
+            for o in (0..k).filter(|o| !(e0..e0 + 9).contains(o)) {
+                set_blk_from(&mut s, 0, c, &top, 0, o, k, 1);
+                c += 1;
+            }
+            set_blk_from(&mut s, 0, k, &top, 0, k, k, 1);
+            let hint = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| out.push((j0, j1.max(e0 + 9).min(k)));
+            let (mut a, mut b) = (s.clone(), s.clone());
+            qr_blocked_par(a.as_mut_slice(), k, k, k + 1, k, &mut QrWs::default());
+            qr_blocked_rows(b.as_mut_slice(), k, k, k + 1, k, &mut QrWs::default(), true, &hint);
+            assert!(same(&a, &b), "columns to the front {}", k);
+            // (4) a hint that is wrong (the rows it leaves out are not zero), and a dense matrix with the first hint
+            let wrong = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| out.push((j0, j1.max(e0).min(k)));
+            let mut b = s.clone();
+            qr_blocked_rows(b.as_mut_slice(), k, k, k + 1, k, &mut QrWs::default(), true, &wrong);
+            assert!(same(&a, &b), "wrong hint {}", k);
+            let d = rnd(k + np, k + 1, 91);
+            let (mut a, mut b) = (d.clone(), d.clone());
+            qr_blocked_par(a.as_mut_slice(), ms, ms, k + 1, k, &mut QrWs::default());
+            let hint = move |j0: usize, j1: usize, out: &mut Vec<(usize, usize)>| {
+                out.push((j0, j1.min(k)));
+                out.push((k, ms));
+            };
+            qr_blocked_rows(b.as_mut_slice(), ms, ms, k + 1, k, &mut QrWs::default(), true, &hint);
+            assert!(same(&a, &b), "dense with a hint {} {}", k, np);
         }
     }
     #[test]

@@ -29,6 +29,20 @@ fn main() {
         Ok(None) => {}
         Err(c) => std::process::exit(c),
     }
+    // CPUS=<list>: the logical processors of the estimator's threads (set before any thread is made, so every one
+    // takes it; the tracker's threads then take theirs, LIVESIFTCPUS). Scheduling only: no number depends on it.
+    if let Some(v) = env_str("CPUS") {
+        match srif::livesift::cpu_list(&v) {
+            Ok(c) => {
+                srif::livesift::sched_self(&c, 0);
+                eprintln!("CPUS: the estimator's threads on the logical processors {:?}", c);
+            }
+            Err(m) => {
+                eprintln!("CPUS (as LIVESIFTCPUS): {}", m);
+                std::process::exit(1);
+            }
+        }
+    }
     // the parallel loops use as many threads as the OpenMP ones of brk.cpp would
     if let Some(v) = env_str("OMP_NUM_THREADS") {
         let n = atoi(&v);
@@ -89,6 +103,10 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     if mode == "bridge" {
         return srif::bridge::main(&args);
     }
+    // (evalmodel.rs) the filter's cost terms evaluated offline on a stored trajectory and calibration path
+    if mode == "evalmodel" {
+        return srif::evalmodel::main(&args);
+    }
     // (restart.rs) the rule BAJUMP (a jump of the accelerometer bias) applied to a trajectory file
     if mode == "bajump" {
         return srif::restart::bajump_main(&args);
@@ -107,6 +125,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     let stamp: Vec<f64>;
     let all_obs: Vec<Vec<Ob>>;
     let last_fr: Vec<i32>;
+    let mut hold_ok: Vec<bool> = Vec::new();
+    let mut place_in: (Vec<Vec<srif::place::KRow>>, Vec<Vec<i32>>) = (Vec::new(), Vec::new());
+    let mut place_ids: Vec<i32> = Vec::new();
     let (stamp_s, stamp_f): (Vec<i64>, Vec<f64>);
     let mut sim_raw = Vec::new();
     let mut sim_truth: Option<srif::calx::CalVals> = None;
@@ -155,6 +176,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         stamp = r.stamp;
         all_obs = r.all_obs;
         last_fr = r.last_fr;
+        hold_ok = r.hold_ok;
+        place_in = (r.k_rows, r.drops);
+        place_ids = r.file_id;
         stamp_s = r.stamp_s;
         stamp_f = r.stamp_f;
         // the trajectory file: made again at every restart of the first segment (what it held is dropped); the
@@ -174,9 +198,31 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     let _ = srif::gpu::on();
     let mut e = Brk::new(&d, cfg, g_in);
     e.last_fr = last_fr;
+    // (HOLD, hold.rs) nothing of the file's future: the last frame of each track is the newest one seen so far
+    // (PLACE, place.rs) the same, and the place frames of the tracks file
+    e.place = srif::place::Place::setup(hold_ok.clone(), place_in.0, place_in.1);
+    e.place.file_id = place_ids;
+    e.hold = srif::hold::Hold::setup(hold_ok);
+    e.causal = e.hold.on || e.place.on;
+    if e.causal {
+        if cfg.eager {
+            eprintln!("HOLD, PLACE: EAGER needs to know where a track ends; not with HOLD or PLACE");
+            return 1;
+        }
+        for x in e.last_fr.iter_mut() {
+            *x = -1;
+        }
+    }
     if cfg.log_rho && cfg.lift {
         eprintln!("LOGRHO is for non-lifted points");
         return 1;
+    }
+    // (LIVESIFT, livesift.rs) the SIFT tracker beside the filter: its identifiers are reserved after the reader's
+    // (before the front end takes its first one)
+    if mode == "real" {
+        if let Err(c) = srif::livesift::setup(&mut e, stamp.len()) {
+            return c;
+        }
     }
     // (PHW2GATE, GATE2, SIG2) the gates and the weights by the age of the point
     if cfg.w2_gate && !(env("PHW2", 0.0) > 0.0) {
@@ -191,14 +237,37 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         eprintln!("SIG2, GATE2: positive (0: off)");
         return 1;
     }
-    // (STRIKEYOUNG, STRIKEHEAL, SIGSTRIKE) the strikes of the newest-frame gate
-    if cfg.strike_young < 0 || cfg.strike_heal < 0 || cfg.sig_strike < 0.0 {
-        eprintln!("STRIKEYOUNG, STRIKEHEAL, SIGSTRIKE: positive (0: off)");
+    // (STRIKEYOUNG, STRIKEHEAL, STRIKELEAK, SIGSTRIKE) the strikes of the newest-frame gate
+    if cfg.strike_young < 0 || cfg.strike_heal < 0 || cfg.strike_leak < 0 || cfg.sig_strike < 0.0 {
+        eprintln!("STRIKEYOUNG, STRIKEHEAL, STRIKELEAK, SIGSTRIKE: positive (0: off)");
         return 1;
     }
-    if (cfg.strike_young > 0 || cfg.strike_heal > 0 || cfg.sig_strike > 0.0) && cfg.gate_mode != 1 {
-        eprintln!("STRIKEYOUNG, STRIKEHEAL, SIGSTRIKE: only with GATEMODE=1 (the strikes of the newest-frame gate)");
+    if (cfg.strike_young > 0 || cfg.strike_heal > 0 || cfg.strike_leak > 0 || cfg.sig_strike > 0.0) && cfg.gate_mode != 1 {
+        eprintln!("STRIKEYOUNG, STRIKEHEAL, STRIKELEAK, SIGSTRIKE: only with GATEMODE=1 (the strikes of the newest-frame gate)");
         return 1;
+    }
+    if cfg.strike_leak > 0 && cfg.strike_heal > 0 {
+        eprintln!("STRIKELEAK: not with STRIKEHEAL");
+        return 1;
+    }
+    // (GATEAUXTE) the exposure condition of GATEAUX
+    if cfg.gate_aux_te < 0.0 {
+        eprintln!("GATEAUXTE: positive (ms; 0: off)");
+        return 1;
+    }
+    if cfg.gate_aux_te > 0.0 && !cfg.gate_aux {
+        eprintln!("GATEAUXTE: only with GATEAUX (it limits GATEAUX to the images exposed longer than GATEAUXTE)");
+        return 1;
+    }
+    // (GATETAPER) the gate as a weight: needs the newest-frame gate and a zone above the Huber threshold
+    if cfg.gate_taper != 0.0 {
+        let ok = cfg.gate_taper > 0.0 && cfg.gate_taper < 1.0 && cfg.gate_mode == 1 && cfg.gate > 0.0 && cfg.huber > 0.0 && cfg.gate * (1.0 - cfg.gate_taper) >= cfg.huber;
+        let free = cfg.gate2 == 0.0 && cfg.strike_young == 0 && cfg.strike_heal == 0 && cfg.strike_leak == 0 && cfg.sig_strike == 0.0 && cfg.init_gate == 0.0;
+        if !ok || !free {
+            eprintln!("GATETAPER: between 0 and 1, with GATEMODE=1, GATE and HUBER, GATE (1 - GATETAPER) at or above HUBER; not with GATE2, STRIKEYOUNG, STRIKEHEAL, STRIKELEAK, SIGSTRIKE, INITGATE");
+            return 1;
+        }
+        eprintln!("GATETAPER {}: the gate is a weight falling from 1 at the residual {} to 0 at {} (rows of the judged frames at every linearization and at their ingestion; a row at zero leaves alone; strikes by amounts; the solve of a frame always repeated once)", cfg.gate_taper, cfg.gate * (1.0 - cfg.gate_taper), cfg.gate * (1.0 + cfg.gate_taper));
     }
     if cfg.sig_strike > 0.0 && srif::gpu::on() {
         eprintln!("SIGSTRIKE: not with GPU=1 (as SIG2)");
@@ -220,8 +289,14 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         if cfg.strike_heal > 0 {
             eprintln!("STRIKEHEAL: a point judged and kept by the newest-frame gate in {} consecutive frames in which it is judged has its strike count set back to 0", cfg.strike_heal);
         }
+        if cfg.strike_leak > 0 {
+            eprintln!("STRIKELEAK: a point judged and kept by the newest-frame gate in {} consecutive frames in which it is judged has its strike count lowered by one (the run then starts again)", cfg.strike_leak);
+        }
         if cfg.sig_strike > 0.0 {
             eprintln!("SIGSTRIKE: an observation of a photometric point with a strike when it is made has its sigma multiplied by {} (its weight divided)", g6(cfg.sig_strike));
+        }
+        if cfg.gate_aux_te > 0.0 {
+            eprintln!("GATEAUXTE {} ms: GATEAUX only for a failed row of an auxiliary camera from an image exposed longer than that (or of unknown exposure); at or under it the point is gated as without GATEAUX", g6(1e3 * cfg.gate_aux_te));
         }
     }
     if mode == "sim" && cfg.scale_diag {
@@ -253,6 +328,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         return c;
     }
     // (MR=1) matcher rigs, the reduced oracle's match file
+    if let Err(c) = e.place_check() {
+        return c;
+    }
     if let Err(c) = e.mr_setup() {
         return c;
     }
@@ -280,6 +358,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     // ---- hook of the photometric front end (OBSLOG: continued from what the restarts that kept a segment left)
     e.ph.obs_base = c.obs_keep;
     if mode == "real" && !photo::photo_setup(&mut e, &stamp) {
+        return 1;
+    }
+    if !srif::livesift::check(&e) {
         return 1;
     }
     // (PLS, pls.rs) the parasitic-light row time: exposures, gyroscope rates at the frames
@@ -335,13 +416,56 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         let end_next = (start + cfg.via_base + la).min(t_frames - 1);
         e.via_final = start + cfg.via_base + la >= t_frames || stamp[end_next] - stamp[c.origin] > f64::from(cfg.via_t) + 1e-3;
     }
+    // (VIAHAND=s, off by default) after a loss of tracking mid-run the lost segment hands its last kept state to the
+    // starts of the next s seconds: dead-reckoned to this start's first frame it gives the body velocity with a
+    // standard deviation that grows with the time since (VIAHANDV0, VIAHANDA); when that says faster than a person
+    // walks (|v| - 2 sd above VIAVMAX) the start uses it (start.rs `Hand`) and the safety net allows that speed
+    let hand_t = f64::from(env("VIAHAND", 0.0));
+    if hand_t > 0.0 && attempt == 0 {
+        eprintln!(
+            "VIAHAND: for {} s after a loss of tracking mid-run (TRKLOST, TRKPTS) the lost segment's last kept state, dead-reckoned to a start's first frame, gives the body velocity with sd sqrt({}^2 + ({} x seconds since)^2) m/s (VIAHANDV0, VIAHANDA); when |v| - 2 sd exceeds VIAVMAX {} m/s (faster than a person walks) that start is never at rest, takes candidates up to |v| + 2 sd fast and within 3 sd + {} |v| of it (VIAHANDREL), takes it at the end of the grace time, and VIASN's speed limit is raised by |v| + 2 sd",
+            g6(hand_t),
+            g6(env("VIAHANDV0", 0.3)),
+            g6(env("VIAHANDA", 0.03)),
+            g6(env("VIAVMAX", 3.0)),
+            g6(env("VIAHANDREL", 0.2))
+        );
+    }
+    if hand_t > 0.0 && cfg.via > 0 && t_frames > 0 {
+        if let Some((hf, ht, xh)) = c.traj.hand() {
+            let dt = stamp[start] - ht;
+            if start > hf && dt <= hand_t {
+                let x = srif::restart::dead_reckon(&e.w.g, &xh, &d.imu, hf, start);
+                let vb = x.r.transpose() * x.v;
+                let sa = env("VIAHANDA", 0.03) * (dt as Real);
+                let sd = (env("VIAHANDV0", 0.3).powi(2) + sa * sa).sqrt();
+                let fast = vb.norm() - 2.0 * sd > env("VIAVMAX", 3.0);
+                eprintln!(
+                    "VIAHAND: start at frame {} (t {}), {} s after the last kept pose (frame {}): dead-reckoned body velocity {} {} {} (|v| {} m/s, sd {} m/s): {}",
+                    start,
+                    g(stamp[start], 12),
+                    g6(dt),
+                    hf,
+                    g6(vb[0]),
+                    g6(vb[1]),
+                    g6(vb[2]),
+                    g6(vb.norm()),
+                    g6(sd),
+                    if fast { "faster than a person walks, handed to the start" } else { "not faster than a person walks, the start as without it" }
+                );
+                if fast && vb.norm().is_finite() {
+                    e.via_hand = Some(srif::start::Hand { vb, sd });
+                }
+            }
+        }
+    }
     if attempt > 0 || start > 0 {
         eprintln!("START: attempt {} from frame {} (t {})", attempt, start, g(stamp[start], 12));
     }
     // (VIASN) the safety net (off by default): seconds after the filter's start, speed, restarts allowed in a
     // segment (0: no limit), restarts made (Carry), time of the filter's start
     let sn_t = f64::from(env("VIASN", 0.0));
-    let sn_v = env("VIASNV", 4.0);
+    let sn_v = env("VIASNV", 4.0) + e.via_hand.map_or(0.0, |h| h.vb.norm() + 2.0 * h.sd);
     let sn_k = env("VIASNK", 0.0) as i32;
     let sn_n = c.sn_n;
     let mut sn_on: Option<f64> = None;
@@ -375,7 +499,7 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     }
     if let (Some(tc), 0, true) = (trk, attempt, trk.map_or(false, |tc| tc.pts_on())) {
         eprintln!(
-            "TRKPTS: tracking lost when n_fin < {} at every solved frame of the last {} s (TRKPTSWIN) (n_fin: the points kept in the newest frame, at least HLAGE frames old, with an inverse distance of at least HLRHO, the health log's column 31); the window after the first {} s (TRKSTART) from the frame the filter started at; within {} s (TRKSN) of it the start is discarded (limit VIASNK {}), later the segment ends {} s (TRKBACK) before the first frame of the low stretch (from the window's first frame back while n_fin < {} (TRKPTSOK), at most {} s (TRKPTSLOOK)) and the run restarts from the frame of the declaration (limit DIVK {}, shared with DIVV); tested after VIASN, DIVV{}",
+            "TRKPTS: tracking lost when n_fin < {} at every solved frame of the last {} s (TRKPTSWIN) (n_fin: the points kept in the newest frame, at least HLAGE frames old, with an inverse distance of at least HLRHO, the health log's column 31); the window after the first {} s (TRKSTART) from the frame the filter started at; within {} s (TRKSN) of it the start is discarded (limit VIASNK {}), later the segment ends {} s (TRKBACK) before the first frame of the low stretch (from the window's first frame back while n_fin < {} (TRKPTSOK), at most {} s (TRKPTSLOOK)) and the run restarts from the frame of the declaration (limit DIVK {}, shared with DIVV); tested after VIASN, DIVV{}{}",
             g6(tc.pts),
             g6(tc.pts_win),
             g6(tc.start),
@@ -385,7 +509,8 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
             g6(tc.pts_ok),
             g6(tc.pts_look),
             tc.k,
-            if tc.share_on() { " and TRKLOST" } else { "" }
+            if tc.share_on() { " and TRKLOST" } else { "" },
+            if tc.pts_win_run > 0.0 { format!("; TRKPTSWINRUN {} s: at a frame later than TRKSN after the filter's start (a loss mid-run) the window is the last {} s instead of TRKPTSWIN", g6(tc.pts_win_run), g6(tc.pts_win_run)) } else { String::new() }
         );
     }
     // (BAJUMP, restart.rs) a jump of the accelerometer bias: the time of the frame the filter started at in this
@@ -418,11 +543,25 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     let mut stopped: Option<usize> = None;
     for i in start..t_frames {
         let t0 = Instant::now();
+        let _tmpre = srif::prof::Tic::new("m:pre");
         if cal_impose {
             CalSet::apply(&mut e, &d, &cal_set.at(stamp[i]), false);
         }
-        e.want_cal_cov = calx_on && (i % cal_cov_n == 0 || i + 1 == t_frames);
+        e.want_cal_cov = (calx_on || env("VERGCOV", 0.0) > 0.0) && (i % cal_cov_n == 0 || i + 1 == t_frames);
+        if e.causal {
+            for o in &all_obs[i] {
+                // (a track cut by a label map stays cut: `last_fr` is its cut frame, photo/sem.rs)
+                if e.dead.contains(&o.id) {
+                    continue;
+                }
+                if o.id >= 0 && (o.id as usize) < e.last_fr.len() {
+                    e.last_fr[o.id as usize] = i as i32;
+                }
+            }
+        }
+        drop(_tmpre);
         e.add_frame(i as i32, stamp[i], &d.imu[i], &all_obs[i]);
+        let _tmmid = srif::prof::Tic::new("m:mid");
         if e.via_state != 0 && srif::healthlog::on() {
             // (HEALTHLOG) the line of a solved frame; its state after the solve is the next frame's starting point
             let x = e.w.fr.back().unwrap().x;
@@ -444,6 +583,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
             if c.traj.seg() == 0 {
                 c.traj.start_rebase += 1;
             }
+            if srif::viz::on() {
+                srif::viz::restart(i, "VIA", &c.traj);
+            }
             return RESTART_CODE + next as i32;
         }
         if sn_t > 0.0 && e.via_state != 0 && i > start {
@@ -461,6 +603,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                 let lim = if sn_k > 0 { format!("of at most {}", sn_k) } else { "of the segment; no limit".to_string() };
                 eprintln!("VIASN: |v| {} m/s at frame {} ({} s after the filter started): implausible, starting again from frame {} (restart {} {})", g6(v), i, g6(stamp[i] - t_on), i, sn_n + 1, lim);
                 srif::healthlog::restart(i, "VIASN");
+                if srif::viz::on() {
+                    srif::viz::restart(i, "VIASN", &c.traj);
+                }
                 return RESTART_CODE + i as i32;
             }
         }
@@ -484,6 +629,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                     c.origin = usize::MAX;
                     c.sn_n = 0;
                     srif::healthlog::restart(i, "DIVV");
+                    if srif::viz::on() {
+                        srif::viz::restart(i, "DIVV", &c.traj);
+                    }
                     return RESTART_CODE + i as i32;
                 } else if !c.traj.spent_logged && i + 1 < t_frames {
                     c.traj.spent_logged = true;
@@ -545,6 +693,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                             lim
                         );
                         srif::healthlog::restart(i, name);
+                        if srif::viz::on() {
+                            srif::viz::restart(i, name, &c.traj);
+                        }
                         return RESTART_CODE + i as i32;
                     } else if !trk_spent {
                         trk_spent = true;
@@ -568,6 +719,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                     c.origin = usize::MAX;
                     c.sn_n = 0;
                     srif::healthlog::restart(i, name);
+                    if srif::viz::on() {
+                        srif::viz::restart(i, name, &c.traj);
+                    }
                     return RESTART_CODE + i as i32;
                 } else if !c.traj.spent_logged {
                     c.traj.spent_logged = true;
@@ -580,15 +734,23 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                 *s = e.cal_cov[(a, a)].max(0.0).sqrt();
             }
         }
+        drop(_tmmid);
         // ---- hook of the photometric front end
         {
             let _t = srif::prof::Tic::new("m:after");
             photo::photo_after(&mut e);
         }
+        let _tmstat = srif::prof::Tic::new("m:stat");
         // (PLSLOG, diagnostic)
         e.pls_log_frame();
         // (timing.rs) statistics
         e.rs_count();
+        drop(_tmstat);
+        if srif::viz::on() {
+            // (VIZREC) the frame as the viewer shows it: after the solve, before the slide removes anything
+            let _t = srif::prof::Tic::new("m:viz");
+            srif::viz::frame_begin(&e, i, stamp[i]);
+        }
         let x = e.w.fr.back().unwrap().x;
         let (nobs, npts) = (e.w.fr.back().unwrap().obs.len(), e.pt.len());
         let cov = e.cov_new.clone();
@@ -661,6 +823,10 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                 c.traj.emit(line, &d.imu, &e.w.g);
             }
         }
+        if srif::viz::on() {
+            // (VIZREC) the frame's message leaves: with its times and the segment its trajectory line went to
+            srif::viz::frame_end(t_solve, t_slide, t_all, &c.traj);
+        }
         if let (Some(bc), true) = (c.traj.baj, e.via_state != 0) {
             // (BAJUMP) a jump of the accelerometer bias, tested at the lines this frame gave the trajectory (after the
             // frame was solved and its line made, after the rules above): the segment ends BAJBACK seconds before the
@@ -678,6 +844,9 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
                     c.origin = usize::MAX;
                     c.sn_n = 0;
                     srif::healthlog::restart(i, "BAJUMP");
+                    if srif::viz::on() {
+                        srif::viz::restart(i, "BAJUMP", &c.traj);
+                    }
                     return RESTART_CODE + i as i32;
                 } else if i + 1 < t_frames && !c.traj.spent_logged {
                     c.traj.spent_logged = true;
@@ -781,6 +950,8 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     e.rts_final(if last > 0 { Some((last, &c.traj.segs[last].xf)) } else { None });
     // (HEALTHLOG) flushed, one line
     srif::healthlog::done();
+    // (VIZREC) the segment table and the end mark; flushed, one line
+    srif::viz::done(stopped.unwrap_or(t_frames.saturating_sub(1)), &c.traj);
     if let Some(sl) = state_log.as_mut() {
         let _ = sl.flush();
     }
@@ -856,6 +1027,30 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
     if c.strike_heal > 0 {
         eprintln!("  STRIKEHEAL: after {} frames judged and kept: strike counts set back to 0 {}", c.strike_heal, st.n_heal);
     }
+    if c.strike_leak > 0 {
+        eprintln!("  STRIKELEAK: after {} frames judged and kept: strike counts lowered by one {}", c.strike_leak, st.n_leak);
+    }
+    if c.gate_aux {
+        if c.gate_aux_strike {
+            eprintln!("  GATEAUX=2: rows of an auxiliary camera removed alone by the newest-frame gate {}; strikes to their points {}", st.n_gate_aux, st.n_gate_aux_strike);
+        } else {
+            eprintln!("  GATEAUX: rows of an auxiliary camera removed alone by the newest-frame gate (no strike) {}", st.n_gate_aux);
+        }
+        if c.gate_aux_te > 0.0 {
+            eprintln!("  GATEAUXTE {} ms: failed rows of an auxiliary camera from an image exposed at or under it, gated as without GATEAUX {}", g6(1e3 * c.gate_aux_te), st.n_gate_aux_short);
+        }
+    }
+    if c.gate_taper > 0.0 {
+        eprintln!(
+            "  GATETAPER {}: newest-frame gate, rows in the zone (residual {} to {}) {}, rows at zero weight (removed) {}, points dropped by their strikes {}",
+            c.gate_taper,
+            c.gate * (1.0 - c.gate_taper),
+            c.gate * (1.0 + c.gate_taper),
+            st.n_tap[0],
+            st.n_tap[1],
+            st.n_tap[2]
+        );
+    }
     if c.sig_strike > 0.0 {
         eprintln!("  SIGSTRIKE: sigma times {}: observations given the factor {} ({} % of the observations given)", g6(c.sig_strike), st.n_sigs, g6(100.0 * st.n_sigs as f64 / na));
     }
@@ -884,6 +1079,11 @@ fn run_from(attempt: i32, c: &mut Carry) -> i32 {
         e.gauge_report();
     }
     e.hist_report();
+    e.hold_report();
+    e.place_report();
+    if e.live_on {
+        srif::livesift::report();
+    }
     e.mr_report();
     e.kfs_report();
     let c = &e.w.cfg;

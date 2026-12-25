@@ -350,6 +350,8 @@ dependencies = [
  "rayon",
  "srif-gpu",
  "srif-models",
+ "srif-sift",
+ "srif-viz",
  "srif-vrs",
 ]
 
@@ -377,12 +379,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "srif-sift"
+version = "0.1.0"
+dependencies = [
+ "matrixmultiply",
+ "nalgebra",
+ "rayon",
+ "srif-vrs",
+]
+
+[[package]]
 name = "srif-track"
 version = "0.1.0"
 dependencies = [
  "png",
  "rayon",
  "srif-gpu",
+ "srif-vrs",
+]
+
+[[package]]
+name = "srif-viz"
+version = "0.1.0"
+dependencies = [
+ "flate2",
  "srif-vrs",
 ]
 

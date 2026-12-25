@@ -179,6 +179,14 @@ struct Delta {
     jext: Option<Box<SMatrix<f64, 9, NEXT>>>,
 }
 
+/// the segment length that one variance per sample (RC's noise model) is taken at: sum(dt^2) / sum(dt), so that the
+/// integrated noise is density^2 x T for the filter's unequal segments (cut at the sample and the frame times); the
+/// longest segment, used before 2026-12-12, gave density^2 x sum(dt^2) / dt_max, about 5 % less on 0.1 s (found by
+/// the VI-BA comparison of the two paths on R_11)
+fn dt_noise(imu: &[Imu]) -> f64 {
+    let (s1, s2) = imu.iter().fold((0.0f64, 0.0f64), |(a, b), x| (a + x.dt, b + x.dt * x.dt));
+    if s1 > 0.0 { (s2 / s1).max(1e-6) } else { 1e-6 }
+}
 fn integrate(imu: &[Imu], ba: &Vec3, bg: &Vec3, sa: f64, sg: f64, jac: bool) -> Delta {
     let (meas, end, _t) = samples(imu);
     let mut model = ImuMeasurementModelParameters::new();
@@ -195,7 +203,7 @@ fn integrate(imu: &[Imu], ba: &Vec3, bg: &Vec3, sa: f64, sg: f64, jac: bool) -> 
     let jind = ImuCalibrationJacobianIndices::from_options(&ImuCalibrationOptions::only_biases());
     let mut noise = ImuNoiseModelParameters::default();
     // one variance per sample: noise density^2 / the nominal segment length
-    let dtn = imu.iter().map(|x| x.dt).fold(0.0f64, f64::max).max(1e-6);
+    let dtn = dt_noise(imu);
     noise.gyro_sample_variance_rad2_sec2 = Vec3::repeat(sg * sg / dtn);
     noise.accel_sample_variance_m2_sec4 = Vec3::repeat(sa * sa / dtn);
     let p = compute_pre_integration(&jind, &meas, &model, &noise, 0, end).unwrap_or_else(|e| panic!("PREINT: {} ({} samples, {} ns)", e, meas.len(), end));
@@ -217,7 +225,7 @@ fn integrate_ext(meas: &[ImuMeasurement], end: i64, imu: &[Imu], mut model: ImuM
     }
     let jind = ImuCalibrationJacobianIndices::from_options(&opts);
     let mut noise = ImuNoiseModelParameters::default();
-    let dtn = imu.iter().map(|x| x.dt).fold(0.0f64, f64::max).max(1e-6);
+    let dtn = dt_noise(imu);
     noise.gyro_sample_variance_rad2_sec2 = Vec3::repeat(sg * sg / dtn);
     noise.accel_sample_variance_m2_sec4 = Vec3::repeat(sa * sa / dtn);
     let p = compute_pre_integration(&jind, &meas, &model, &noise, 0, end).unwrap_or_else(|er| panic!("PREINT: {} ({} samples, {} ns)", er, meas.len(), end));
@@ -298,7 +306,7 @@ pub fn predict(g: &Inertial, x: &Nav, imu: &[Imu], sa: Real, sg: Real, cov: Opti
         m.fixed_view_mut::<3, 3>(6, 3).copy_from(&r0);
         let mut q = m * d.cov * m.transpose();
         for i in 0..3 {
-            q[(9 + i, 9 + i)] += (g.ba_walk as f64).powi(2) * t;
+            q[(9 + i, 9 + i)] += (g.ba_walk_of(i) as f64).powi(2) * t;
             q[(12 + i, 12 + i)] += (g.bg_walk as f64).powi(2) * t;
         }
         *c = M15::from_fn(|i, j| q[(i, j)] as Real);

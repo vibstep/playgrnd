@@ -33,6 +33,10 @@ Reports:
 | [preintegration.md](preintegration.md) | the RC pre-integrator as the inertial factor |
 | [reacquisition.md](reacquisition.md) | re-acquisition of points from historical keyrigs |
 | [frontend.md](frontend.md) | the photometric front end; the observation log format |
+| [uzhfpv.md](uzhfpv.md) | the UZH-FPV drone racing dataset, outdoor and indoor: what the estimator needed, the leader board's measure, results |
+| [uzhfpv_changes.md](uzhfpv_changes.md) | UZH-FPV: every setting and every piece of code the data set added, file by file, what the other data sets see of it, and how to get the result again |
+| [uzhfpv_flight_summary.md](uzhfpv_flight_summary.md) | UZH-FPV and flight recordings (the FGI Masala drone data set, the scene 40 to 100 m away): what the work added to the estimator, what the results needed, every result, how to get them again, what was left out and why |
+| [drone_analysis.md](drone_analysis.md) | UZH-FPV and flight recordings: the analyses behind every setting and change (what was measured, how, what it showed, what it ruled out, which run decided), the order of work on a new data set, what was chosen with a ground truth in hand, and the tools worth building from it |
 | [general_rig.md](general_rig.md) | the general rig: N cameras by configuration, the observation-time path |
 | [rgb_camera.md](rgb_camera.md) | the Aria RGB camera as a third camera |
 | [low_light.md](low_light.md), [low_light_research.md](low_light_research.md), [low_light_plan.md](low_light_plan.md), [low_light_execution.md](low_light_execution.md) | low light and motion blur: what limits the filter at night, research, plan, execution (cross-blurred alignment, matcher rigs) |
@@ -42,4 +46,5 @@ Reports:
 | [set1_scores.md](set1_scores.md), [set1_scores_v2.md](set1_scores_v2.md), [set3_scores.md](set3_scores.md), [set3_scores_v2.md](set3_scores_v2.md), [set4_scores.md](set4_scores.md) | runs on sets 1, 3, 4 of the benchmark (our estimator, SLAM Dunk): scores of the training recordings, run facts of all |
 
 Other files: `expo/transitions.txt` (indoor / outdoor transitions), `lowlight/nightfix_study/` (status and two
-scripts of the start-at-rest fix), `lowlight/execution_study/` (two scripts of the matcher-rig work).
+scripts of the start-at-rest fix), `lowlight/execution_study/` (two scripts of the matcher-rig work),
+`drone_analysis/` (the 45 analysis scripts of the drone work with their status).

@@ -275,6 +275,57 @@ pub fn pyramid(base: Img, levels: i32) -> Vec<Img> {
     py
 }
 
+/// (PHHP=<px>, experimental, off by default: cross-camera study of 2026-12-14) the front end's images high-passed
+/// before their pyramids are made: the image minus its Gaussian of sd `PHHP` pixels (separable, the border
+/// replicated). Smooth light differences between cameras (glare, vignetting) leave the patches; 0: the image as it
+/// is, bit for bit.
+pub fn hp_sigma() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| crate::config::env("PHHP", 0.0) as f32)
+}
+/// `pyramid` of the front end's image, high-passed first when PHHP > 0
+pub fn pyramid_fe(base: Img, levels: i32) -> Vec<Img> {
+    let s = hp_sigma();
+    if s > 0.0 {
+        pyramid(highpass(&base, s), levels)
+    } else {
+        pyramid(base, levels)
+    }
+}
+pub fn highpass(im: &Img, sigma: f32) -> Img {
+    let r = (3.0 * sigma).ceil() as i32;
+    let mut k: Vec<f32> = (-r..=r).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+    let sum: f32 = k.iter().sum();
+    for v in k.iter_mut() {
+        *v /= sum;
+    }
+    let (w, h) = (im.w as i32, im.h as i32);
+    let mut t = vec![0f32; im.d.len()];
+    for y in 0..h {
+        let row = &im.d[(y * w) as usize..((y + 1) * w) as usize];
+        for x in 0..w {
+            let mut a = 0f32;
+            for (j, kv) in k.iter().enumerate() {
+                let xx = (x + j as i32 - r).clamp(0, w - 1);
+                a += kv * row[xx as usize];
+            }
+            t[(y * w + x) as usize] = a;
+        }
+    }
+    let mut d = vec![0f32; im.d.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut a = 0f32;
+            for (j, kv) in k.iter().enumerate() {
+                let yy = (y + j as i32 - r).clamp(0, h - 1);
+                a += kv * t[(yy * w + x) as usize];
+            }
+            d[(y * w + x) as usize] = im.d[(y * w + x) as usize] - a;
+        }
+    }
+    Img { w: im.w, h: im.h, d }
+}
+
 // ---- (RGB, timing.rs) the images of the RGB camera of the Aria recording (stream 214-1: 1408 x 1408 colour JPEG)
 
 /// libjpeg-turbo (linked through srif-vrs): the luminance plane of a JPEG decoded at a reduced size (the DCT of each

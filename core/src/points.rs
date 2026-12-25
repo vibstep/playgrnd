@@ -175,6 +175,8 @@ pub struct Pt {
     pub rkp: V3,
     pub rkf: bool,
     pub seen_t: f64,
+    /// (GATETAPER) the weight of the point's raw rows from its strikes (`Config::strike_w`; 1 without the taper)
+    pub tw: Real,
 }
 impl Default for Pt {
     fn default() -> Self {
@@ -212,6 +214,7 @@ impl Default for Pt {
             rkp: V3::zeros(),
             rkf: false,
             seen_t: f64::NAN,
+            tw: 1.0,
         }
     }
 }
@@ -336,6 +339,13 @@ pub struct Win {
     /// (timing.rs) the time model of every camera: offsets, rolling shutters, the motion tables of the frames (off
     /// unless a camera is configured pose / full)
     pub tm: crate::timing::Timing,
+    /// (GATETAPER) the raw rows of the frames with an id below this one carry the taper weight of their residual: the
+    /// frames the newest-frame gate has judged (a frame's rows have the Huber weight alone in its first solve)
+    pub tap_from: i32,
+    /// (PHTEPIU, photo/mod.rs `pred_pose_cov`) covariance of the error of the predicted pose of the frame being added,
+    /// relative to the newest frame of the window, in the coordinates of `boxplus` on the new frame [position (world)
+    /// | rotation (its body)]; None: not asked or not known
+    pub pred_pc: Option<nalgebra::SMatrix<Real, 6, 6>>,
 }
 
 impl Win {
@@ -370,6 +380,8 @@ impl Win {
             hist: crate::hist::Hist::default(),
             n_hc: 0,
             tm: crate::timing::Timing::default(),
+            tap_from: i32::MIN,
+            pred_pc: None,
         }
     }
     // LOGRHO=1: the rows of a non-lifted point are written on the logarithm of its inverse distance (as
@@ -670,5 +682,34 @@ impl Win {
         } else {
             0.5 * n * n
         }
+    }
+    /// (GATETAPER) the factor on a raw row (residual and Jacobians, after the Huber weight) of a frame `fid` whose
+    /// residual has the norm `n` before the Huber weight, of a point with the strike weight `tw`: the taper of the
+    /// gate for the frames the newest-frame gate has judged, times `tw`. Exactly 1 without the taper.
+    #[inline]
+    pub fn tap_row(&self, fid: i32, n: Real, tw: Real) -> Real {
+        if self.cfg.gate_taper > 0.0 {
+            tw * if fid < self.tap_from { self.cfg.tap_at(n, self.cfg.gate) } else { 1.0 }
+        } else {
+            1.0
+        }
+    }
+    /// the cost of a raw row: `hub(n)`; with the taper (GATETAPER) the loss whose weight is the Huber weight times the
+    /// square of the taper, rho(n) = hub(n) up to the zone, then hub(lo) + h (hi - lo) I(x), x = (n - lo) / (hi - lo)
+    /// in [0, 1], I(x) = x - 2 x^3 + x^4 + 9/5 x^5 - 2 x^6 + 4/7 x^7 (the integral of (1 - 3 x^2 + 2 x^3)^2; the zone
+    /// is above the Huber threshold, main checks it), times the square of the point's strike weight
+    #[inline]
+    pub fn loss(&self, fid: i32, n: Real, tw: Real) -> Real {
+        let d = self.cfg.gate_taper;
+        if !(d > 0.0) {
+            return self.hub(n);
+        }
+        let (lo, hi) = (self.cfg.gate * (1.0 - d), self.cfg.gate * (1.0 + d));
+        if fid >= self.tap_from || n <= lo {
+            return tw * tw * self.hub(n);
+        }
+        let x = ((n - lo) / (hi - lo)).min(1.0);
+        let i = x - 2.0 * x * x * x + x * x * x * x + 1.8 * x.powi(5) - 2.0 * x.powi(6) + 4.0 / 7.0 * x.powi(7);
+        tw * tw * (self.hub(lo) + self.cfg.huber * (hi - lo) * i)
     }
 }

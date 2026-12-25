@@ -4,10 +4,12 @@
 //!
 //!   tracks file    "S focal", "E / E1 <9 numbers of Rc, row by row> <tc>" (extrinsics of camera 0 / 1), "C ncam",
 //!                  "I p q(wxyz) v ba bg" (initial state), "N sa sg" (noise densities), then per frame
-//!                  "F t ni no", ni lines "dt w a", no lines "id [cam] x y" (normalized image coordinates)
+//!                  "F t ni no", ni lines "dt w a", no lines "id [cam] x y" (normalized image coordinates);
+//!                  after a frame's block, lines "O id [cam] x y sigma": further observations of that frame with a
+//!                  noise of their own (sigma in pixels; the rows of the block have SIGPX)
 //!   observations   lines "frame id cam px py kind" (OBSLOG of fast.cpp); "-": the corner tracks of the tracks file
 //!
-//! Environment: MAXF, KB, NOISE, NA, NG, SIGPX, PHCAL, PHARIA, PHTHMAX, WCORN, WPH, WMAP, KINDS, GAPMAX,
+//! Environment: MAXF, KB, NOISE, NA, NG, SIGPX, OSIG, PHCAL, PHARIA, PHRADTAN, PHTHMAX, WCORN, WPH, WMAP, KINDS, GAPMAX,
 //! GATEORACLE, GATEORACLEEXT, GATEORACLETHR, POS0, TILT0, YAW0, VEL0, BA0, BG0, BAW, BGW.
 use crate::Real;
 use crate::cam::Kb;
@@ -30,6 +32,16 @@ pub struct RealRun {
     /// the frame times as written: whole seconds, and the rest (a time of 1.5e9 s holds 2e-7 s as one number)
     pub stamp_s: Vec<i64>,
     pub stamp_f: Vec<f64>,
+    /// (HOLD, hold.rs; PLACE, place.rs) per identifier: the track has rows from "O" (or "K") lines (empty without
+    /// HOLD and PLACE)
+    pub hold_ok: Vec<bool>,
+    /// (PLACE, place.rs) per frame: its "K" rows (the features of a place frame), and the place frames its "D" lines
+    /// retire (both empty without PLACE)
+    pub k_rows: Vec<Vec<crate::place::KRow>>,
+    pub drops: Vec<Vec<i32>>,
+    /// (PLACE) per identifier in use: the identifier as the tracks file writes it (for the tie log; empty without
+    /// PLACE)
+    pub file_id: Vec<i32>,
 }
 
 /// whole seconds and the rest of a time written in decimal
@@ -124,6 +136,12 @@ pub fn read_kb(path: Option<String>) -> Option<[Kb; 2]> {
             for i in 0..4 {
                 k.k[i] = t.f();
             }
+            // (PHRADTAN=1: the numbers are k1 k2 p1 p2 k3 of the pinhole model with radial-tangential distortion)
+            if env("PHRADTAN", 0.0) > 0.0 {
+                k.radtan = true;
+                k.ak[0] = t.f();
+                k.th_max = k.radtan_limit(env("PHTHMAX", 1.45));
+            }
         }
     }
     Some(kb)
@@ -154,6 +172,17 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
     let sigpx = env("SIGPX", 1.0);
     d.cam.kb = env("KB", 0.0) > 0.0;
     let mut file_obs: Vec<Vec<Ob>> = Vec::new();
+    // ("O" lines) a factor on their sigmas; whether the last "F" block was kept (MAXF); rows read, sum of sigmas
+    let osig = env("OSIG", 1.0);
+    let mut f_kept = false;
+    let (mut n_o, mut s_o) = (0i64, 0.0f64);
+    // (HOLD, hold.rs; PLACE, place.rs) the identifiers of the "O" lines (and of the "K" lines)
+    let place_on = env("PLACE", 0.0) > 0.0;
+    let hold_on = env("HOLD", 0.0) > 0.0 || place_on;
+    let mut o_ids: HashSet<i32> = HashSet::new();
+    // (PLACE) per kept frame: its "K" rows (identifiers as written), the frames its "D" lines name
+    let mut file_k: Vec<Vec<crate::place::KRow>> = Vec::new();
+    let mut file_d: Vec<Vec<i32>> = Vec::new();
     let mut t = Tok::new(&txt);
     while let Some(tag) = t.word() {
         match tag {
@@ -229,13 +258,80 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
                 if t.bad {
                     break;
                 }
-                if stamp.len() < max_f {
+                f_kept = stamp.len() < max_f;
+                if f_kept {
                     let (s, f) = split_stamp(tw, ts);
                     stamp_s.push(s);
                     stamp_f.push(f);
                     stamp.push(ts);
                     d.imu.push(pk);
                     file_obs.push(ob);
+                    if place_on {
+                        file_k.push(Vec::new());
+                        file_d.push(Vec::new());
+                    }
+                }
+            }
+            "K" if place_on => {
+                // (PLACE, place.rs) a feature of the frame of the last "F" block, which is thereby a place frame:
+                // "K id cam x y sigma", read as an "O" line
+                let id = t.i();
+                let cam = if ncam > 1 { t.i().max(0) as usize } else { 0 };
+                let (z0, z1) = (t.f(), t.f());
+                let sig = t.f();
+                if t.bad {
+                    break;
+                }
+                let z = if d.cam.kb { d.cam.project(&V3::new(z0, z1, 1.0), None) } else { V2::new(z0, z1) * focal / sigpx };
+                let w = if sig > 0.0 { sigpx / (sig * osig) } else { 1.0 };
+                if f_kept {
+                    o_ids.insert(id);
+                    if let Some(v) = file_k.last_mut() {
+                        v.push(crate::place::KRow { id, cam, z, w });
+                    }
+                }
+            }
+            "D" if place_on => {
+                // (PLACE) "D frame": the place rig made at that frame is retired from the frame of the last "F" block on
+                let fr = t.i();
+                if t.bad {
+                    break;
+                }
+                if f_kept {
+                    if let Some(v) = file_d.last_mut() {
+                        v.push(fr);
+                    }
+                }
+            }
+            "O" => {
+                // an observation of the frame of the last "F" block with a noise of its own: "O id cam x y sigma"
+                // (cam only in a file of several cameras; x y as the rows of the block; sigma in pixels, where the
+                // rows of the block have SIGPX; 0 or less: SIGPX). For tracks of another front end merged into the
+                // file. OSIG: a factor on these sigmas. The weight is the row's `w` (as a matcher row's, mr.rs), so
+                // the Huber threshold and the gates judge the row in its own sigma.
+                let mut o = Ob { id: 0, cam: 0, z: V2::zeros(), w: 1.0, gi: crate::calx::NOGZ, pi: crate::pls::NOPLS, rf: crate::timing::NORS, fid: -1, wm: None };
+                o.id = t.i();
+                if ncam > 1 {
+                    o.cam = t.i().max(0) as usize;
+                }
+                let (z0, z1) = (t.f(), t.f());
+                let sig = t.f();
+                if t.bad {
+                    break;
+                }
+                o.z = if d.cam.kb { d.cam.project(&V3::new(z0, z1, 1.0), None) } else { V2::new(z0, z1) * focal / sigpx };
+                if sig > 0.0 {
+                    o.w = sigpx / (sig * osig);
+                }
+                if f_kept {
+                    if hold_on {
+                        o_ids.insert(o.id);
+                    }
+                    if let Some(v) = file_obs.last_mut() {
+                        v.push(o);
+                        n_o += 1;
+                        s_o += f64::from(sigpx / o.w);
+                    }
                 }
             }
             _ => {}
@@ -243,6 +339,9 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
     }
     drop(txt);
     d.cam.sigma = 300.0 * sigpx / focal;
+    if n_o > 0 {
+        eprintln!("brk: {} rows with a sigma of their own (\"O\" lines; OSIG {}): mean sigma {:.3} px, SIGPX {}", n_o, osig, s_o / n_o as f64, sigpx);
+    }
     let nt = stamp.len();
     gyro_inject(&mut d, &stamp)?;
     let mut raw_obs: Vec<Vec<Ob>> = vec![Vec::new(); nt];
@@ -275,8 +374,13 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
         // bit mask of the kinds used (1 corners, 2 photometric, 4 landmarks seen again)
         let use_kind = env("KINDS", 7.0) as i32;
         let mut seen: HashSet<(i32, i32, i32)> = HashSet::new();
-        let mut t = Tok::new(&otxt);
-        loop {
+        // (a line: "frame id cam px py kind", and whatever follows the kind: logs since the square root of the
+        // alignment's Hessian is written have three more numbers, which the replay does not use)
+        for line in otxt.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let mut t = Tok::new(line);
             let (fi, id, cam) = (t.i(), t.i(), t.i());
             let (px, py) = (t.f(), t.f());
             let kind = t.i();
@@ -322,18 +426,27 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
     let mut next_id = 0i32;
     let mut nobs = 0i64;
     let mut last_fr: Vec<i32> = Vec::new();
+    let mut hold_ok: Vec<bool> = Vec::new();
+    let mut file_id: Vec<i32> = Vec::new();
     let mut all_obs: Vec<Vec<Ob>> = vec![Vec::new(); nt];
     for i in 0..nt {
         for o in &raw_obs[i] {
             let mut o = *o;
             let fresh = match cur.get(&o.id) {
                 None => true,
-                Some(e) => i as i32 - e.1 > gap_max,
+                // (PLACE, place.rs: the identifiers of "O" and "K" rows are never split, a tie spans any gap)
+                Some(e) => i as i32 - e.1 > gap_max && !(place_on && o_ids.contains(&o.id)),
             };
             if fresh {
                 cur.insert(o.id, (next_id, i as i32));
                 next_id += 1;
                 last_fr.push(i as i32);
+                if hold_on {
+                    hold_ok.push(o_ids.contains(&o.id));
+                }
+                if place_on {
+                    file_id.push(o.id);
+                }
             }
             let e = cur.get_mut(&o.id).unwrap();
             e.1 = i as i32;
@@ -342,6 +455,27 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
             all_obs[i].push(o);
             nobs += 1;
         }
+        if place_on && i < file_k.len() {
+            // (PLACE) the "K" rows of the frame take the identifiers of the reader, as its observations do
+            for k in file_k[i].iter_mut() {
+                if !cur.contains_key(&k.id) {
+                    cur.insert(k.id, (next_id, i as i32));
+                    next_id += 1;
+                    last_fr.push(i as i32);
+                    hold_ok.push(true);
+                    file_id.push(k.id);
+                }
+                let e = cur.get_mut(&k.id).unwrap();
+                e.1 = i as i32;
+                k.id = e.0;
+            }
+        }
+    }
+    file_k.resize(nt, Vec::new());
+    file_d.resize(nt, Vec::new());
+    if !place_on {
+        file_k.clear();
+        file_d.clear();
     }
     eprintln!("brk: {} frames, {} observations of {} points", nt, nobs, next_id);
     if let Some(gv) = env_str("GATEORACLE") {
@@ -402,9 +536,10 @@ pub fn load_rig(g: &mut Inertial, tracks: &str, obs_arg: &str, rig: Option<&crat
         d.p0[(12 + i, 12 + i)] = sq(env("BG0", 0.003));
     }
     g.ba_walk = env("BAW", 0.002);
+    g.ba_walk_z = env("BAWZ", -1.0);
     g.bg_walk = env("BGW", 0.0002);
     earth_setup(g);
-    Ok(RealRun { d, stamp, all_obs, last_fr, stamp_s, stamp_f })
+    Ok(RealRun { d, stamp, all_obs, last_fr, stamp_s, stamp_f, hold_ok, k_rows: file_k, drops: file_d, file_id })
 }
 
 fn env_v3(k: &str) -> Option<V3> {

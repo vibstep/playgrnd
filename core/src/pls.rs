@@ -131,6 +131,22 @@ pub struct Pls {
     pub id0: i32,
     /// pixels per unit of z
     pub px_z: Real,
+    /// (PLSGDX<c>, PLSGDY<c>; experimental, cross-camera study of 2026-12-15, off = zero) a STATIC displacement of
+    /// the ghost of camera c against the true image, raw pixels: the observation's shift gets gd times the ghost's
+    /// share of the light, eps w / (te + eps w), on top of the motion part. Fitted on the frame-common residual
+    /// between the two grey cameras, which follows their exposures: about (-0.40, +0.22) left, (-0.30, +0.23) right
+    pub gd: [V2; MAXCAM],
+    /// (PLSGDREF<c>, ms; 0 = none) reference exposure of camera c: the static displacement counts from the share at
+    /// this exposure (same row), so only the part that changes with the exposure is modelled and the part the
+    /// calibration holds already (the mean pattern over the rows) stays where it is
+    pub gd_ref: [Real; MAXCAM],
+    /// (PLSGDK<c>; default 1) factor on eps of camera c in the share of the STATIC displacement only: the shift of a
+    /// camera's own rows with its exposure fits a smaller weight than the motion part's (about 0.35 left, 0.7 right)
+    pub gd_k: [Real; MAXCAM],
+    /// (PLSGDCX<c>, PLSGDCY<c>; off = zero) a CONSTANT shift of camera c's image points, raw pixels, on top of the
+    /// exposure-following part: a static decentering of the factory model (what a principal-point error leaves
+    /// beyond a rotation of the camera), measured in the camera's own rows
+    pub gc: [V2; MAXCAM],
     pub log: Option<std::io::BufWriter<std::fs::File>>,
     pub log_n: i32,
     /// statistics: observations given an entry, with a known exposure; sum and largest |c| (pixels) at their creation
@@ -221,6 +237,10 @@ impl Default for Pls {
             al: Vec::new(),
             id0: i32::MAX,
             px_z: 1.0,
+            gd: [V2::zeros(); MAXCAM],
+            gd_ref: [0.0; MAXCAM],
+            gd_k: [1.0; MAXCAM],
+            gc: [V2::zeros(); MAXCAM],
             log: None,
             log_n: 1,
             n_obs: 0,
@@ -496,6 +516,35 @@ impl Win {
         let x0 = rc * e.q + rho * self.tc[cam];
         e.pi * (rc.transpose() * (mr * x0 - x0 - rho * mu)) * (pl.eps[c] * w / (te + pl.eps[c] * w))
     }
+    /// (PLSGDX<c>, PLSGDY<c>) the ghost's STATIC displacement `gd` (raw pixels) times its share of the light,
+    /// eps w / (te + eps w), in units of z: through the two projections of the ray (numeric Jacobian of the pixel)
+    pub fn pls_ghost_static(&self, cam: usize, e: &PlsE, te: f64) -> V2 {
+        let pl = &self.pls;
+        let known = te > 0.0 && te.is_finite();
+        if !known && pl.gc[cam] == V2::zeros() {
+            return V2::zeros();
+        }
+        let w = pl.t0[cam] + e.px.y.max(0.0).min(479.0) * pl.trow;
+        let ep = pl.eps[cam] * pl.gd_k[cam];
+        // (PLSGDC) without a known exposure only the constant part
+        let mut g = if known { ep * w / (te as Real + ep * w) } else { 0.0 };
+        if known && pl.gd_ref[cam] > 0.0 {
+            g -= ep * w / (pl.gd_ref[cam] + ep * w);
+        }
+        let h: Real = 1e-3;
+        let kb = &pl.kb[cam];
+        let p0 = kb.proj(&e.q).0;
+        let px = (kb.proj(&(e.q + V3::new(h, 0.0, 0.0))).0 - p0) / h;
+        let py = (kb.proj(&(e.q + V3::new(0.0, h, 0.0))).0 - p0) / h;
+        let det = px.x * py.y - py.x * px.y;
+        if !(det.abs() > 1e-6) {
+            return V2::zeros();
+        }
+        let dpx = pl.gd[cam] * g + pl.gc[cam];
+        // d(ray x, y) = Jp^-1 dpx, Jp = [px py] (columns)
+        let dq = V2::new(py.y * dpx.x - py.x * dpx.y, -px.y * dpx.x + px.x * dpx.y) / det;
+        e.pi.fixed_columns::<2>(0) * dq
+    }
     /// (PLSINT=2) the shift of the model (PLS = 1) from the ghost's path: the true exposure (weight te) is at the
     /// stamp's place, the ghost (weight eps w) is spread along the displacement s(tau), tau in [te/2, te/2 + w].
     /// Without smear: the centroid (`pls_ghost_mean`). With smear (l > 0): the place where the correlation of the
@@ -603,7 +652,7 @@ impl Win {
         // (the image speed at the stamp: only the smear of the centroid time needs it)
         let u = if (pl.ell[kind] > 0.0 && pl.int < 2) || pl.cap[kind] > 0.0 { self.pls_flow_q(o.cam, &e.q, &e.pi, &pl.rate(f.id, 0.0, &dg, &x.bg), &vb, rho).norm() * pl.px_z } else { 0.0 };
         let (d, dm) = pl.obs_time(o.cam, &e.px, te, u, kind);
-        let (c, cm) = if pl.int >= 2 && !(pl.rs_row > 0.0) {
+        let (mut c, cm) = if pl.int >= 2 && !(pl.rs_row > 0.0) {
             // the ghost's path: the model's shift, scaled; a uniform time on top is a displacement of its own
             let mut g = self.pls_ghost(o.cam, e, rho, tab, te, kind);
             if pl.cap[kind] > 0.0 {
@@ -624,6 +673,10 @@ impl Win {
             let fl = self.pls_flow_q(o.cam, &e.q, &e.pi, &om, &vb, rho);
             (fl * d, dm * fl.norm())
         };
+        if pl.gd[o.cam] != V2::zeros() || pl.gc[o.cam] != V2::zeros() {
+            // (PLSGD, PLSGDC; the weight and the time of the row stay the motion part's)
+            c += self.pls_ghost_static(o.cam, e, te);
+        }
         let wf = if pl.wk > 0.0 { 1.0 / (1.0 + (pl.wk * cm).powi(2)).sqrt() } else { 1.0 };
         (c, d, dm, wf, rho)
     }
@@ -954,6 +1007,18 @@ pub fn setup(e: &mut Brk, d: &Data, stamp: &[f64]) -> Result<(), i32> {
     }
     pl.id0 = e.ph.id0;
     pl.px_z = e.w.cam.sigma * pl.kb[0].fx / 300.0;
+    for k in 0..MAXCAM {
+        pl.gd[k] = V2::new(env(&format!("PLSGDX{}", k), 0.0), env(&format!("PLSGDY{}", k), 0.0));
+        pl.gd_ref[k] = 1e-3 * env(&format!("PLSGDREF{}", k), 0.0);
+        pl.gd_k[k] = env(&format!("PLSGDK{}", k), 1.0);
+        pl.gc[k] = V2::new(env(&format!("PLSGDCX{}", k), 0.0), env(&format!("PLSGDCY{}", k), 0.0));
+        if pl.gc[k] != V2::zeros() {
+            eprintln!("PLS: constant shift of camera {}: {} {} px (PLSGDCX{} PLSGDCY{}, experimental)", k, g6(pl.gc[k].x), g6(pl.gc[k].y), k, k);
+        }
+        if pl.gd[k] != V2::zeros() {
+            eprintln!("PLS: static ghost displacement of camera {}: {} {} px (PLSGDX{} PLSGDY{}, experimental), reference exposure {} ms, weight factor {} (PLSGDK{})", k, g6(pl.gd[k].x), g6(pl.gd[k].y), k, k, g6(1e3 * pl.gd_ref[k]), g6(pl.gd_k[k]), k);
+        }
+    }
     let mut found = [0usize; MAXCAM];
     for &c in &cams {
         let ex = read_expo(&crate::rig::cam_str(c, "EXPO").unwrap_or_else(|| format!("{}/cam{}/expo.csv", dir, c)));
@@ -1283,6 +1348,41 @@ mod tests {
         w.pls.ell = [0.3, 0.3];
         let g1 = w.pls_ghost(0, &e, rho, &tab, te, 0);
         assert!(g1.norm() < 0.9 * gm.norm(), "{} {}", g1.norm(), gm.norm());
+        // (PLSGD) the static displacement: the pixel of the shifted z is the pixel plus gd times the ghost's share
+        w.pls.kb[0] = Kb { fx: 241.6, fy: 241.6, cx: 320.0, cy: 240.0, k: [0.02, -0.01, 0.0, 0.0], ..Kb::default() };
+        w.pls.eps[0] = 1.0 / 89.0;
+        w.pls.t0[0] = 0.35e-3;
+        let px0 = w.pls.kb[0].proj(&qn).0;
+        let es = PlsE { px: px0, ..e.clone() };
+        assert!(w.pls_ghost_static(0, &es, te) == V2::zeros());
+        w.pls.gd[0] = V2::new(-0.40, 0.22);
+        let cs = w.pls_ghost_static(0, &es, te);
+        let wr = w.pls.t0[0] + px0.y.max(0.0).min(479.0) * w.pls.trow;
+        let gs = w.pls.eps[0] * wr / (te as Real + w.pls.eps[0] * wr);
+        let px1 = w.pls.kb[0].proj(&w.cam.unproject(&(z + cs))).0;
+        assert!((px1 - px0 - w.pls.gd[0] * gs).norm() < 2e-3 && gs > 0.3, "static ghost: {} px against {} (share {})", (px1 - px0).norm(), (w.pls.gd[0] * gs).norm(), gs);
+        assert!(w.pls_ghost_static(0, &es, f64::NAN) == V2::zeros());
+        // (PLSGDREF) at the reference exposure nothing; elsewhere the difference of the two shares
+        w.pls.gd_ref[0] = te as Real;
+        assert!(w.pls_ghost_static(0, &es, te).norm() < crate::tol(1e-12));
+        let c2 = w.pls_ghost_static(0, &es, 2.0 * te);
+        let g2 = w.pls.eps[0] * wr / (2.0 * te as Real + w.pls.eps[0] * wr) - gs;
+        assert!((c2 - cs * (g2 / gs)).norm() < 1e-4 * cs.norm() && g2 < 0.0);
+        w.pls.gd_ref[0] = 0.0;
+        // (PLSGDK) the share with the weight times the factor
+        w.pls.gd_k[0] = 0.35;
+        let c3 = w.pls_ghost_static(0, &es, te);
+        let g3 = 0.35 * w.pls.eps[0] * wr / (te as Real + 0.35 * w.pls.eps[0] * wr);
+        assert!((c3 - cs * (g3 / gs)).norm() < 1e-4 * cs.norm() && g3 < gs);
+        w.pls.gd_k[0] = 1.0;
+        // (PLSGDC) a constant on top: the same at every exposure, alone without one
+        w.pls.gc[0] = V2::new(0.15, 0.08);
+        let c4 = w.pls_ghost_static(0, &es, te);
+        let px4 = w.pls.kb[0].proj(&w.cam.unproject(&(z + c4))).0;
+        assert!((px4 - px0 - w.pls.gd[0] * gs - w.pls.gc[0]).norm() < 2e-3, "constant shift: {}", (px4 - px0).norm());
+        let c5 = w.pls_ghost_static(0, &es, f64::NAN);
+        assert!((c5 - (c4 - cs)).norm() < 1e-4 * c5.norm() && c5.norm() > 0.0);
+        w.pls.gc[0] = V2::zeros();
         // the front end's pose and its relative motion: the same body
         let sh = FrSh { fid: 0, om, al: V3::zeros(), vb: rt * x.v, te: [te; crate::MAXCAM], int: 1, tab: tab.clone() };
         let y = sh.nav(&x, dt);

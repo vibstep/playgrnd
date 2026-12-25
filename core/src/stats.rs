@@ -2,10 +2,24 @@
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// (INGLOG) lines of the ingestion log made by `ingest_ob`, written (and emptied) by its caller
+    pub ilog: Vec<String>,
+    /// (INGLOG6) binary records of the rows entered by `ingest_ob`, written (and emptied) by its caller
+    pub ibin: Vec<u8>,
     pub n_gate: i64,
     /// (GATEMODE=1) of `n_gate`: the points the newest-frame gate removed, and their observations
     pub n_gate_new: i64,
     pub n_gate_new_obs: i64,
+    /// (GATEAUX) rows of an auxiliary camera the newest-frame gate removed alone (no strike)
+    pub n_gate_aux: i64,
+    /// (GATEAUX=2) strikes given to the points of those rows
+    pub n_gate_aux_strike: i64,
+    /// (GATEAUXTE) failed rows of an auxiliary camera from an image exposed at or under GATEAUXTE: gated as without
+    /// GATEAUX (their points are in `n_gate_new`)
+    pub n_gate_aux_short: i64,
+    /// (GATETAPER) newest-frame gate: rows judged in the zone (weight between 0 and 1), rows at zero weight
+    /// (removed), points dropped by their strikes
+    pub n_tap: [i64; 3],
     /// (PHW2GATE) newest-frame gate: observations with a direction weight judged, gated by the isotropic residual,
     /// of those passed by the weighted one, passed by the isotropic residual and gated by the weighted one
     pub w2g: [i64; 4],
@@ -15,9 +29,11 @@ pub struct Stats {
     /// (SIG2) observations whose weight was divided by SIG2
     pub n_sig2: i64,
     /// (STRIKEYOUNG) points dropped young at a strike that STRIKES would have kept; (STRIKEHEAL) strike counts set
-    /// back to 0; (SIGSTRIKE) observations whose weight was divided by SIGSTRIKE
+    /// back to 0; (STRIKELEAK) strike counts lowered by one; (SIGSTRIKE) observations whose weight was divided by
+    /// SIGSTRIKE
     pub n_young: i64,
     pub n_heal: i64,
+    pub n_leak: i64,
     pub n_sigs: i64,
     pub n_behind: i64,
     pub n_kf: i64,

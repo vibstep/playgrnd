@@ -80,6 +80,9 @@ pub struct Config {
     /// consecutive frames in which it judged it has its strike count set back to 0 (a strike starts the run again;
     /// frames in which it is not judged do not count)
     pub strike_heal: i32,
+    /// STRIKELEAK=k (0: off; GATEMODE=1; not with STRIKEHEAL): as STRIKEHEAL, but at k such frames the strike count
+    /// goes down by one and the run starts again from 0 (a strike starts the run again)
+    pub strike_leak: i32,
     /// SIGSTRIKE=f (0: off; GATEMODE=1): an observation of a photometric point (as SIG2) whose point has at least one
     /// strike when the observation joins its frame has its weight `w` divided by f (with SIG2 both factors apply)
     pub sig_strike: Real,
@@ -189,6 +192,27 @@ pub struct Config {
     /// only if it removed more than n of them (default: whenever it removed any, which is at almost every frame; the
     /// observations removed are gone either way, and the next frame's solve starts from there)
     pub gate_min: usize,
+    /// GATEAUX=1 (0): (GATEMODE=1) a row of an auxiliary camera (camera 2 and up) that fails the newest-frame gate is
+    /// removed alone, without a strike, when another row of its point passed in that frame and no row of a primary
+    /// camera failed; else (and by default) the point loses all its rows of the frame and takes a strike
+    pub gate_aux: bool,
+    /// GATEAUX=2: as GATEAUX=1, and the point of a row removed alone takes the strike (its other rows of the frame
+    /// stay)
+    pub gate_aux_strike: bool,
+    /// GATEAUXTE=ms (0: off; with GATEAUX): GATEAUX only for a row from an image of its camera exposed longer than
+    /// that; a failed row from an image exposed at or under it is gated as without GATEAUX (its point loses all its
+    /// rows of the frame and takes a strike). An image whose exposure is not known counts as exposed longer.
+    /// Held in s (`gate_aux_alone`).
+    pub gate_aux_te: f64,
+    /// GATETAPER=d (0: off; GATEMODE=1 with GATE and HUBER, GATE (1 - d) at or above HUBER): the gate as a weight
+    /// that falls smoothly from 1 to 0 over the residuals from GATE (1 - d) to GATE (1 + d), in place of the cut at
+    /// GATE (`tap_at`). The weight multiplies a raw row (after the Huber weight) at every linearization, from the
+    /// residual at the linearization point, for the frames the newest-frame gate has judged, and at its ingestion.
+    /// The newest-frame gate then removes a row alone, where its weight is zero (the point's other rows stay); a
+    /// point's strikes grow by one minus the smallest weight of its rows in the frame and its rows fade over its last
+    /// strike (`strike_w`); the solve of the frame is always repeated once (with the hard gate: when the gate removed
+    /// something). Not with GATE2, STRIKEYOUNG, STRIKEHEAL, STRIKELEAK, SIGSTRIKE, INITGATE.
+    pub gate_taper: Real,
     /// INITSTEP=s (0: off): the first slide comes after NINIT frames, with every frame older than the newest NR
     /// leaving the raw window at once (15 frames: by far the longest slide of a run). With this the raw window
     /// shrinks from NINIT to NR by s frames per slide: s + 1 frames leave it per slide until it has caught up.
@@ -294,6 +318,7 @@ impl Config {
             sig2_age: env("SIG2AGE", 20.0) as i32,
             strike_young: env("STRIKEYOUNG", 0.0) as i32,
             strike_heal: env("STRIKEHEAL", 0.0) as i32,
+            strike_leak: env("STRIKELEAK", 0.0) as i32,
             sig_strike: env("SIGSTRIKE", 0.0),
             rmax: env("LAT", 0.0) as i32 as usize,
             sel: env("SEL", 0.0) as i32,
@@ -320,6 +345,10 @@ impl Config {
             prob_stereo: env("PROBST", 1.0) > 0.0,
             elim_max: env("ELIMMAX", 0.0) as i32 as usize,
             gate_min: env("GATEMIN", 0.0) as i32 as usize,
+            gate_aux: env("GATEAUX", 0.0) > 0.0,
+            gate_aux_strike: env("GATEAUX", 0.0) >= 2.0,
+            gate_aux_te: 1e-3 * f64::from(env("GATEAUXTE", 0.0)),
+            gate_taper: env("GATETAPER", 0.0),
             init_step: env("INITSTEP", 0.0) as i32 as usize,
             elim_seq: env("ELIMSEQ", 0.0) > 0.0,
             rows_chunks: env("ROWCHUNKS", 1.0) > 0.0,
@@ -364,6 +393,50 @@ impl Config {
     #[inline]
     pub fn strike_out(&self, s: i32, age: i32) -> bool {
         s >= self.max_strikes || (self.strike_young > 0 && age < self.strike_young)
+    }
+    /// (STRIKELEAK) a point with `s` strikes judged and kept once more, after a run of `r` such frames: the new run
+    /// and strike count (at STRIKELEAK frames one strike less and the run from 0)
+    #[inline]
+    pub fn leak_step(&self, r: i32, s: i32) -> (i32, i32) {
+        if r + 1 >= self.strike_leak {
+            (0, s - 1)
+        } else {
+            (r + 1, s)
+        }
+    }
+    /// (GATEAUX, GATEAUXTE) a failed row of an auxiliary camera from an image with the exposure `te` (s; NaN: not
+    /// known) may go alone: always with GATEAUXTE off, else when `te` is over GATEAUXTE or not known
+    #[inline]
+    pub fn gate_aux_alone(&self, te: f64) -> bool {
+        !(self.gate_aux_te > 0.0) || !(te <= self.gate_aux_te)
+    }
+    /// (GATETAPER) the weight of a row whose residual has the norm `n` against the gate `g`: 1 up to g (1 - d), 0 from
+    /// g (1 + d), 1 - x^2 (3 - 2 x) in between (x the fraction of the zone; continuous with its first derivative).
+    /// A residual that is not a number has the weight 0.
+    #[inline]
+    pub fn tap_at(&self, n: Real, g: Real) -> Real {
+        let d = self.gate_taper;
+        let x = (n / g - (1.0 - d)) / (2.0 * d);
+        if x <= 0.0 {
+            1.0
+        } else if x < 1.0 {
+            1.0 - x * x * (3.0 - 2.0 * x)
+        } else {
+            0.0
+        }
+    }
+    /// (GATETAPER) the weight of the rows of a point with `s` strikes: 1 up to STRIKES - 1, falling to 0 at STRIKES
+    /// (where the point is dropped) as `tap_at` falls over its zone
+    #[inline]
+    pub fn strike_w(&self, s: Real) -> Real {
+        let x = s - (self.max_strikes - 1) as Real;
+        if x <= 0.0 {
+            1.0
+        } else if x < 1.0 {
+            1.0 - x * x * (3.0 - 2.0 * x)
+        } else {
+            0.0
+        }
     }
     /// (SIGSTRIKE) the divisor of the weight of an observation of a photometric point with `s` strikes (None:
     /// unchanged)
@@ -420,6 +493,7 @@ impl Config {
             sig2_age: 20,
             strike_young: 0,
             strike_heal: 0,
+            strike_leak: 0,
             sig_strike: 0.0,
             rmax: 0,
             sel: 0,
@@ -446,6 +520,10 @@ impl Config {
             prob_stereo: true,
             elim_max: 0,
             gate_min: 0,
+            gate_aux: false,
+            gate_aux_strike: false,
+            gate_aux_te: 0.0,
+            gate_taper: 0.0,
             init_step: 0,
             elim_seq: false,
             rows_chunks: true,
@@ -505,5 +583,33 @@ mod tests {
         assert!(c.strike_out(3, 50));
         assert_eq!(c.sig_strike_at(0), None);
         assert_eq!(c.sig_strike_at(1), Some(1.5));
+    }
+    /// (STRIKELEAK) one strike less every k kept frames, the run from 0 after each
+    #[test]
+    fn strike_leak_steps() {
+        let mut c = Config::defaults();
+        c.strike_leak = 3;
+        let (mut r, mut s) = (0, 2);
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            (r, s) = c.leak_step(r, s);
+            seen.push((r, s));
+        }
+        assert_eq!(seen, vec![(1, 2), (2, 2), (0, 1), (1, 1), (2, 1), (0, 0)]);
+    }
+    /// (GATEAUXTE) off: every row may go alone; on: only over the threshold, or with the exposure not known
+    #[test]
+    fn gate_aux_te_threshold() {
+        let mut c = Config::defaults();
+        assert_eq!(c.gate_aux_te, 0.0);
+        assert!(c.gate_aux_alone(1e-3));
+        assert!(c.gate_aux_alone(0.0));
+        assert!(c.gate_aux_alone(f64::NAN));
+        c.gate_aux_te = 5e-3;
+        assert!(c.gate_aux_alone(6e-3));
+        assert!(!c.gate_aux_alone(5e-3));
+        assert!(!c.gate_aux_alone(1e-3));
+        assert!(!c.gate_aux_alone(0.0));
+        assert!(c.gate_aux_alone(f64::NAN));
     }
 }

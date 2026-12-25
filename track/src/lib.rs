@@ -8,5 +8,6 @@ pub mod gpu;
 pub mod img;
 pub mod klt;
 pub mod lk;
+pub mod mask;
 pub mod tools;
 pub mod util;

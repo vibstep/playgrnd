@@ -3,12 +3,12 @@
 # "REGRESS PASS" (exit 0) or "REGRESS FAIL: <tests>" (exit 1).
 #
 #   quick (5 minutes on 4 threads of a loaded machine, builds incremental): unit tests of every crate (estimator
-#         in double and in single precision, models, eval, track; the GPU crate where a GPU is present), selftest
+#         in double and in single precision, models, eval, track, sift, viz; the GPU crate where a GPU is present), selftest
 #         (both precisions), 300-frame runs of
 #         LaMAria R_01_easy (complete pipeline: front end + estimator) compared with stored references, among them
-#         the default itself (run.sh with the Aria profile aria_v2, pinned so that its reference holds: `default`;
-#         run.sh with the current Aria profile aria, named explicitly, without label maps: `default_aria`; TUM-VI
-#         room1 with run.sh: `default_room1`), the
+#         the default itself (run.sh with the Aria profile aria, named explicitly, without label maps: `default_aria`;
+#         TUM-VI room1 with run.sh: `default_room1`) and two earlier defaults (`default`: the profile aria_v2, the
+#         one that reference was recorded with; `default_v3`: aria_v3, baseline n.5), the
 #         simulation, thread-count independence, the GPU paths against the CPU (where a GPU is present).
 #   full: quick + more configurations (TUM-VI room1 in the reference configuration, a second set of calibration
 #         blocks, single precision on the GPU, all GPU stages in the loop, the tracker on the GPU against the CPU).
@@ -107,6 +107,8 @@ ut estimator-f32 regress32 -p $PKG --features f32,vrs
 ut models regress -p srif-models
 ut eval regress -p srif-eval
 ut track regress -p srif-track
+ut sift regress -p srif-sift
+ut viz regress -p srif-viz
 if [ $GPU = 1 ]; then ut gpu regresscu -p srif-gpu -- --test-threads=1; else skip "unit tests gpu" "no GPU"; fi
 if [ $GPU = 1 ] && [ $MODE = full ]; then ut gpu-f32 regresscu32 -p srif-gpu --features f32 -- --test-threads=1; fi
 fi
@@ -164,24 +166,25 @@ run() { local n=$1 b=$2 f=$3 trk=$4 obs=$5; shift 5
 runsh() { local n=$1 q=$2 f=$3; shift 3
   SRIF_OUT=$O $S/run.sh $n $q MAXF=$f OMP_NUM_THREADS=$TH BIN=$B64 EVAL=true "$@" > $O/$n.out 2> $O/$n.prof || echo "(exit code $? of $n)" >> $O/$n.prof
   local e; for e in txt log obs; do [ -e $O/${q}_$n.$e ] && mv $O/${q}_$n.$e $O/$n.$e; done; rm -f $O/${q}_$n.sum $O/${q}_$n.rpe; }
+# (left out too: the counts of alignments and of candidates tried, work done ahead that depends on the threads)
 digest() {
   echo "# trajectory: last 50 lines, without the run-time column"
   tail -50 $1.txt | awk '{$NF=""; print}'
   echo "# log, without times and without the per-frame lines of the front end (their counters depend on the threads)"
-  grep -a -v '^photo: images from \|^photo frame\|time per frame\|^PROF\|^GPU\|memguard\|^  FRAMETIMES\|photo GPU' $1.log | sed 's/ms\/frame [0-9.e+-]*/ms\/frame X/g; s/, [0-9.e+-]* ms\/frame/, X ms\/frame/g; s/ [0-9.e+-]* ms;/ X ms;/g'
+  grep -a -v '^photo: images from \|^photo frame\|time per frame\|^PROF\|^GPU\|memguard\|^  FRAMETIMES\|photo GPU\|^  time per rig (ms)\|^  alignments (CPU\|^  PHXBLUR: cross-blurred alignments that ran' $1.log | sed 's/ms\/frame [0-9.e+-]*/ms\/frame X/g; s/, [0-9.e+-]* ms\/frame/, X ms\/frame/g; s/ [0-9.e+-]* ms;/ X ms;/g; s/ [0-9.e+-]* ms per image/ X ms per image/g; s/(candidates tried [0-9.e+-]*/(candidates tried X/'
 }
 # largest difference of the positions (columns 2-4) between two digests or trajectories; exit 1 above tol
 dpos() { awk -v tol=$3 'FNR==NR{ if($0 ~ /^# log/) s=1; if(!s && $0 !~ /^#/ && NF>3) a[++n]=$2" "$3" "$4; next }
   { if($0 ~ /^# log/) t=1; if(!t && $0 !~ /^#/ && NF>3){ m++; if(m>n) next; split(a[m],q," "); for(i=1;i<=3;i++){d=q[i]-$(i+1); if(d<0)d=-d; if(d>mx)mx=d} } }
   END{ if(n!=m && !pre){ printf "lines %d vs %d", n, m; exit 1 } printf "%.3g m", mx; exit (mx<=tol?0:1) }' pre=${PRE:-0} $1 $2; }
-# a digest with the data root of the paths in its log lines replaced (`<data>/lamaria/...`): references recorded on
-# one machine hold its data root (e.g. the IMURAW line)
+# a digest with the data root of the paths in its log lines replaced (`<data>/lamaria/...`): references are written in
+# this form and hold no data root (e.g. the IMURAW line)
 normp() { sed -E 's#[^ ]*/(lamaria|tumvi)/#<data>/\1/#g' "$1"; }
 # check <name> <tolerance under ROUNDING=1> : the run's digest against regress/<name>.ref
 check() { local n=$1 tol=$2
   if [ ! -s $O/$n.txt ]; then fail "$n" "no trajectory: $(tail -2 $O/$n.log | tr '\n' ' ' | cut -c1-200)"; return; fi
   digest $O/$n > $O/$n.dig
-  if regen $n; then cp $O/$n.dig $REF/$n.ref; pass "$n" "reference written"; return; fi
+  if regen $n; then normp $O/$n.dig > $REF/$n.ref; pass "$n" "reference written"; return; fi
   if [ ! -s $REF/$n.ref ]; then fail "$n" "no reference regress/$n.ref (REGEN=$n)"; return; fi
   if cmp -s <(normp $O/$n.dig) <(normp $REF/$n.ref); then pass "$n" "exact"; return; fi
   local d rc; d=$(dpos $REF/$n.ref $O/$n.dig ${tol}); rc=$?
@@ -218,11 +221,12 @@ if [ $MODE = full ]; then
   if [ $HAVET = 1 ]; then CONF="tum room1"; run room1 $B64 300 $TRKT -; check room1 2e-2; CONF=lam; else noT room1; fi
 fi
 
-# the default: run.sh itself, with the start alignment and (on LaMAria) the Aria profile aria_v2 (the profile the
-# reference regress/default.ref was recorded with: `default`) and the current Aria profile aria, named explicitly
-# (`default_aria`; a change of profiles/aria.env changes its result: REGEN=default_aria)
+# the default: run.sh itself, with the start alignment and (on LaMAria) an Aria profile: the current one, aria, named
+# explicitly (`default_aria`: with the RGB camera and the SIFT tracker inside the filter; a change of profiles/aria.env
+# changes its result: REGEN=default_aria), and the earlier defaults aria_v2 (`default`) and aria_v3 (`default_v3`)
 sec "the default (run.sh, 300 frames, $TH threads)"
 if [ $HAVEL = 1 ]; then runsh default R_01_easy 300 TRACKS=$TRK PROFILE=aria_v2; check default 2e-2; else noL default; fi
+if [ $HAVEL = 1 ]; then runsh default_v3 R_01_easy 300 TRACKS=$TRK PROFILE=aria_v3; check default_v3 2e-2; else noL default_v3; fi
 if [ $HAVEL = 1 ]; then runsh default_aria R_01_easy 300 TRACKS=$TRK PROFILE=aria; check default_aria 2e-2; else noL default_aria; fi
 if [ $HAVET = 1 ]; then runsh default_room1 room1 300 TRACKS=$TRKT; check default_room1 2e-2; else noT default_room1; fi
 

@@ -240,6 +240,83 @@ unsafe fn dot_fma(a: &[Real], b: &[Real]) -> Real {
     }
     t
 }
+/// The blocks of 16 entries of `v` that hold a nonzero entry, as their first indices (increasing), among the whole
+/// blocks of 16 from the start of `v` (the entries behind the last whole block are not listed: `dot_blk` and
+/// `axpy_blk` always take them).
+pub fn nz_blocks16(v: &[Real], out: &mut Vec<usize>) {
+    out.clear();
+    let n16 = v.len() - v.len() % 16;
+    let mut i = 0;
+    while i < n16 {
+        if v[i..i + 16].iter().any(|x| *x != 0.0) {
+            out.push(i);
+        }
+        i += 16;
+    }
+}
+/// `dot(a, b)` for an `a` that is zero outside the blocks `blk` (of `nz_blocks16(a)`) and the entries behind its last
+/// whole block of 16: the same running sums as `dot` with the same terms in the same order, without the terms that
+/// are products with a zero of `a` (such a term leaves its running sum as it is, `b` being finite): the same number
+/// bit for bit. The work is that of the listed blocks.
+#[inline]
+pub fn dot_blk(a: &[Real], b: &[Real], blk: &[usize]) -> Real {
+    let n = a.len().min(b.len());
+    #[cfg(not(feature = "f32"))]
+    {
+        if n >= 32 && simd() {
+            assert!(blk.last().map_or(true, |&i| i + 16 <= n));
+            return unsafe { dot_fma_blk(a, b, blk) };
+        }
+    }
+    let _ = (n, blk);
+    dot(a, b)
+}
+/// (safety: the caller has checked that the processor has AVX2 and FMA, and that every block is inside both slices)
+#[cfg(not(feature = "f32"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_fma_blk(a: &[Real], b: &[Real], blk: &[usize]) -> Real {
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let (pa, pb) = (a.as_ptr(), b.as_ptr());
+    let (mut s0, mut s1, mut s2, mut s3) = (_mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd(), _mm256_setzero_pd());
+    for &i in blk {
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0);
+        s1 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 4)), _mm256_loadu_pd(pb.add(i + 4)), s1);
+        s2 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 8)), _mm256_loadu_pd(pb.add(i + 8)), s2);
+        s3 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i + 12)), _mm256_loadu_pd(pb.add(i + 12)), s3);
+    }
+    // (behind the last whole block: as `dot_fma`)
+    let mut i = n - n % 16;
+    while i + 4 <= n {
+        s0 = _mm256_fmadd_pd(_mm256_loadu_pd(pa.add(i)), _mm256_loadu_pd(pb.add(i)), s0);
+        i += 4;
+    }
+    let s = _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3));
+    let mut q = [0.0 as Real; 4];
+    _mm256_storeu_pd(q.as_mut_ptr(), s);
+    let mut t = (q[0] + q[1]) + (q[2] + q[3]);
+    while i < n {
+        t += *pa.add(i) * *pb.add(i);
+        i += 1;
+    }
+    t
+}
+/// `axpy(y, a, x)` for an `x` that is zero outside the blocks `blk` (of `nz_blocks16(x)`) and the entries behind its
+/// last whole block of 16: the entries of `y` at the zeros of `x` are left as they are (`axpy` adds a zero to them).
+#[inline]
+pub fn axpy_blk(y: &mut [Real], a: Real, x: &[Real], blk: &[usize]) {
+    let n = y.len().min(x.len());
+    for &i in blk {
+        let (yb, xb) = (&mut y[i..i + 16], &x[i..i + 16]);
+        for q in 0..16 {
+            yb[q] += a * xb[q];
+        }
+    }
+    let i0 = n - n % 16;
+    for (yi, xi) in y[i0..n].iter_mut().zip(&x[i0..n]) {
+        *yi += a * xi;
+    }
+}
 /// dot product (four running sums, so that the compiler can use the vector registers)
 #[inline]
 pub fn dot_scalar(a: &[Real], b: &[Real]) -> Real {

@@ -82,6 +82,10 @@ pub struct HistRig {
     pub fr_re: i64,
     /// (MR=1) a matcher rig: a query frame of the match file (mr.rs)
     pub mr: bool,
+    /// (PLACE, place.rs) a place rig: a place frame of the tracks file, and its "K" pixels by identifier (one per
+    /// camera that saw the feature)
+    pub place: bool,
+    pub px: std::collections::BTreeMap<i32, Vec<Ob>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,6 +116,18 @@ pub struct HistOpts {
     pub max_d: Real,
     pub n_min: i32,
     pub cons: Real,
+    /// (HISTNMIN2, front end; 0: off) a frame with fewer finds than `n_min` but at least `n_min2`: the finds within
+    /// `cons` px of their median offset are accepted when that median is within `small` px (HISTSMALL) of the
+    /// predictions (the pose is already tied to the keyrigs, e.g. by the finds of the frames before)
+    pub n_min2: i32,
+    pub small: Real,
+    /// (HISTNBR, front end; 0: off) in a frame with too few finds for a consensus, a find within `nbr_d` px (HISTNBRD)
+    /// of its prediction is accepted when at least `nbr_k` (HISTNBRK) live points tracked in its camera within
+    /// `nbr_r` px (HISTNBR) of it were born no later than the frame the point was lost in (they were tracked while
+    /// it was: the same piece of the scene is in view)
+    pub nbr_r: Real,
+    pub nbr_k: i32,
+    pub nbr_d: Real,
     /// (HISTREHOST) the kept points of a keyframe that does not become a keyrig keep their block and are re-hosted
     /// while they wait to be found again; removed after `re_age` seconds unseen (HISTREAGE), at most `re_max` of them
     /// (HISTREMAX, the longest unseen go first)
@@ -131,7 +147,7 @@ pub struct HistOpts {
 }
 impl Default for HistOpts {
     fn default() -> Self {
-        HistOpts { on: false, nmax: 8, min_pts: 8, max_pts: 60, cell: 45.0, pitch: 0.0, rad: 2.0, age: 120.0, far: 10.0, anch: 1, rho_sd: 0.2, mv: false, sig_b: 0.01, sig_r: 1.0, gate: 0, dbg: false, relin: true, gap_min: 0, calc: true, pls: true, max_d: 12.0, n_min: 5, cons: 3.0, rehost: false, re_age: 10.0, re_max: 300, id: false, id_r: 20.0, id_k: 2, id_d: 1.5, id_n: 3, id_s: 2.0 }
+        HistOpts { on: false, nmax: 8, min_pts: 8, max_pts: 60, cell: 45.0, pitch: 0.0, rad: 2.0, age: 120.0, far: 10.0, anch: 1, rho_sd: 0.2, mv: false, sig_b: 0.01, sig_r: 1.0, gate: 0, dbg: false, relin: true, gap_min: 0, calc: true, pls: true, max_d: 12.0, n_min: 5, cons: 3.0, n_min2: 0, small: 1.5, nbr_r: 0.0, nbr_k: 2, nbr_d: 3.0, rehost: false, re_age: 10.0, re_max: 300, id: false, id_r: 20.0, id_k: 2, id_d: 1.5, id_n: 3, id_s: 2.0 }
     }
 }
 
@@ -284,7 +300,7 @@ impl Win {
         let mut near: i32 = -1;
         let mut dn = Real::MAX;
         for (s, r) in self.hist.rigs.iter().enumerate() {
-            if r.alive && r.mr == mr && self.same_cell(r, x, yaw, pitch) {
+            if r.alive && r.mr == mr && !r.place && self.same_cell(r, x, yaw, pitch) {
                 let d = (r.fr.x.p - x.p).norm();
                 if d < dn {
                     dn = d;
@@ -843,6 +859,22 @@ impl Brk {
         o.max_d = env("HISTMAXD", o.max_d);
         o.n_min = env("HISTNMIN", o.n_min as Real) as i32;
         o.cons = env("HISTCONS", o.cons);
+        o.n_min2 = env("HISTNMIN2", 0.0) as i32;
+        o.small = env("HISTSMALL", o.small);
+        o.nbr_r = env("HISTNBR", 0.0);
+        o.nbr_k = env("HISTNBRK", o.nbr_k as Real) as i32;
+        o.nbr_d = env("HISTNBRD", o.nbr_d);
+        if o.n_min2 > 0 || o.nbr_r > 0.0 {
+            eprintln!(
+                "HIST: frames with fewer finds than {} (HISTNMIN): HISTNMIN2 {} (0: off), accepted when their median offset is within {} px (HISTSMALL); HISTNBR {} px (0: off), a find within {} px (HISTNBRD) of its prediction with at least {} (HISTNBRK) live points near it born before its loss",
+                o.n_min,
+                o.n_min2,
+                g6(o.small),
+                g6(o.nbr_r),
+                g6(o.nbr_d),
+                o.nbr_k
+            );
+        }
         o.rehost = env("HISTREHOST", 0.0) > 0.0;
         o.re_age = f64::from(env("HISTREAGE", o.re_age as Real));
         o.re_max = env("HISTREMAX", o.re_max as Real).max(0.0) as usize;
@@ -933,7 +965,12 @@ impl Brk {
                 }
                 continue;
             }
-            if p.keep || p.a.nrows() == 0 || self.last_fr[*id as usize] > back_id {
+            let lim = if self.causal && *id < ph.id0 { back_id - 1 } else { back_id };
+            if p.keep || p.a.nrows() == 0 || self.last_fr[*id as usize] > lim {
+                continue;
+            }
+            // (PLACE, place.rs) a point of a place rig is not kept: a later row makes it again from the rig's pixel
+            if self.place.is_pt(*id) {
                 continue;
             }
             // (it would be removed now) kept if it is hosted (a frame of the window, or a keyrig) and good enough;
@@ -1072,6 +1109,19 @@ impl Brk {
             self.mr.pending = self.w.fr[fi].id;
             return true;
         }
+        if self.place.on {
+            // (PLACE, place.rs) a place frame becomes a place rig unless the file has retired it already;
+            // otherwise the rules of an ordinary keyframe apply
+            self.place.pending = -1;
+            let fid = self.w.fr[fi].id;
+            if self.place.is_frame(fid) {
+                if !self.place.retired.contains(&fid) {
+                    self.place.pending = fid;
+                    return true;
+                }
+                self.place.st.not_adopted += 1;
+            }
+        }
         if self.w.hist.o.nmax == 0 {
             return false;
         }
@@ -1197,6 +1247,10 @@ impl Brk {
         let mut rig = HistRig { alive: true, yaw, pitch, last_re: -1, ..Default::default() };
         rig.mr = self.mr.o.on && self.mr.pending == f.id;
         self.mr.pending = -1;
+        rig.place = self.place.on && self.place.pending == f.id;
+        if self.place.on {
+            self.place.pending = -1;
+        }
         rig.fr = Fr { id: f.id, t: f.t, x: f.x, lin: f.lin, blk: true, kf: true, cls: true, col: dst, ..Default::default() };
         // (velocity and biases of a keyrig are not states: zero deviation)
         rig.fr.lin.v = rig.fr.x.v;
@@ -1243,6 +1297,8 @@ impl Brk {
         self.w.hist.rigs[slot].npts = n;
         if self.w.hist.rigs[slot].mr {
             self.mr.st.rigs_adopted += 1;
+        } else if self.w.hist.rigs[slot].place {
+            self.place_adopted(slot);
         } else {
             self.w.hist.st.n_adopt += 1;
         }
@@ -1275,12 +1331,18 @@ impl Brk {
         }
         let col = self.w.hist.rigs[slot].fr.col;
         let (id, fr_re) = (self.w.hist.rigs[slot].fr.id, self.w.hist.rigs[slot].fr_re);
+        let was_place = self.w.hist.rigs[slot].place;
+        if was_place {
+            self.place_dropped(slot);
+        }
         self.w.hist.rigs[slot].alive = false;
         // (the columns are ordinary dense columns for the elimination: `shift_cols` moves the others up and counts
         //  the historical columns down)
         let cols: Vec<usize> = (col..col + 6).collect();
         self.elim_scalars(&cols, 1);
-        self.w.hist.st.n_drop[why] += 1;
+        if !was_place {
+            self.w.hist.st.n_drop[why] += 1;
+        }
         let back = self.w.fr.back().map(|f| f.id).unwrap_or(-1);
         self.w.hist.logln(format!("drop frame {} slot {} why {} at {} points {} frames observed again {}", id, slot, ["age", "far", "empty", "thin"][why], back, ids.len(), fr_re));
         self.refs_fresh = false;
@@ -1296,7 +1358,7 @@ impl Brk {
         };
         if self.ph.mode != 0 {
             // (front end) points of keyrigs whose template is gone cannot be found again: removed
-            let gone: Vec<i32> = self.pt.iter().filter(|(id, p)| p.hh >= 0 && p.refs.is_empty() && !self.ph.pp.contains_key(*id) && !self.mr.is_pt(**id)).map(|(id, _)| *id).collect();
+            let gone: Vec<i32> = self.pt.iter().filter(|(id, p)| p.hh >= 0 && p.refs.is_empty() && !self.ph.pp.contains_key(*id) && !self.mr.is_pt(**id) && !self.place.is_pt(**id)).map(|(id, _)| *id).collect();
             for id in &gone {
                 self.pt.remove(id);
             }
@@ -1325,7 +1387,9 @@ impl Brk {
                 r.fr_re += 1;
                 r.last_re = back;
             }
-            if cnt[s] == 0 && !r.mr {
+            if r.place {
+                // (PLACE, place.rs) a place rig goes by its own rule only (`place_retire`, below)
+            } else if cnt[s] == 0 && !r.mr {
                 drop.push((s, 2));
             } else if act[s] {
                 // (a keyrig whose points are being observed is not removed)
@@ -1338,7 +1402,8 @@ impl Brk {
         for (s, why) in drop {
             self.hist_drop(s, why);
         }
-        while self.w.hist.rigs.iter().filter(|r| r.alive && !r.mr).count() > o.nmax {
+        self.place_retire();
+        while self.w.hist.rigs.iter().filter(|r| r.alive && !r.mr && !r.place).count() > o.nmax {
             // the most redundant keyrig: of the closest pair (position / HISTRAD + viewing direction / cell) the
             // member with fewer points; keyrigs being observed stay
             let rd = crate::consts::PI / 180.0;
@@ -1347,7 +1412,7 @@ impl Brk {
             let mut best: Option<(Real, usize)> = None;
             for a in 0..rg.len() {
                 for b in a + 1..rg.len() {
-                    if !rg[a].alive || !rg[b].alive || rg[a].mr || rg[b].mr {
+                    if !rg[a].alive || !rg[b].alive || rg[a].mr || rg[b].mr || rg[a].place || rg[b].place {
                         continue;
                     }
                     let d = (rg[a].fr.x.p - rg[b].fr.x.p).norm() / o.rad.max(1e-3) + wrap(rg[a].yaw - rg[b].yaw).abs() / cell;

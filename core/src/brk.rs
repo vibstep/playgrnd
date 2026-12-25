@@ -55,7 +55,11 @@ pub struct Brk {
     pub lc: LiftCache,
     /// (GATEMODE=1) number of times each track was gated; tracks dropped
     pub strikes: BTreeMap<i32, i32>,
-    /// (STRIKEHEAL) of a point with strikes: the frames in a row in which the newest-frame gate judged and kept it
+    /// (GATETAPER) the strikes of each point as the sum of its amounts (one minus the smallest taper weight of its
+    /// rows in a frame)
+    pub fstrikes: BTreeMap<i32, Real>,
+    /// (STRIKEHEAL, STRIKELEAK) of a point with strikes: the frames in a row in which the newest-frame gate judged and
+    /// kept it
     pub heal: BTreeMap<i32, i32>,
     pub dead: BTreeSet<i32>,
     /// (during a solve) Rx' Rx, and the Rx it was made from
@@ -64,6 +68,11 @@ pub struct Brk {
     /// (GPUMIX) the same in double (upper triangle, K x K column-major)
     pub hpri64: Vec<f64>,
     pub hpri64_of: M,
+    /// (PHTEPIU) the covariance of the newest frame's 15 states is kept from the system of the first step of every
+    /// solve (`pred_cov`, of the frame `pred_cov_id`): 15 more right-hand sides of the factorization the step uses
+    pub pred_cov_on: bool,
+    pub pred_cov: M,
+    pub pred_cov_id: i32,
     pub want_cov: bool,
     /// (want_cov) covariance of the newest frame's 15 states after the solve
     pub cov_new: M,
@@ -100,6 +109,9 @@ pub struct Brk {
     /// (VIARULE=2) the plausible candidates refused earlier from this first frame: attempt frame, v0
     /// (world), tilt change, scale test (chosen from at the end of the grace time)
     pub via_pool: Vec<(i32, crate::mat::V3, crate::mat::V2, f64)>,
+    /// (VIAHAND, start.rs `Hand`) the velocity that the segment lost before this start hands over, when it says
+    /// that the device moves faster than a person walks (set by main; None: the start as without VIAHAND)
+    pub via_hand: Option<crate::start::Hand>,
     /// (RESTPH, start.rs `rest_hold_on`) 0: off or not a start at rest; 1: the start was at rest and the device has
     /// not moved since (no photometric points); 2: released. `rest_t`: time of the frame the filter started at rest
     pub rest_ph: u8,
@@ -114,6 +126,15 @@ pub struct Brk {
     /// (GPURES) the rows of the points on the device (dstore.rs)
     #[cfg(feature = "cuda")]
     pub ds: Option<Box<crate::dstore::DStore>>,
+    /// (HOLD, hold.rs) causal holding of the points of "O" rows across gaps
+    pub hold: crate::hold::Hold,
+    /// (PLACE, place.rs) place rigs: causal ties of "O" rows across a revisit
+    pub place: crate::place::Place,
+    /// (HOLD, PLACE) `last_fr` of a track of the file is the newest frame it was seen in so far, not its last frame
+    /// in the file: a track seen in the newest frame is taken to go on (`lf_lim`)
+    pub causal: bool,
+    /// (LIVESIFT, livesift.rs) the SIFT tracker runs beside the filter and hands its rows to `add_frame`
+    pub live_on: bool,
     /// (GPURES=2) the dense block before the latent rotation (the check of the whitening)
     #[cfg(feature = "cuda")]
     pub rx_before_rot: M,
@@ -144,16 +165,24 @@ impl Brk {
             st: Stats::default(),
             lc: LiftCache::default(),
             strikes: BTreeMap::new(),
+            fstrikes: BTreeMap::new(),
             heal: BTreeMap::new(),
             dead: BTreeSet::new(),
             hpri: M::zeros(0, 0),
             hpri_of: M::zeros(0, 0),
             hpri64: Vec::new(),
             hpri64_of: M::zeros(0, 0),
+            pred_cov_on: false,
+            pred_cov: M::zeros(0, 0),
+            pred_cov_id: i32::MIN,
             want_cov: false,
             cov_new: M::zeros(0, 0),
             want_cal_cov: false,
             cal_cov: M::zeros(0, 0),
+            hold: Default::default(),
+            place: Default::default(),
+            causal: false,
+            live_on: false,
             rc: crate::calx::ResCorr { on: crate::config::env("RESCORR", 0.0) > 0.0, ..Default::default() },
             ph: Photo::default(),
             mr: Default::default(),
@@ -167,6 +196,7 @@ impl Brk {
             via_rebase: false,
             via_carry: None,
             via_pool: Vec::new(),
+            via_hand: None,
             rest_ph: 0,
             rest_t: 0.0,
             hl: Default::default(),

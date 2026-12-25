@@ -337,6 +337,22 @@ impl Brk {
                 }
             });
         }
+        if crate::prof::enabled() && kc > 0 && zo > 0 {
+            // (PROF) how full CT is: the share of its entries that are not zero, and the runs of nonzero entries of a row
+            let (mut nz, mut runs) = (0usize, 0usize);
+            for col in lay.ct.chunks(kc) {
+                let mut inrun = false;
+                for x in col {
+                    let b = *x != 0.0;
+                    nz += b as usize;
+                    runs += (b && !inrun) as usize;
+                    inrun = b;
+                }
+            }
+            crate::prof::count("opt: CT share of nonzero entries", nz as Real / (kc * zo) as Real);
+            crate::prof::count("opt: CT runs of nonzero entries per prior row", runs as Real / zo as Real);
+            crate::prof::count("opt: prior rows (all active points)", zo as Real);
+        }
         lay.kc = kc;
         lay.rmap = rmap;
         self.sv.buf.cdl.clear();
@@ -832,14 +848,28 @@ impl Win {
             } else {
                 self.obs_blocks_gen(rf.fi, o, p, rfo[i], ho, &mut bl)
             };
-            let (r, jf, n) = match got {
+            let (mut r, mut jf, n) = match got {
                 Some(x) => x,
                 None => {
                     c0 += self.hub(10.0);
                     continue;
                 }
             };
-            c0 += self.hub(n);
+            // (GATETAPER) the taper weight of the row at this residual and the strike weight of its point: exactly 1
+            // without the switch
+            let fid = self.fr[rf.fi].id;
+            let tf = self.tap_row(fid, n, p.tw);
+            if tf != 1.0 {
+                r *= tf;
+                jf *= tf;
+                for bx in bl.b[..bl.n].iter_mut() {
+                    for q in 0..bx.n {
+                        bx.j[0][q] *= tf;
+                        bx.j[1][q] *= tf;
+                    }
+                }
+            }
+            c0 += self.loss(fid, n, p.tw);
             hpp += jf.transpose() * jf;
             bp += jf.transpose() * r;
             // (the blocks have 6 or 3 columns: `rank2` with the length known is straight vector code)
@@ -865,7 +895,7 @@ impl Win {
                 // above, with its own width
                 let sw = if self.cfg.huber > 0.0 && n > self.cfg.huber { (self.cfg.huber / n).sqrt() } else { 1.0 };
                 let (g0, g1) = self.x.gz_rows(&self.fr[rf.fi], o);
-                let s = -o.w * sw;
+                let s = if tf != 1.0 { -o.w * sw * tf } else { -o.w * sw };
                 match &o.wm {
                     None => {
                         for q in 0..nk {
@@ -1055,7 +1085,10 @@ impl Brk {
                     let r = if fast && !rsob { w.obs_fast_r(cf, rf.fi, &f.obs[rf.oi], p, hosted) } else { w.obs_r(&f.x, &f.obs[rf.oi], p, &p.f) };
                     r.map(|r| r.norm())
                 };
-                s += w.hub(n.unwrap_or(10.0));
+                s += match n {
+                    Some(n) => w.loss(f.id, n, p.tw),
+                    None => w.hub(10.0),
+                };
             }
             p.c0 = s;
         });
@@ -1289,8 +1322,9 @@ impl Brk {
             if mrows > 0 && kc > 0 {
                 let ct: &[Real] = &lay.ct;
                 let wz: &[Real] = wz;
-                // (four bands of about the same area of the triangle; one for a small K)
-                let nb = if kc >= 64 { 4 } else { 1 };
+                // (bands of about the same area of the triangle: twelve, so that six or eight threads all have work,
+                //  four for a smaller K, one for a small K; an entry does not depend on the band it is computed in)
+                let nb = if kc >= 192 { 12 } else if kc >= 64 { 4 } else { 1 };
                 let edge = |b: usize| if b >= nb { kc } else { (kc as Real * (b as Real / nb as Real).sqrt()).round() as usize };
                 let bands: Vec<Vec<Real>> = (0..nb)
                     .into_par_iter()
@@ -1311,11 +1345,23 @@ impl Brk {
                     }
                 }
             }
-            // the upper triangle from the lower one
-            for j in 0..n {
-                for i in j + 1..n {
-                    hd[i * n + j] = hd[j * n + i];
+            // the upper triangle from the lower one (by tiles: the entries written, a column apart each, stay in the
+            // cache with the ones read)
+            const TB: usize = 32;
+            let mut jb = 0;
+            while jb < n {
+                let je = (jb + TB).min(n);
+                let mut ib = jb;
+                while ib < n {
+                    let ie = (ib + TB).min(n);
+                    for j in jb..je {
+                        for i in ib.max(j + 1)..ie {
+                            hd[i * n + j] = hd[j * n + i];
+                        }
+                    }
+                    ib = ie;
                 }
+                jb = je;
             }
         }
         (h, g)

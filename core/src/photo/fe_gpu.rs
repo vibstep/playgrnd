@@ -241,7 +241,7 @@ impl<'a> View<'a> {
             Some(a) => a,
             None => lost!(0),
         };
-        if (pred.x - self.kb[c].cx).hypot(pred.y - self.kb[c].cy) > o.max_r + 10.0 {
+        if (pred.x - self.kb[c].cx).hypot(pred.y - self.kb[c].cy) > o.max_r + 10.0 || o.mask.on(c, pred.x, pred.y) {
             lost!(1);
         }
         let mut places = Vec::new();
@@ -596,7 +596,7 @@ fn new_batch_dev(g: &mut PhGpu, v: &View, x: &Nav, w: &Win, f: &Fr, hc: usize, c
                 q.born = f.id;
                 q.seen = f.id;
             }
-            let mut nc = Nc { q, st: 0, so: None, z: V2::new(gk.z[0], gk.z[1]), cn: Cnt::default(), so2: None };
+            let mut nc = Nc { q, st: 0, so: None, z: V2::new(gk.z[0], gk.z[1]), cn: Cnt::default(), so2: None, bl: Real::NAN, blx: 255 };
             if r.tcode == 0 {
                 return nc;
             }
@@ -713,6 +713,14 @@ fn track_points_dev(g: &mut PhGpu, v: &View, x: &Nav, fid: i32, tr: &mut [Tr], q
                 }
                 return Err(k);
             }
+            // (PHMASK) the test of `obs_pre` that the device does not make: a point predicted onto the vehicle is not
+            // followed in this image
+            if o.mask.on(c, p.pred[0], p.pred[1]) {
+                if c == q.hc {
+                    cn.why[1] += 1;
+                }
+                return Err(1);
+            }
             let pr = Pre { pred: V2::new(p.pred[0], p.pred[1]), a: M2::new(p.a[0], p.a[1], p.a[2], p.a[3]), lev: o.lev, trace: m.1, places: Vec::new() };
             v.obs_post(&pr, &res[i], id, q, c, true, cn)
         };
@@ -825,7 +833,7 @@ pub(crate) fn new_batch(g: &mut PhGpu, v: &View, x: &Nav, w: &Win, f: &Fr, hc: u
         .zip(slots.par_iter())
         .with_min_len(2)
         .map(|((ge, r), &slot)| {
-            let mut nc = Nc { q: ge.q, st: 0, so: None, z: ge.z, cn: Cnt::default(), so2: None };
+            let mut nc = Nc { q: ge.q, st: 0, so: None, z: ge.z, cn: Cnt::default(), so2: None, bl: Real::NAN, blx: 255 };
             nc.q.slot = slot;
             if r.tcode == 0 {
                 return nc;

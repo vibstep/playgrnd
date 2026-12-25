@@ -115,7 +115,7 @@ fn join(a: &str, b: &str) -> String {
 }
 
 /// The printed line of one trajectory (None with its text when too short), and the data of the plot.
-fn evaluate(file: &str, gt_t: &[f64], gt: &np::Table) -> Result<(String, Option<Evaluated>), String> {
+fn evaluate(file: &str, gt_t: &[f64], gt: &np::Table, gap: f64) -> Result<(String, Option<Evaluated>), String> {
     let e = np::loadtxt(file, false)?;
     if !e.two_dim() || e.rows < 20 {
         return Ok((format!("{}: too short", np::basename(file)), None));
@@ -129,7 +129,7 @@ fn evaluate(file: &str, gt_t: &[f64], gt: &np::Table) -> Result<(String, Option<
         .filter(|&i| {
             let t = e.at(i, 0);
             let j = np::searchsorted(gt_t, t).clamp(1, ng - 1);
-            t >= gt_t[0] && t <= gt_t[ng - 1] && gt_t[j] - gt_t[j - 1] < 0.2
+            t >= gt_t[0] && t <= gt_t[ng - 1] && gt_t[j] - gt_t[j - 1] < gap
         })
         .collect();
     let n = rows.len();
@@ -215,7 +215,7 @@ fn remove(args: &mut Vec<String>, v: &str) -> Result<(), String> {
     }
 }
 
-pub const USAGE: &str = "srif-eval ate <ground truth dir> <trajectory> [<trajectory> ...] [--plot fig.svg] [--title text]";
+pub const USAGE: &str = "srif-eval ate <ground truth dir> <trajectory> [<trajectory> ...] [--plot fig.svg] [--title text] [--gap <s>]";
 
 /// `argv`: the arguments after `ate`. Prints one line per trajectory; an error ends the run with the last line of
 /// the error of the Python tool on the standard error.
@@ -229,6 +229,15 @@ pub fn run(argv: &[String], out: &mut dyn std::io::Write) -> Result<(), String> 
     if !title.is_empty() {
         remove(&mut args, &title)?;
     }
+    // (--gap <s>, not in the Python tool: a ground truth with poses farther apart than 0.2 s is one with gaps there,
+    // and the estimate inside a gap is left out; a ground truth at a lower rate gives its spacing)
+    let gap = match option(argv, "--gap")? {
+        Some(g) => {
+            remove(&mut args, &g)?;
+            g.parse::<f64>().map_err(|_| format!("--gap {g}: a number of seconds expected"))?
+        }
+        None => 0.2,
+    };
     if args.is_empty() {
         return Err(format!("usage: {USAGE}"));
     }
@@ -248,7 +257,7 @@ pub fn run(argv: &[String], out: &mut dyn std::io::Write) -> Result<(), String> 
 
     let mut res: Vec<Evaluated> = Vec::new();
     for f in &args[1..] {
-        let (line, ev) = evaluate(f, &gt_t, &gt)?;
+        let (line, ev) = evaluate(f, &gt_t, &gt, gap)?;
         let _ = writeln!(out, "{line}");
         if let Some(ev) = ev {
             // a dictionary keyed by the name: a repeated name replaces the earlier result

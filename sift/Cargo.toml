@@ -1,0 +1,30 @@
+# srif-sift: SIFT features, their matching and the strictly causal tracker with place rigs (README.md). A library
+# with no dependency on the estimator: the estimator's module core/src/livesift.rs runs it beside the filter and
+# hands its rows to place.rs; the binary `srif-sift` (feature `vrs`) runs it alone on a recording, with a stored
+# trajectory in the place of the filter's estimate, for comparisons on one trajectory.
+[package]
+name = "srif-sift"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "srif_sift"
+path = "src/lib.rs"
+
+[[bin]]
+name = "srif-sift"
+path = "src/main.rs"
+required-features = ["vrs"]
+
+# vrs: the tool reads the images from the Aria .vrs recording (Meta's VRS library, ../vrs/README.md). The library
+# itself does not need it.
+[features]
+vrs = ["dep:srif-vrs"]
+
+[dependencies]
+rayon = { workspace = true }
+# the eigenvalues of the 10 x 10 matrix of the five-point solution (five.rs)
+nalgebra = { workspace = true }
+# the descriptor products of a pair of images (one sgemm of 900 x 128 x 900); the crate the estimator multiplies with
+matrixmultiply = "0.3"
+srif-vrs = { path = "../vrs", optional = true }

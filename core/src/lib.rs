@@ -53,14 +53,22 @@ pub mod config;
 /// (CONS) consider states: calibration columns used with their uncertainty but not updated
 pub mod cons;
 pub mod elim;
+/// `srif evalmodel`: the filter's cost terms evaluated offline on a stored trajectory and calibration path
+pub mod evalmodel;
 pub mod fmt;
 pub mod gauge;
 /// (GATELOG) the log of the observations the newest-frame gate judges
 pub mod gatelog;
 /// (HEALTHLOG) the per-frame log of the newest frame's correction against its inertial prediction and of its gate
 pub mod healthlog;
+pub mod inglog8;
 pub mod gpu;
 pub mod hist;
+pub mod hold;
+/// (PLACE) place rigs: causal ties across a revisit from the rig's own pixels
+pub mod place;
+/// (LIVESIFT) the SIFT tracker with place rigs beside the filter: its rows made in process, on the filter's estimate
+pub mod livesift;
 pub mod histsim;
 #[cfg(feature = "cuda")]
 pub mod dstore;
@@ -104,3 +112,5 @@ pub mod slide;
 pub mod smooth;
 pub mod start;
 pub mod stats;
+/// (VIZREC) the record of a run for the viewer (srif-viz): a hook that only reads
+pub mod viz;

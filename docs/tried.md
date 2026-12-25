@@ -1,4 +1,4 @@
-# What was tried on the estimator, and what came of it (log, 2026-11-27)
+# What was tried on the estimator, and what came of it (log, 2026-11-27; December added 2026-12-13)
 
 One log of every line of work on the Rust estimator (`srif/`) that produced a result: the idea, how it was tested,
 the numbers, the verdict, what was not tried, and where the code and the full report are. It is compiled from the
@@ -25,6 +25,14 @@ below names the source file and function, so it can be found under the tag.
   default, K = today's default. Before 2026-11-24 the runs used the **reference configuration** of `srif/run.sh`
   (`build/srif_u1`, no start alignment, no calibration states). Each item says which default its numbers were
   measured against.
+- **Baselines since 2026-12-05** (items 40-66). The user's names: n.1 = `aria_v2` (the default above), n.2 = the
+  consolidation of 2026-12-05, n.3 = n.2 + start fixes and the tracking-lost rule (2026-12-06), n.4 = n.3 + smoothed
+  trajectories + `srif bridge` (2026-12-08), n.5 = n.4 + `BAJUMP` and the bridge's barometer and retry (2026-12-09),
+  n.6 = n.5 + the RGB camera with its night gates, `RESTPH`, and ties across a revisit read from a file (an internal
+  step), 6.1 = n.6 with the SIFT tracker inside the filter (2026-12-24, internal too), 6.2 = 6.1 with the tie
+  switches of item 65 (2026-12-25, today's `srif/profiles/aria.env`; n.5's is `aria_v3.env`). Up to n.5 each has two runs per recording: N (SLAM cameras alone) and G (+ the RGB
+  camera's keys of item 44), each instantaneous (`c`) and smoothed (`z`). From n.3 on the numbers are one sample per
+  configuration on the eleven training recordings; only training numbers are given here.
 - **Official score**: the LaMAria benchmark's score from its own code (`tools/lamaria_score.py`), 0-100 per
   recording, a diverged run counts 0. Two rounding samples are written `a / b`; the second differs only in rounding
   (`ROWCHUNKS=0`).
@@ -118,6 +126,34 @@ below names the source file and function, so it can be found under the tag.
 | 37. Heading drift in turns, the turn test | the turn term is calibration that moves with temperature | [yaw_drift.md](reports/yaw_drift.md) |
 | 38. Low light: set 4 diagnosis | the old default's night loss was a heading drift; front end loses points to the correlation test | [low_light.md](reports/low_light.md), [set4_scores.md](reports/set4_scores.md) |
 | 39. Initialization survey | how other systems start; input to item 1 | [init_survey.md](reports/init_survey.md) |
+
+### December 2026: baselines n.2 to n.5, the batch comparison (items 40-48)
+
+| item | verdict in a few words | switch / code |
+|---|---|---|
+| 40. Consolidation of 2026-12-05 (n.2): label-map sky rule, cross-blur | training eleven 81.9 -> 83.8 (two samples), all of it from the elevation sky rule off; the label maps move recordings, not the mean; without label maps the profile keeps the elevation rule | `SEM*`, `SEMDELAY`, `SEMLIVE`, `PHXBLUR=3` (aria.env) |
+| 41. Starts and divergence (n.3, n.5) | every start of sets 1-4 holds; a segment ends when tracking is lost (finite well-tracked points) or the accelerometer bias jumps; no speed limit | `SEMSTART`, `VIASN`, `TRKPTS=10`, `BAJUMP=0.12`; `restart.rs` |
+| 42. Smoothed trajectories (n.4) | +0.7 on the training eleven (never lower), no gain elsewhere: the score is set by slow drift | `RTS`, `srif smooth`; `rts.rs`, `smooth.rs` |
+| 43. The bridge across tracking losses (n.4, n.5) | a two-ended one-IMU solve places the next segment to metres where the held splice was tens of metres off; barometer, retry and optional GPS prior | `srif bridge`, `BRG*`; `bridge.rs` |
+| 44. RGB camera on n.3 | +4.4 on the training mean, lower on two recordings; shifts the heading rate | `RGB=1 RGBUSE=3 RGBTRY=100 RGBTEMAX=10`, `CAL` + `r2t2i2` |
+| 45. Logs for a batch version of the filter | observation, use and ingestion logs; the filter's cost evaluated at a stored state; the second inertial path's noise fixed | `OBSLOG`, `OBSLOGFULL`, `OBSUSE`, `INGLOG*`, `srif evalmodel` |
+| 46. Filter against a batch on the same model | the frozen rows match the batch's residuals; raw window, elimination rule, latents do not explain the batch's heading shift | `NR`, `POL`, `LAT`, `FEJ` |
+| 47. Parasitic-light variants | the model is worth 5 points on R_12; without smear attenuation t0 does not matter and eps 1/100 scores higher, but one run's noise is that large; a refit against control points is next | `PLS*` |
+| 48. Longer tracks from SLAM Dunk's SIFT stage (batch input) | best input to the batch by day, not at night; stopped by the user | `out/sift` (scripts) |
+
+### December 2026: towards baseline 6.2 (items 49-66; the parts of 6.2 and the outcome of its options)
+
+| item | verdict in a few words | switch / code |
+|---|---|---|
+| 49, 51. The RGB camera at night, selected by predicted blur | up to 15 ms of exposure with a gate per point; in 6.2 | `RGBTEMAX=15 RGBBLURP=1.5 RGBBLURTE=10`, `GATEAUX=1 GATEAUXTE=10` |
+| 57. A start at rest slides along tilt and accelerometer bias | no photometric points until the device moves; in 6.2 | `RESTPH=1` |
+| 58, 59. Losses and bridges on vehicles | a longer window is no improvement; the bridge's vehicle ends are off | `TRKPTSWINRUN`, `BRGBAROV`, `BRGENDV` |
+| 61. Strictly causal ties across a revisit | sequence_2_11 84.9 -> 93.3, R_13_15cp 91.8 -> 96.2 (means of four samples); in 6.2 | `PLACE=2`; `place.rs` |
+| 62. The SIFT tracker in Rust inside the filter | no resolved difference from the rows of a file; in 6.2 | `LIVESIFT=1`; `livesift.rs`, `srif/sift` |
+| 63. Speed | two rounds, output bit-identical | |
+| 64. Which place rigs stand | the thinning on a fixed clock is no better in the mean; off | `LIVESIFTOPT`, `PLACEWAIT` |
+| 65. A tie point's pixel in its place rig | estimated intrinsics and parasitic-light shift: sequence_2_12 55.6 -> 63.9 (means of four samples), not resolved over the thirteen recordings; in 6.2 | `PLACEINTR=1 PLACEPLS=1` |
+| 66. The epipolar segment of a point with uncertain depth | the width from the pose uncertainty changes nothing on the glasses; off | `PHTEPI`, `PHTEPIU` |
 
 ---
 
@@ -722,7 +758,819 @@ The 2 x 2 whitening of an observation (`Ob { w, k, d }`, `points.rs`) stays only
 
 - How SLAM Dunk's VIO, DM-VIO and others start; kept for reference; input to item 1.
 
+### 40. UZH-FPV: a racing drone ([uzhfpv.md](reports/uzhfpv.md), 2026-12-02)
+
+- **Idea.** Run the estimator on the UZH-FPV dataset (Snapdragon Flight: stereo fisheye 640 x 480 at 30 Hz, IMU at
+  500 Hz, 5 to 12 m/s; cameras forward or 45 degrees down; outdoor and indoor) and measure it the way the dataset's
+  leader board does.
+- **What it needed.** The sensor's inertial noise in place of the dataset's Kalibr file (30 and 250 times too
+  large: biases and camera rotations wandered); a stereo self-calibration in the tracker (`--xcal`: the forward
+  rig's second camera is 6 mrad from Kalibr's chain, the epipolar gate refused nine cross-camera matches in ten);
+  masks of the drone's frame for both front ends (`srif-track mask`, `--mask`, `PHMASK`); stiff biases. From the
+  indoor flights: the cameras' principal points as states (`CAL=..i0i1 CALINT=2,3`: they are 1 to 2.5 px from
+  Kalibr's on the 45 degree rig and on the outdoor forward rig; fixed, the estimate turned 0.3 to 0.5 % too far), a
+  walk of its own for the accelerometer's vertical bias (`BAWZ`, new: that bias falls by up to 0.3 m/s2 in the
+  seconds after a take-off), and the score taken with the stamps of the images, which is the clock of the ground
+  truth (`tools/uzhfpv_submit.awk`).
+- **Numbers.** The sixteen sequences with public ground truth: 0.448 % translation, 0.0154 deg/m rotation (relative
+  error over 40 to 120 m; `srif-eval fpv`, the same numbers as rpg_trajectory_evaluation); outdoor four 0.425 % /
+  0.0101, indoor forward six 0.535 % / 0.0195, indoor 45 six 0.376 % / 0.0158. With the settings of the outdoor work
+  alone: 0.534 % / 0.0201 (indoor 45: 0.588 % / 0.0312). The leader board's best over its own six sequences:
+  0.375 % / 0.017 and 0.457 % / 0.018. outdoor_forward_1 as distributed: 1.37 %.
+- **Verdict.** In `srif/`: `get_uzhfpv.sh`, `eval_uzhfpv.sh`, `profiles/uzhfpv.env`, default on UZH-FPV sequences.
+  TUM-VI is unchanged (tracks file and trajectory of room1 the same bytes).
+- **Not helped.** All the intrinsics as states (better on the 45 degree rigs, worse on the forward rigs: 0.522 % /
+  0.0235 against 0.429 % / 0.0139 on five forward flights), the focal lengths alone, time offset, gyroscope and
+  accelerometer matrices as states; historical keyrigs; looser bias walks; one camera.
+- **Open.** The indoor forward rig gains nothing from the two indoor settings and loses a little (0.504 % to
+  0.535 %); its yaw error is the largest left, and its gyroscope reads 0.24 to 0.47 % high about the vertical. The
+  45 degree rig's estimate still turns 0.5 to 1.8 mrad/s too fast. A vertical bias walk that is loose only after
+  the take-off was not built. No official number: the leader board's sequences have no public ground truth.
+
+### 41. UZH-FPV: the preparation of the tracks made causal ([uzhfpv.md](reports/uzhfpv.md) section 6, 2026-12-03)
+
+- **Idea.** The estimator of entry 40 is causal, its input was not: the stereo self-calibration (`--xcal`), the
+  masks, the first frame (quietest second of four) and the last (the landing) were found from the whole recording.
+  Do each from what has been seen up to the frame at hand.
+- **What it is.** `srif-track klt --xcal-live`: the tracks file keeps Kalibr's stereo chain (the estimator's own
+  rotation states do the rest) and the cross-camera gate follows a fit of the matches seen so far: rows only from
+  frames with image motion, the last 2000 of them, Tukey's weight from the calibration, a fit accepted when 80 % of
+  its rows within 4 px are within 1.5 px, the gate at the median of the accepted fits. `srif-track mask --live`:
+  the masks of the images so far, as a list with times that tracker and estimator (`PHMASK`) follow. First frame
+  1.2 s after the first image, last frame the end of the recording. One switch, `CAUSAL` (tried as `CAUSAL=1`).
+- **Numbers.** Sixteen sequences: 0.445 % / 0.0154 deg/m against 0.448 % / 0.0154 (outdoor 0.434 / 0.0101 against
+  0.425 / 0.0101, indoor forward 0.524 / 0.0189 against 0.535 / 0.0195, indoor 45 0.373 / 0.0164 against 0.376 /
+  0.0158). The live rotation ends within 0.5 mrad of the whole-recording fit about the baseline and 1.5 mrad about
+  the other axes; the first mask comes 4 to 35 s before the take-off. Tracks and poses of a run that stops at the
+  landing are the first bytes, and the same digits, of the run that goes on.
+- **Verdict.** The default of the UZH-FPV scripts since 2026-12-03 (`CAUSAL=0`: the preparation from the whole
+  recording; `XLIVE`, `MASK`, `T0`, `END` one by one).
+- **Not helped.** A start value for the rotation from the second at rest before the first frame (12 mrad wrong
+  about the weak axes on outdoor_forward_1, 0.470 % against 0.425 %; about the baseline alone -19 mrad on
+  indoor_45_9 where it is -4.4). Every match of every frame in one set of normal equations with Huber's weight:
+  the frames at rest and the false matches of the walk to the start hold the fit 20 to 150 mrad off (outdoor_45_1:
+  45 % of the matches within the gate against 88 %), although the sixteen still scored 0.448 % / 0.0151. Huber
+  over an even sample of the rows of frames with motion: follows the false matches of the walk (indoor_45_9: -25
+  -50 18 mrad), slow to come back. The last accepted fit instead of the median: the weak axes wander between -3
+  and 34 mrad on indoor_45_2.
+
 ---
+
+## December 2026: baselines n.2 to n.5, the batch comparison
+
+Compiled 2026-12-13. Only training scores are quoted.
+
+### 40. Consolidation of 2026-12-05 (baseline n.2)
+
+- **What.** The profile takes the linear cross-blur (`PHXBLUR=3 PHXBK=1`, dropped where a recording has no exposures;
+  item 10), drops the elevation sky rule (`SKYEL=-100`) and takes the label-map rule in its place (`SEMKILL=1,2,3,6`:
+  people, animals, water; the inside of the sky dropped, its edge far-only: `SEMSKYRHO`, `SEMSKYAGE`, `SEMSKYIN`). The
+  maps arrive late: `SEMDELAY=<n>` applies a map n frames per image after its frame (scored runs: maps computed once,
+  coarse 8 px cells, 0.27 s per image, `SEMDELAY=3`; user's rule: never the asynchronous live mode); `SEMLIVE=<command>`
+  computes them in a worker thread during the run (`srif/tools/sem_server.py`; deterministic with `SEMDELAY`).
+- **Result (training eleven, two samples).** Previous profile 81.9; elevation rule off alone 84.3; consolidated
+  (coarse maps with delay) 83.8; the same without maps 84.0; fine maps without delay 83.7. The coarse delayed maps
+  equal the fine ones (nothing lost by the live form); the label-map rule moves recordings (R_12_10cp +6.7,
+  sequence_2_11 -5.2, sequence_4_10 -4.7) but not the mean; all of the gain is the elevation rule off.
+- **Defect found on the whole dataset and fixed (2026-12-06).** Without a label map the consolidated profile had no
+  sky rule at all: runs under an open sky diverged or turned. The profile now keeps the elevation rule where a run has
+  no label map (`RP_NEEDS_SEM=SKYEL` in `run_profile.sh`). A first label map applied before the visual-inertial
+  alignment can spoil a start: `SEMSTART=20` (the rule acts only 20 frames after the filter has started).
+- **Parked:** short retry, corner candidates, sharp keyframes as matcher rigs ([parked.md](parked.md) B4).
+
+### 41. Starts, divergence and lost tracking (baselines n.3 and n.5)
+
+- **Restart machinery** (`restart.rs`, 2026-12-05): `DIVV=<m/s>` ends a segment at its last healthy frame on a speed
+  above the limit or a non-finite state, removes the poses after it and restarts; `VIASN=<s>` retries a start until
+  it holds; the `.seg` file lists the segments. The restart keeps a trajectory finite but does not rescue the score
+  of a run whose cause stays (a sky rule missing). `DIVV` stays off: a vehicle can go fast.
+- **What separates a failure** (about 400 stored runs, `HEALTHLOG`): not the size or change of the biases, not the
+  agreement with an inertial prediction (a runaway is inertially consistent). The residuals separate while the
+  failure develops (corner tracks' median whitened residual 0.9-1.5 healthy, 5-37 failing; gated share 7-18 % against
+  40-63 %), but a wrong state becomes self-consistent again later. The cleanest signal: the number of points kept in
+  the newest frame, tracked at least 1 s and nearer than 100 m (n_fin): healthy runs 130-460, a runaway 0-10 within
+  2 s and 0 for good, wrong starts 7-10 and then 0.
+- **`TRKLOST=<share>`** (gated share of the corner tracks over 5 s) built, then **`TRKPTS=10`** (n_fin below 10 for
+  3 s; `TRKPTSWIN`, `TRKPTSOK`, `TRKPTSLOOK`): within the start window the start is discarded and retried, later the
+  segment ends where the low stretch began, minus `TRKBACK`, and the run restarts. Replayed on the 74 healthy
+  runs of sets 1-4 it never fires (smallest 3 s window-maximum of n_fin 14, night recordings). In the profile since
+  n.3 with `SEMSTART=20`, `VIASN=10`.
+- **`BAJUMP=0.12`** (n.5, 2026-12-09): a segment also ends when the accelerometer bias leaves its recent median by
+  more than 0.12 m/s2 (from 60 s into a segment; the last healthy line is where the jump was below 0.05, minus 1 s).
+  Over 2.26 M frames of all recordings the statistic's 99.9th percentile is 0.041-0.047; it fires once, where a
+  vehicle's acceleration went into the bias of an RGB run while the interior was still tracked. `srif bajump`
+  applies it to a stored trajectory. The same statistic on the gyroscope bias is no use.
+- **Start delay:** most recordings start 1 s in, all within 4.5 s but one start retried (10.4 s).
+
+### 42. Smoothed trajectories (baseline n.4)
+
+- **What.** Before a frame leaves, the filter writes the conditional of that frame given what remains (`RTS=<file>`,
+  `rts.rs`); `srif smooth` runs the backward pass from the last frame (`smooth.rs`), jointly with the calibration
+  states (2026-12-09: one mode only, the calibration recovered from the records and carried unchanged through the
+  start phase; the `.cal` table holds the instantaneous and the smoothed value of every calibration state). Runs of
+  several segments keep every segment's records and cut each backward pass at the segment's last kept frame.
+- **Result.** Training eleven (n.3): +0.7 without RGB (never lower, largest +1.9), +0.4 with it. The score is set
+  by the slow drift, which the backward pass does not remove; its gain is local (velocity, attitude, the starts).
+  Elsewhere no score gain. Smoothing with or without the calibration recovered: not distinguishable.
+- **Caveat (2026-12-12).** The records are taken from the filter's last solve, after its elimination approximations
+  (`POL`, latents): the smoothed state is the RTS of the filter's chain, not the minimizer of all rows the filter
+  entered (item 46).
+
+### 43. The bridge across tracking losses (`srif bridge`, baselines n.4 and n.5)
+
+- **What** (user's design, 2026-12-06 / 08). Where tracking is lost (inside a vehicle) the gap between two
+  segments [a, b] and [c, d] is crossed by the one IMU alone, with the filter's own inertial model and settings,
+  conditioned exactly at b (state) and at c (body velocity, gravity direction, biases: 11 conditions); the restart's
+  position and heading are the 4 unknowns. Iterated Kalman smoother with one noise-free terminal measurement;
+  calibration interpolated over the gap (`BRGCAL`). The `.brg` file gives per bridge the chi2 of the end conditions
+  and the 4 x 4 covariance of the placement. `srif/bridge.sh`, `srif/core/src/bridge.rs`.
+- **Choices measured** (against GPS fixes on both sides of a gap):
+  conditioning point c 15 s into the new segment (`BRGCDELAY`; earlier is unsettled, later lengthens the inertial
+  stretch); calibration interpolated and iterated (both needed on the longest gap); segments shorter than 120 s
+  between two losses left out (keeping them is wrong everywhere; chi2 says so); the biases of the lines at b and c,
+  not settled values from later (they belong with that line's velocity and tilt). The result is off by metres, against
+  tens of metres for a splice that holds the position.
+- **n.5 additions** (2026-12-09): the barometric height change as one more noisy row (`BRGBARO`, `srif-vrs
+  dump-baro`; also an independent test of a bridge: a failed one was 19 sd off); a short first segment left out
+  (`BRGDROPLEAD`, 60 s); an inconsistent bridge (chi2 above `BRGCHI2` 400) retried from 3 s further back
+  (`BRGRETRY`). The variants of a good long bridge scatter by 5-30 m under 3 s shifts: that is its own stated
+  uncertainty, no test removes it.
+- **Optional, not in n.5:** a relative 4-dof prior from sparse GPS on both sides of a gap (`BRGGPS`, 500 m / 900 s
+  windows, sigmas inflated x 2.5, Huber), its disagreement as a third test; the gyroscope biases of the ends as
+  estimates only together with it (`BRGBGSD`; alone it is harmful). `<out>.cond` keeps the data a bridge is
+  conditioned on, so a batch can set up the same problem.
+
+### 44. The RGB camera on n.3 to n.5
+
+- Training eleven, n.3 (one sample): 83.9 / 84.6 without RGB (instantaneous / smoothed), 88.3 / 88.7 with it. Lower
+  with RGB on sequence_4_10 (-5.3) and sequence_1_19 (-3.6), level on 2_12 and 3_18. Most of RGB's gain is a shift
+  of the heading rate (counter-clockwise without RGB on most recordings, -0.02 to -0.08 deg/min with it), which
+  overshoots on some recordings. With RGB, about 60-90 ms per frame become 140-200 on the shared machine.
+
+### 45. Logs and tools for a batch version of the filter (2026-12-10 to 12-12)
+
+- For VI-BA, extended to a batch adjustment with exactly the filter's model: `OBSLOG` (every
+  observation, re-indexed to the trajectory's lines by `out/full/vibaobs.py`), `OBSLOGFULL=1` (full precision; the
+  4-decimal log was not the cause of anything), `OBSUSE=<file>` (the fate of every observation: linearized into the
+  block, gated at linearization, behind the camera, still raw at the end; 94-98 % linearized by day, about 70 % at
+  night, where the rest are points dying within 2 frames). Writing the logs changes nothing (checked trajectory- and
+  log-identical on all 23 training recordings).
+- `srif evalmodel` evaluates the filter's own cost terms at a stored state. It found the second inertial path
+  (`PREINT=1`, off by default) 5 % short of noise: fixed, now within 0.1 % of the default path.
+- Ingestion logs: `INGLOG` (text), `INGLOG6` (binary, every frozen visual row in full with its Jacobians, lin and
+  current values; reader `out/full/chk6.py`), `INGLOG8` (`inglog8.rs`: inertial rows, calibration steps, the start
+  snapshot, eliminations with their coupled points; reader `chk8.py`).
+
+### 46. The filter against a batch on the same model (2026-12-12 / 13)
+
+- **Question.** The batch on the filter's own model and observations, started at the filter's smoothed state, moves
+  the heading: about -0.7 deg/h by day (six of seven day recordings) and +1.2 at night.
+- **Ruled out.** The frozen rows: carried to the smoothed state, the frozen visual rows equal the nonlinear residuals
+  there to 0.12 sigma rms and pull the heading as the batch's rows do (0.01-0.03 deg/h per class); the inertial rows
+  agree to 0.0003 deg/h. So the linearization of the rows is not the difference.
+- **Variants** (R_12_10cp / R_11_5cp, smoothed score; heading in deg/h against the batch; n.5 G: 93.4 / 99.8,
+  heading -0.27 / -0.55, batch -1.28 / -1.26):
+  - raw window `NR` (frames a row stays raw and relinearized before it is frozen; default 5): R_11 heading -1.17 /
+    -0.55 / -1.46 / -0.04 / -0.32 for NR = 3 / 5 / 10 / 20 / 50 (scores 99.6 / 99.8 / 98.5 / 99.6 / 98.7): no trend,
+    the batch inside the range; R_12 NR = 50: 91.2, heading +0.95, away from the batch; NR = 50 costs about 310 ms
+    per frame;
+  - current-estimate Jacobians (`FEJ=0 RELIN=2`): R_12 73.7: inconsistent;
+  - elimination rule `POL` (how a frame's pose is eliminated while live points hold rows on it): 1 and 2
+    (over-confident) 92.5 / 93.1 on R_12, 4 (weights by coupling squared, closer to exact, conservative) 94.7;
+  - latents `LAT`: 60 -> 93.7, 120 -> 94.5 on R_12;
+  - `POL=4 LAT=120` together (about 2.5 times the time per frame): R_12 95.5, R_11 99.9, sequence_1_19 95.4
+    (93.8), sequence_4_11 80.9 (81.5), sequence_4_10 83.1 (83.1): day recordings gain, night ones do not, and the
+    night headings move away from the survey.
+- **Verdict.** None of `NR`, `POL`, `LAT` moves the filter's heading towards the batch's. One filter run varies by
+  about 0.9 deg/h in heading and 2 points in score (sequence_4_11 with the parasitic-light model off: -2.16 against
+  -1.29 deg/h, where the model does almost nothing). The shift stays unexplained ([parked.md](parked.md) C). An
+  exact elimination does not exist in the code (about a day of work; [parked.md](parked.md) N).
+
+### 47. Parasitic-light variants (2026-12-12 / 13)
+
+- R_12_10cp, smoothed score / heading (deg/h): n.5 93.4 / -0.27; model off (`PLS=0`) 88.2 / +1.86; SLAM Dunk's set
+  (eps 1/100, t0 0, no smear attenuation) 94.5 / -0.66; eps 1/89 and t0 0.35 ms without attenuation 89.4; eps 1/89
+  and t0 0 without attenuation 89.5. sequence_4_11 with the model off: 79.4 (n.5 81.5).
+- Read: the model is worth about 5 points and 2.1 deg/h on R_12; without attenuation t0 does not move the score; the
+  5 points between eps 1/89 and 1/100 are within one run's noise. The batch on identical observations prefers
+  today's values with attenuation (SLAM Dunk's set 88.6 / -1.58 against 89.2 / -1.28; 2 % higher visual cost).
+- How the filter applies the shift: evaluated again at the current estimates (frame pose, velocity, biases through
+  the integrated inertial table, the point's inverse depth) before every solve and slide while the row is raw;
+  frozen with the row; its derivatives are not in the Jacobian.
+- Photometric smear length: on R_11 the photometric row slope crosses zero at 1.11 px on both grey cameras (cost
+  lowest at 1.0-1.2) against the 0.8 in use; not run in the filter ([parked.md](parked.md) N). Next: the parameters
+  fitted against control points on sequence_5_11 by the batch, then tested in the filter.
+
+### 48. Longer tracks from SLAM Dunk's SIFT stage, as batch input (2026-12-10 / 12)
+
+- SLAM Dunk's own SIFT stage, unmodified, run on the filter's key rigs and causal poses (causal by construction;
+  about 2 minutes per 30-minute recording on 8 threads) gives tracks at least as long as SLAM Dunk's (median span
+  4.0 s against the filter's 1.0 s). In the batch: SIFT alone is the best input by day (sequence_2_12 67.6,
+  sequence_3_17 82.1, sequence_2_11 95.3, against 51.1 / 68.7 / 89.9 on the filter's observations), adding the
+  filter's observations costs 7-13 points, and at night SIFT alone loses 9 points (sequence_4_11). Inputs exist for
+  all recordings; stopped by the user until the batch's own gap to SLAM Dunk's batch is understood
+  ([parked.md](parked.md) N). Not built into the filter.
+- 2026-12-16, the stored tracks added to the batch that keeps the filter's model and observations (ordinary
+  landmarks, direct solve). At the 1 pixel weight rule the SIFT rows carry a tenth of the weight their residuals
+  earn (0.44-0.66 px rms, no bias); at the earned weight: nothing on recordings without a revisit (sequence_5_11
+  82.9 against 82.0, sequence_1_19 97.1 against 97.6), and sequence_2_11 87.6 to 97.9 (heading rate -1.69 to -0.32
+  deg/h). With the tracks cut at 2 minutes sequence_2_11 gives 90.3: the gain is the 745 tracks of one revisit
+  (places seen at 567-633 s and again at 744-820 s), not track length. The training paths are open: a usable loop
+  on three of thirteen recordings.
+- What a loop is good for as a reference: one number, the heading between the two visits, pinned by the ties to
+  about 0.01 deg (outside the loop the tied batch is no reference). On sequence_2_11 the batch, the smoothed filter
+  and the causal filter all miss it by the same 0.2 deg (4 deg/h over those 3 minutes): an error of the
+  measurements or their model, not of the estimator. The exposure-dependent displacement of item 50 takes out 63 %
+  of it in the batch, with the static decentering 77 %, twice the displacement overshoots: a confirmation of those
+  two corrections that uses no control point. The filter keeps half of the miss with the same corrections.
+
+### 49. The RGB camera at night, selected by predicted blur (2026-12-14; tentative, on n.5)
+
+- **Question.** At night the RGB camera goes unused (14 ms exposures against `RGBTEMAX=10`). Can a limited use,
+  selected by the predicted motion blur and not by the exposure time, help?
+- **Measured.** Rotation over the exposure is 9-10 mrad at the median; the best 20 % of the images are below
+  5.0-5.3 mrad (1.5-1.6 px at the half-size image), and they come in bursts (gaps of 0.9-1.0 s at the 90 % point,
+  up to 24-31 s). Translation is as large: a point abeam at 5 m moves 3 mrad at walking speed.
+- **Built** (off by default, bit-identical when off): `RGBBLURF=<px>`, a gate per image on the rotational smear;
+  `RGBBLURP=<px>`, a gate per point on the motion of its projection over the exposure of its row (rotation,
+  velocity, the point's current distance); `RGBBLURLOG`.
+- **Runs.** Two night training recordings, four rounding samples per arm, with `RGBTEMAX=15`; smoothed score,
+  sequence_4_10 / sequence_4_11, and the difference to n.5 over the 8 pairs:
+
+  | Arm | 4_10 | 4_11 | Difference |
+  |---|---|---|---|
+  | n.5 (no RGB image at night) | 86.5 | 80.7 | |
+  | every image | 83.3 | 85.8 | +1.0 +- 1.8 |
+  | frame gate 1.6 px (19-22 % of the images) | 88.3 | 82.6 | +1.9 +- 1.0 |
+  | point gate 1.5 px (27-29 % of the alignments) | 88.5 | 85.5 | +3.4 +- 0.8 |
+  | frame gate 1.6 px + point gate 1.0 px | 86.8 | 84.2 | +1.9 +- 1.5 |
+
+- **Verdict so far.** The point gate is resolved from n.5 (ahead in all 8 pairs; causal +2.9 +- 1.0) and spreads
+  least between samples; every image gains on one recording what it loses on the other; the frame gate and the
+  combination are positive but not resolved, and the three gated arms are not separated from each other.
+- **Dose response of the point gate** (same samples): 1.0 px +2.1 +- 0.7, 1.5 px +3.4 +- 0.8, 2.5 px +3.3 +- 1.2,
+  no gate +1.0 +- 1.8: a flat top between 1.5 and 2.5 px, the spread between samples growing with the threshold.
+- **Preliminary n.6**: n.5 with `RGBTEMAX=15 RGBBLURP=1.5`, run on the low-light set only.
+  On one of its eleven recordings the run loses tracking in a very dark stretch where the n.5 run did not (one run
+  each, so not attributed). Not a default: the gate acts on day images too, which is not tested.
+
+---
+
+### 50. Points seen by more than one camera: the offset between a point's rows (2026-12-14; on n.5)
+
+- **Question.** A batch on the filter's observations found that the rows of a point in the cameras other than the
+  one that made it carry an offset that stays for the life of the track, which a white-noise row model reads as
+  agreement. Is it made by the patch alignment, and would another patch (undistorted, larger, better sampled)
+  remove it?
+- **Measured** (training recordings; `srif evalmodel` with `EVFITCAM=<c> EVXC=1`: the point fitted on one camera's
+  rows, the other cameras' rows read against it, across the epipolar direction, which is free of the distance).
+  Right against left: 0.31 px rms, of which 0.165 px (31 %) constant per track; the same from the left against the
+  right, on a second day recording (0.160), on the other glasses (0.143) and at night (0.186); RGB against grey 0.21 px (pixels of its half-size
+  image). Heavy-tailed: a tenth of the tracks carry 63 % of it, the median offset is 0.08 px. It does not depend on
+  which camera the template was cut in (left 0.177, right 0.174, RGB 0.172 px), nor on the template's age. It is
+  larger for far points (0.21 px) than near ones (0.11 px).
+- **What every camera's rows share** (own tracks as well): noise new in each frame 0.14 px, a part that changes
+  within 1-4 px of displacement 0.11 px, a slow part about 0.17 px after 30 frames. The other camera adds the
+  constant on top.
+- **Ruled out.** The pixel grid and the JPEG blocks (0.005 px); a pattern fixed in the image (0.03 px at cells of 8
+  to 64 px; the RGB camera has one of 0.10 px, its calibration); a smooth pattern free in every second or frame; a
+  radial lens effect (the offsets are isotropic); the step floor along edges; the image motion (the parasitic-light
+  ghost pulls in the mean, the persistent part does not depend on the speed); the square-root intensity scale.
+- **Matcher variants on raw stereo pairs** (a numpy copy of the alignment; 40 pairs of consecutive frames, about
+  1500 points; the template cut once, matched in the other camera in both frames; the persistent part is the
+  covariance of the two errors):
+
+  | Variant | Persistent (px) | New in each frame (px) |
+  |---|---|---|
+  | the filter's alignment (5x5, bilinear, 2x2 warp) | 0.163 | 0.211 |
+  | cubic-spline sampling | 0.181 | 0.202 |
+  | 7x7 / 9x9 | 0.171 / 0.170 | 0.173 / 0.158 |
+  | the pattern through the camera models (no 2x2 warp) | 0.165 | 0.212 |
+  | undistorted patch (tangent-plane grid sampled in both images through the models), 5x5 / 7x7 | 0.171 / 0.168 | 0.195 / 0.165 |
+  | images smoothed 0.7 / 1.0 / 1.5 px | 0.187 / 0.199 / 0.221 | 0.19 |
+  | linear / logarithmic values | 0.182 / 0.162 | 0.23 / 0.21 |
+  | blur matched | 0.204 | 0.214 |
+
+  The 5x5 and the 9x9 window find the same offset on the same point (correlation 0.75); neighbours 12 px apart
+  mostly do not share it. It grows with the local dynamic range (0.11 px in flat texture, 0.27 px at strong edges)
+  and where the two images differ in sharpness. Worst cases in crops: silhouettes against a saturated sky, window
+  glass, occlusion edges, a blurred image border (the cameras overlap only at their borders).
+- **Verdict.** The offset is a difference of the two images at the scene element, not an error of the alignment:
+  no warp, sampling, window or patch shape removes it, the undistorted patch included; larger windows only lower
+  the noise that is new in each frame (by a quarter). What can address it is a consistency test between the
+  cameras (simulated on the stored residuals: holding back 3 rows and stopping a camera's rows of a point at a
+  running mean of 0.30 px keeps 64 % of the cross rows and lowers the per-track part from 0.160 to 0.108 px) or a
+  constant per point and camera in the estimator's model.
+- **What the filter would gain.** The estimator run again on the stored observation log with edits (one day
+  recording; replays are deterministic, a random edit gives the scale): every camera's track its own point moves
+  the heading by -0.13 deg/h and the smoothed score by +0.4; an oracle gate (tracks with a mean offset above
+  0.25 px dropped, or given a new identity) by +0.10 / +0.08 deg/h and -0.9 / -0.4; as many tracks dropped at
+  random by +0.15 deg/h and -0.2. Nothing beyond the random edit: the filter as it is does not lose heading or
+  score to the offset on this recording, where a batch on the same rows moved by 0.9 deg/h.
+- **Code.** `EVFITCAM`, `EVXC` in `srif evalmodel` (`core/src/evalmodel.rs`).
+
+**Second part (2026-12-14 / 15): what the offset does to the heading, and what it is made of.**
+
+- **The links pull the heading.** Faithful replays of the stored observation log on three day recordings
+  (smoothed score / heading in deg/h): as it is 83.7 / -3.06, 90.7 / -0.78, 89.8 / -0.96; with every camera's
+  track its own point (links cut) the heading moves positive on each, by 1 to 4 deg/h. A batch on the same rows
+  does the same (as it is 82.0 / -3.10, 87.6 / -1.69, 89.2 / -1.28; links cut 90.4 / -0.28, 92.0 / +1.51, 92.3 /
+  -0.36). The filter has a positive heading offset of its own that cancels a part, which is why the first part's
+  replays on one recording saw nothing; three filter scores cannot judge a remedy, the batch has to confirm it.
+- **Stiff extrinsics.** A ten times looser rotation walk for the cameras of one side (`CALROTRW<k>`; the pairs of
+  cameras must be able to rotate against each other, one camera alone does nothing) moves the replays' heading to
+  -0.92, +0.48, -0.65; ten times stiffer walks to -3.88, -2.21, -1.13. Live on eleven training recordings the
+  looser walk is neutral (mean smoothed score +0.1: four gain 1 to 5 points, seven lose 0 to 4). Not a remedy by
+  itself.
+- **What the offset is made of** (robust, px): a row about its track's median 0.16-0.17; a constant per point
+  0.13-0.27; a change between the halves of a track as large as the constant and not predicted by anything tried;
+  a part common to the frame 0.06-0.08. The same camera's own rows drift as well; their constant is invisible
+  because the point's fit takes it, which is why the offset only shows between cameras.
+- **Can clean points be told apart?** Not well. A logistic model on image features (corner response on four
+  pyramid levels, brightness, saturation) reaches an area under the curve of 0.71-0.74 for "offset beyond 0.5 px";
+  its best half still holds 5.5-12.6 % of such points against 12-23 %. Corner response at the finest level alone:
+  0.61-0.68; coarser levels add little. Next to the sky the offset doubles (17 % of the tracks, 35-40 % of the
+  squared offset). No class of points is free of it.
+- **An exposure-dependent shift in each camera's own rows.** The part common to the frame follows the ratio of the
+  two grey cameras' exposures (0.13 px per decade). It is in each camera's own rows, no second camera involved: the
+  residuals of a camera's rows about the point fitted on that camera move with the model's ghost share of the light
+  (g = eps w / (t_e + eps w)) by about (-0.50, +0.35) px per unit share from frame to frame, the same for both
+  sensors, on five day recordings and two devices (40-90 standard errors); slower changes show less (the
+  calibration states absorb them). The same displacement in every saturation class and not along the patch's
+  bright direction: a displacement of the image, as if the parasitic light's image sat a third of a pixel off. Up
+  to 0.3 px (1.2 mrad of apparent rotation) per camera with its own exposure.
+- **Batch with that shift taken out of the rows** (score / heading): 87.1 / -1.61, 95.2 / -0.39, 90.5 / -0.78
+  against 82.0 / -3.10, 87.6 / -1.69, 89.2 / -1.28; a smaller displacement gains less. Counted from a reference
+  exposure (the pattern that is fixed in time left in) about half of the gain remains. The opposite edit is
+  symmetric on the recording it was run on: heading -2.06 / -3.10 / -4.14 with the shift out, as it is, added twice.
+  On that recording the heading is linear in the size (-3.10, -1.61, -0.87 at 0, 1 and 1.5 times the displacement;
+  score 82.0, 87.1, 89.4) and the two directions add: the y part alone (the direction of the grey cameras'
+  epipolar lines) moves it by 1.28 deg/h, the x part alone by 0.25. At twice the displacement the heading reaches
+  that of the run without links (-0.16; score 90.4).
+- **What part of that needs the exposure** (controls on one recording, 82.0 / -3.10 as it is): none of the
+  exposure, only the pattern that the twice-size edit leaves fixed in time: 87.4 / -1.43; that pattern's slope
+  over the image rows alone: 82.8 / -2.82; its value at the image centre alone, a constant shift of (-0.36, +0.25)
+  px of every grey row: 87.9 / -1.30. More than half of the batch's gain is a constant shift of the grey image
+  points, a principal-point term (both estimators hold the principal points at factory), the rest follows the
+  exposure. Since the heading answers linearly, the size at which it reaches zero measures how much heading error
+  there is to cancel, not the displacement: the reading "the batch asks for twice the measured size" does not
+  stand. The frame-to-frame differences measure only the part that follows the exposure.
+- **Shape per camera.** The right camera's shift is linear in the model's share; the left camera's falls faster
+  with the exposure. A factor on the parasitic weight fits it: about 0.35 (left) and 0.7 (right) of the motion
+  model's 1 / 89, with displacements near (-0.60, +0.54) and (-0.56, +0.40) px, on four recordings; the weight
+  grows with the image row as the model says. Not the mean image motion, not an offset on the reported exposure.
+  (A motion-proportional remainder says the model's motion part is 10-20 % small; not followed.) The batch sees no
+  difference between the per-camera fit and the common pair (86.5 / 95.4 / 90.1 against 87.1 / 95.2 / 90.5).
+- **Live with the displacement in the model** (`PLSGDX<c>`, `PLSGDY<c>`; smoothed, against the baseline): +5.0,
+  -0.8, -3.5 points; with the looser walk +2.2, +5.5, -2.0, the heading of the two recordings that carried the
+  pull at -0.6 and -0.1. At the size (-0.50, +0.35) without the walk: +4.3, +2.7, -4.8, heading +0.1 and -0.6 on
+  those two. One recording (17 minutes) loses in all three: against the baseline run its heading differs by 0.3
+  deg, built up in the first 300-400 s and flat afterwards (a transient of the start, not a rate), while its
+  extrinsic states stop following the exposure as on the others. Three live scores cannot judge a variant. Open.
+- **Clipping.** In the lab (an image re-exposed, the original's templates aligned in it) a pure gain moves nothing
+  and clipping at 255 moves the points with saturation nearby by 0.2-0.4 px to the dark side. On the real rows the
+  bias is there with that size where the image is saturated at the point (15-43 % of the cross-camera rows).
+  Leaving saturated samples out of the alignment (`PHSATMASK`) removes 93-95 % in the lab but a quarter on the
+  real rows, and live it does not help (-0.5, -2.8, -0.1 points). Off.
+- **Code.** `CALROTRW<k>` for every camera, `PHSATMASK`, `PLSGDX<c>` / `PLSGDY<c>` / `PLSGDREF<c>` /
+  `PLSGDK<c>`; all off by default.
+
+---
+
+### 51. The gate, the strike rule and the patch alignment: variants on n.5 (2026-12-16 to 12-18)
+
+- **Frame.** One run is one draw: runs that differ only in rounding (`ROWCHUNKS=0`, `SIMD=0`, `ELIMSEQ=1`) part
+  within seconds and end 2-8 points apart, the heading over a loop 0.1 deg apart. Every arm below has four such
+  samples; causal score on the night pair sequence_4_10 / sequence_4_11 (n.5: 86.1 / 80.5, sd 2.5 / 2.0).
+- **Tapered gate** (`GATETAPER=d`: the gate as a smooth weight between `GATE (1 - d)` and `GATE (1 + d)`, strikes
+  by the weight). Pairs of samples part exactly as with the hard gate: the first difference comes before any gate
+  count differs. Not a gain, not a cure of the scatter.
+- **Stop rule of the patch alignment** (`PHALIGNIT`, `PHALIGNTOL`; the default ends at the first step under 0.01
+  px, at most 12 steps). A tight rule shows that part of the alignments do not converge at all; with a damped
+  iteration (`PHALIGNDAMP=1`, and `PHXBCONV=2` for the cross-camera alignment) they do. The damped cross-camera
+  alignment alone: 85.9 / 80.6, neutral. Every alignment damped: 87.9 / 83.1 at night (+2.2 +- 1.1), but by day
+  (sequence_2_11, 1_19, 5_11) 83.2 / 91.9 / 88.9 against n.5's 84.9 / 94.3 / 89.1 (-1.4 +- 0.9); over the five
+  recordings 0.0 +- 0.7. The samples scatter as before. Off.
+- **Rows of the RGB camera in the newest-frame gate** (item 49's preliminary n.6 lost tracking in one dark
+  stretch). There the points followed into the RGB camera collect strikes from its rows (7 % of the rows judged,
+  needed for a fifth of the deaths) until too few points are left. `GATEAUX=1`: a failed row of an extra camera is
+  removed alone, without a strike, when another row of the point passed and no row of a primary camera failed;
+  tracking is kept in every sample. `GATEAUX=2` (removed alone, the strike kept) loses it in every sample:
+  rejected. Scores: n.6 87.4 / 84.9; with `GATEAUX=1` and `RGBBLURTE=10` 88.2 / 80.6; with `GATEAUX=2` 84.8 /
+  82.5; with `GATEAUX=1`, `RGBBLURTE=10` and the damped alignments 87.8 / 81.5. The fix keeps the gain on one
+  recording and gives it back on the other; the damped alignments add nothing to it.
+- **The same by day, and two corrections it needed** (2026-12-18). A first day check of `GATEAUX=1 RGBBLURTE=10`
+  (sequence_2_11 -3.1, sequence_1_19 -2.2, sequence_5_11 +2.1 against n.5) was confounded twice. (1) The lone
+  removal acted on every RGB row, also in well-exposed images, where the row should be gated as before:
+  `GATEAUXTE=ms` limits it to images exposed longer than that (or of unknown exposure). (2) A defect: the point
+  blur gate tests a new candidate twice (with a default distance, then with the partner camera's), and the
+  exposure exemption `RGBBLURTE` was missing at the second test, so 1.5 % of the new candidates were skipped in
+  images at or under the threshold. With both (`RGBTEMAX=15 RGBBLURP=1.5 GATEAUX=1 RGBBLURTE=10 GATEAUXTE=10`)
+  a recording with no RGB image over 10 ms reproduces n.5 exactly (sequence_2_11, causal and smoothed), which is
+  the design intent. Four samples, causal: night pair 88.2 / 80.9 (n.5 86.1 / 80.5: +2.1 +- 1.5, +0.4 +- 1.6);
+  by day sequence_5_11 87.7 (n.5 89.1, -1.4 +- 1.6), sequence_1_19 92.9 (94.3, -1.4 +- 1.1), both with stretches
+  of RGB images over 10 ms; R_12_10cp 92.1. Over the five recordings -0.1 +- 0.6: tracking kept through the dark
+  stretch, no score gain established. This setting is the working reference for the items that follow.
+- **Strike decay** (`STRIKELEAK=k`: a point with strikes that the gate judged and kept in k frames in a row has
+  its count lowered by one). k = 10: 87.3 / 81.2 (+0.9 +- 1.0); k = 5: 85.8 / 76.7 (-2.0 +- 1.2). Counts are
+  lowered 19 000-66 000 times per run, yet the observations of tracks dropped after three strikes move from 4.94
+  % to 4.91-4.87 % and from 5.60 % to 5.57-5.54 % (3.99 % to 3.96 % by day): the points that die collect their
+  strikes quickly, and the case "two early strikes, a long good run, a third" is rare. Off.
+- **Code.** `GATETAPER`, `PHALIGNIT`, `PHALIGNTOL`, `PHALIGNDAMP`, `PHXBCONV`, `GATEAUX`, `GATEAUXTE`,
+  `RGBBLURTE`, `STRIKELEAK`; all off by default and the unchanged path reproduces n.5.
+
+### 52. Finds of lost points of keyrigs: why they are refused, two acceptance rules (2026-12-19)
+
+- **Frame.** A lost point kept by a keyrig is predicted into the newest frame and aligned there; the finds of a
+  frame are accepted when five or more agree with their median offset within 3 px. Working reference of item 51,
+  four rounding samples per arm on sequence_2_11, sequence_5_11, sequence_4_11.
+- **The log** (`HISTFINDLOG=<file>`: one line per aligned find with its offset from the prediction, the finds of
+  its frame and their median, the outcome, the live points near it). Of 63 000-102 000 finds per recording 39-50 %
+  are accepted, 38-50 % are refused as off the frame's median and 10-22 % because the frame has fewer than five.
+  The finds off the median are wrong alignments (6.5 px from it at the median; a tenth are accepted later at the
+  same offset). Of the finds in frames with too few, a third look genuine, and the offset from the prediction
+  tells which: 80-85 % under 0.5 px, half at 1.5-2 px, a tenth beyond 5 px.
+- **Two rules.** `HISTNMIN2=1 HISTSMALL=1.5`: fewer than five finds are accepted when their median offset is
+  within 1.5 px. `HISTNBR=40 HISTNBRK=2 HISTNBRD=3`: a find within 3 px of its prediction is accepted when two
+  live points of its camera within 40 px were already tracked when it was lost. By the log each would accept
+  1 900-3 800 more finds per recording, about 70 % of them genuine; the old neighbours add little beyond the
+  offset itself.
+- **Result, both rules on:** causal 82.8 / 87.5 / 80.5 against 84.9 / 87.7 / 80.9 (-0.9 +- 0.9 over the three).
+  The points found again change by -2 %, +2 %, +4 %, not by the 5-15 % of the log: the genuine finds the rules
+  add are those the consensus accepts two frames later anyway (median wait), and the frames with an acceptance
+  become fewer (-4 to -9 %). No gain; off.
+- **Code.** `HISTFINDLOG`, `HISTNMIN2`, `HISTSMALL`, `HISTNBR`, `HISTNBRK`, `HISTNBRD`; with the log on and the
+  rules off the runs equal the reference.
+
+### 53. SIFT tracks as further observations of the filter, and their noise (2026-12-19)
+
+- **Frame.** The causal SIFT tracks of item 48 (one rig per second, both grey cameras) written into the tracks
+  file beside the filter's own corner tracks; same reference and samples as item 52.
+- **At the corners' 0.3 px:** causal 84.2 / 87.7 / 79.5 against 84.9 / 87.7 / 80.9. Level.
+- **Most of the rows are never judged** (55-76 %). The probation of new points (`PROB=3`, `PROBST=1`) admits a
+  point once its observations span three frames of the window or both cameras see it in one frame; the window is
+  the five newest frames and one keyframe, so of points seen once a second only those seen by both cameras at
+  once enter (16-31 % of the rows; their later rows follow).
+- **Their noise,** from one 3D point fitted per piece of a track against the smoothed poses: core sigma 0.27-0.31
+  px against 0.22-0.25 for the filter's own rows measured the same way (ratio 1.25), growing with the SIFT scale
+  as 0.225 + 0.036 x scale px (a factor 1.8 over the range), with heavier tails: at 0.3 px the gate would cut
+  8-12 % of the rows against 2.6-4 % of the filter's own; it cuts the same share at a uniform 0.55 px or at 1.45
+  times the scale law. In the runs at 0.3 px the judged SIFT rows sit in tracks dropped after three gates two to
+  three times as often as the filter's own.
+- **A sigma per row.** Lines `O id [cam] x y sigma` after a frame's block of the tracks file are further
+  observations of that frame with their own sigma; `OSIG=k` scales them. With every sigma at 0.3 px the run
+  equals the one with the rows inside the block. At 1.45 x (0.225 + 0.036 x scale): causal 83.8 / 89.2 / 82.1
+  (+0.5 +- 0.9 against the reference); the rows in dropped tracks fall to the filter's own level on two
+  recordings and stay twice it on sequence_2_11. Level again: the admission is the limit, not the weight.
+- **Not tried:** a point admitted on a single view and kept until its next view a second later.
+- **These runs carried no tie across a revisit** (found 2026-12-20, item 56).
+
+### 54. Grey-camera corrections judged on recordings outside their fit (2026-12-19 / 20)
+
+- **Frame.** Reference: n.5 with the corrected gate of item 51 (`RGBTEMAX=15 RGBBLURP=1.5 GATEAUX=1 RGBBLURTE=10
+  GATEAUXTE=10`), four rounding samples per arm, causal score and heading against the control points. Candidates:
+  the exposure displacement of item 50 (`PLSGDX/Y` of both grey cameras at -0.50 / +0.35), the same with the
+  constant shift measured by day on the first glasses (`PLSGDCX/Y`), a constant shift fitted on control points
+  and loops of other recordings of those glasses, and the photometric smear length 1.1 (`PLSSMEARP`).
+- **Fitted shift, five recordings that had no part in the fit:** R_11 99.9 -> 99.6, sequence_2_12 60.7 -> 76.5,
+  sequence_3_18 90.2 -> 79.9, sequence_3_17 86.3 -> 68.2, R_13 91.8 -> 89.0; the rms of the heading rate goes from
+  1.33 to 1.56 deg/h. It does not transfer.
+- **Exposure displacement, then with the measured constant shift too** (reference / first / both):
+  sequence_3_17 86.3 / 83.6 / 71.5, sequence_3_18 90.2 / 86.2 / 84.5, sequence_2_12 60.7 / 70.1 / 73.3, R_13 91.8
+  / 91.9 / 94.4, R_11 99.9 / 99.8 / 99.8. With the three recordings the values came from, the mean change over
+  seven (R_11, at the ceiling, left out) is +0.8 and +0.1. Each correction pushes the heading rate one way (positive); it helps the recordings
+  whose rate is negative and hurts those of set 3, whose rate is already positive.
+- **The batch on the filter's observations agrees.** sequence_3_18 (score / heading deg/h): 93.5 / +0.59, with
+  the displacement 88.2 / +1.16, with both 84.2 / +1.60: the filter's loss step by step. R_11: 99.6 in all three,
+  heading -1.27 / -1.01 / -0.75. The loss on set 3 is in the corrections, not in the filter's handling of them.
+- **Smear length 1.1:** +0.3 +- 1.0 over six recordings; the rms of the heading rate 1.51 -> 1.64 deg/h. Neutral.
+- **Verdict.** None enters the reference. Open: what sets the sign of the heading rate between recordings of
+  one pair of glasses (-2.6 deg/h on sequence_2_12, +0.7 on sequence_3_18).
+
+### 55. How many keyrigs, and for how long (2026-12-19)
+
+- **Schedule as it is** (`HISTN=8`, `HISTFAR=10` m, `HISTAGE=120` s; sequence_2_11): a third of the keyframes
+  become keyrigs (1113 of 3479); 458 leave by distance, 648 by the thinning to eight, none by age. About seven
+  are alive, each for about 7 s; a lost point is found again 2 s later on average.
+- **Cost:** about 2 ms per keyrig alive and frame (six dense columns each): 70 ms per frame at 7 alive, 118 ms at
+  31.
+- **More of them** (one run each; the reference's four samples give 84.9, this sample 87.5): `HISTN=16` 79.6,
+  `HISTN=32` 81.9, `HISTN=32 HISTFAR=1000 HISTAGE=600` (31 alive) 81.6. The last has the smallest miss at the
+  recording's loop (heading -0.14 deg, position 0.17 m against -0.19 deg, 0.32 m) and finds fewer points again
+  (32 000 against 49 000: the templates of old keyrigs do not match after minutes). No gain by score; default kept.
+
+### 56. Loop ties from the SIFT rows: the reader's gap limit (2026-12-19 / 20)
+
+- **Finding.** The tracks reader makes a new point of a track seen again after more than `GAPMAX` frames (30 by
+  default, 300 = 30 s in `run.sh`). The SIFT tracks of item 53 keep one identifier across a revisit, but no row of
+  a second visit ever met the point of the first: in a gate log (`GATELOG`) of sequence_2_11, none of the 123 548
+  tracks-file rows of the second pass of its loop belongs to a point older than 87 s.
+- **Limit lifted** (`GAPMAX=30000`, on top of item 53's rows at their measured noise): 1350 rows of 158 points of
+  the first visit are judged in the second, 93 % kept, median whitened residual 0.47. Four samples on
+  sequence_2_11: causal 92.7, smoothed 90.6 against 84.9 / 85.2; heading miss at the loop -0.10 deg against -0.29
+  (the batch with the same ties: 97.9, -0.01 deg); position miss unchanged at 0.3 m.
+- **Not causal as it stands.** A point outlives the gap because the reader has seen in the whole file that it
+  returns. The causal form keeps such a point in a long-lived keyrig and ties it by its identifier; not built.
+
+### 57. A start at rest slides along tilt and accelerometer bias; `RESTPH` (2026-12-20)
+
+- **Finding.** In a start at rest (1.5 s, dark, glasses held in a hand) the filter's vertical moves 5 deg away
+  from the accelerometer's and the accelerometer bias grows from 0.23 to 0.85 m/s^2 against a prior of 0.1, with
+  photometric points made without parallax; violent handling follows and the point-count rule declares a loss
+  20 s in, on an estimate that is already off. Runs of one configuration are bit-identical, so the outcome was
+  counted over the rounding samples and two small noise perturbations of the first 300 frames: lost in 21 of 28
+  runs with `GATEAUX=1`, 4 of 18 without it but with colour images, 0 of 4 without colour images. What pulls the
+  bias is not identified.
+- **Remedy by a setting.** `RESTPH=1` (item 13: no photometric points until the device moves): 0 lost of 16, and
+  the full run keeps one segment; a run whose start is not still is unchanged bit for bit. `BA0=.03` (a tighter
+  first-state accelerometer-bias prior) also removes the loss (0 of 28) but moves every run a little; not taken.
+  `RESTPH=1` is part of the default since (6.2).
+
+### 58. A longer window for the point-count rule mid-run (`TRKPTSWINRUN`, 2026-12-20)
+
+- **Why.** On a vehicle the count of well-tracked points sits at the rule's threshold for seconds (a look into
+  the cabin; a tunnel), and whether the 3 s window fires is decided by single frames: on one tram ride the loss
+  appears or not between rounding samples, in the baseline configuration as in the new one. After a loss no
+  restart holds on the moving vehicle, so the bridge becomes long.
+- **Tried.** `TRKPTSWINRUN=s`: a window of its own for a loss mid-run (a start not held is judged as before).
+  With 10 s two tram rides are tracked in one segment (6 s is not enough).
+- **Result: not an improvement, off.** Tracked through, the distance across the ride is 3-4 % short of GPS and
+  the heading is lost by degrees (a passing train fills the view), so the part before the ride ends up 22-40 m
+  from where a GPS-conditioned bridge puts it; no better than an inertial bridge horizontally. The switch removes
+  the draw, not the weakness.
+- **Leads, not built.** The bridge's barometer condition looks biased when an end of the bridge lies inside a
+  moving vehicle (height misclosure 0.8-2 m at 7-8 m/s, 0.0-0.4 m with both ends at rest); the bridge takes the
+  end velocity on the vehicle as exact (moving the start back to where the tram is slow cuts the inertial miss
+  from 66 m to 15 m on one ride, not on the other); the walking-speed tests refuse correct restarts on a vehicle.
+
+### 59. The three vehicle leads of item 58, built and tested (2026-12-20/21)
+
+All three are in the code behind switches that are off. The test bench: 121 artificial 30 s gaps cut into rides
+the filter tracked through (trams and funiculars), plus the 9 real bridges on vehicles; references are the
+tracked run itself, the bridge's own inertial height change (good to about 0.5 m) and GPS fixes inside a gap,
+which are no part of the bridge's prior (good to 5-10 m).
+
+- **Barometer condition with an end on a vehicle (`BRGBAROV`): not adopted.** The idea was to refer the pressure
+  of a fast end to a reference outside the ride. On the bench the innovation against the inertial height change
+  is +0.04 m mean / 0.48 rms with the end's own samples and +0.93 / 1.12 with the reference (on foot to
+  vehicle), equal the other way round (+0.36 / 0.97 against +0.36 / 0.92), and no cabin offset shows above what
+  the judge resolves. The reference inherits the error of the tracked height on the vehicle (a funicular climb
+  tracked 21.9 m against the barometer's 23.75 m: own samples -0.06 / 0.38, reference +1.60 / 1.65). The earlier
+  sign in its favour, a height misclosure across the ride going to zero, was nearly what the switch conditions
+  on. The real lead is the tracked height on a vehicle, several per cent short; not built.
+- **End state on a vehicle (`BRGENDV=2.5 BRGENDBG=1e-3`): proposed, moderate confidence.** In a gap whose solve
+  with exact ends is inconsistent, the speed of an end faster than 2.5 m/s becomes an estimate (5 % along the
+  velocity) and so does its gyroscope bias. Real gaps, fixes not applied, sum of the distances to the fixes'
+  displacement over the 9 bridges: exact ends 261 m, speed only 179 m, gyroscope bias only 196 m, both 165 m
+  (heading rms 3.90 -> 2.85 deg). Bench, fixes inside the gap: 10.4 m -> 8.8 m (better in 14 gaps, worse in 2);
+  against the tracked run the same model is worse (9.0 -> 9.7 m, worse in 44, better in 26): the two references
+  disagree on the speed part, and the tracked run shares the low speed of the ends (scaling the fast end's speed
+  up with exact ends helps monotonically, +3 % to +8 %). Gaps with slow ends are unchanged bit for bit; loosening
+  the gyroscope bias at slow ends makes bridges worse (32 -> 99 m in one), so it belongs to fast ends only. Not
+  tested: a bad fast end with a truth; vehicles other than trams and funiculars.
+- **Restarts on a vehicle (`VIAHAND=90`): not adopted.** The lost segment hands its velocity to the starts after
+  it, so a start on a moving vehicle can pass the tests. The mechanism works (restarts hold on the tram), but as
+  a product it is one gain, one loss and one tie against the fixes inside the gap, all near what GPS resolves; a
+  segment restarted in a tunnel hands on a poor velocity.
+- A rebuild of the unchanged source gave the same binary byte for byte, and every bridge solve and filter run
+  repeated bit for bit.
+
+### 60. The filter-exact batch with tied SIFT tracks, drift knots and a loop step, on the training set (2026-12-20/21)
+
+- **What it is.** The batch adjustment started from the filter's smoothed result and full calibration, on the
+  filter's own observations, with the SIFT tracks of item 53 tied across revisits; drift knots at least
+  30 s apart (scale knots off); one pass. Every frame where the projection fits in memory, every second
+  frame (0.2 s) elsewhere. Before the pass, each loop of the recording is measured on the start trajectory and,
+  if it passes an acceptance rule and misses significantly, closed there (heading first, then position, spread
+  over the time between the visits).
+- **Training table** (score, 13 recordings with control points; sequence_5_12 with the corrected labels):
+
+  | recording | filter, smoothed (start) | plain batch | tied + knots + loop step | SLAM Dunk batch | rate |
+  |---|---|---|---|---|---|
+  | R_11_5cp | 99.8 | 99.6 | 99.8 | 97.0 | all |
+  | R_12_10cp | 93.4 | 89.2 | 89.1 | 82.1 | all |
+  | R_13_15cp | 92.1 | | 96.3 (94.8 without the loop step) | 90.7 | 0.2 s |
+  | sequence_1_19 | 93.8 | 97.6 | 97.1 | 94.5 | all |
+  | sequence_1_20 | 96.3 | 95.4 | 98.0 | 91.1 | all |
+  | sequence_2_11 | 87.6 | 87.6 | 97.9 (97.4 at 0.2 s) | 95.0 | all |
+  | sequence_2_12 | 65.6 | | 66.9 | 72.8 | 0.2 s |
+  | sequence_3_17 | 87.0 | | 89.2 | 87.4 | 0.2 s |
+  | sequence_3_18 | 92.0 | | 96.4 | 88.5 | 0.2 s |
+  | sequence_4_10 | 83.1 | 89.8 | 90.9 | 90.6 | all |
+  | sequence_4_11 | 81.5 | 88.6 | 91.6 | 93.6 | all |
+  | sequence_5_11 | 87.5 | 84.0 | 84.8 | 87.2 | all |
+  | sequence_5_12 | 74.6 | 77.3 | 78.8 | 69.0 | all |
+  | mean | 87.3 | | 90.5 | 87.7 | |
+
+  Against the filter: better on ten, equal on one, worse on R_12_10cp (-4.3; the batch's heading rate there is
+  -1.4 deg/h and its scale 0.9973; the plain batch loses the same) and sequence_5_11 (-2.7).
+- **The drift knots change nothing here.** Where runs with and without them exist on the same input (R_12_10cp,
+  sequence_1_19, sequence_1_20), the two trajectories agree to 0.2 mm after a rigid alignment (a rotation about
+  the vertical of 0.10 to 0.18 deg): the knots are the neutral over-parametrization they were designed as, and
+  the pass reaches the same optimum without them.
+- **What moves the score** is the tie across a revisit (sequence_2_11 87.6 -> 97.9, sequence_1_20 95.4 -> 98.0)
+  and the batch itself at night (sequence_4_10, 4_11: +7 to +10 over the filter).
+- **Every second frame** costs half a point where both exist (sequence_2_11: 97.9 -> 97.4, ATE 0.179 -> 0.182 m)
+  for a third of the wall time and half the memory (2768 s, 21.1 GB -> 961 s, 10.1 GB).
+- **Loop step.** A revisit track is tied only if its rows meet within 3 px on the start trajectory, so a loop that
+  misses by more than a few decimetres loses its ties and stays open. On R_10_hard (no control points; two
+  loops, 0.45 m and 1.19 m at the start) the pass as it was kept 44 % of the long-span ties and left the second
+  loop 0.41 m open; with the corrected start it keeps 94 % and both loops close to 0.05 m, within their
+  measurement errors (ATE against the pseudo ground truth 1.004 -> 0.980 m). R_13_15cp: loop 0.55 m at the start,
+  0.30 m without the step, 0.17 m with it (0.13 m of it vertical). On sequence_2_11 the 0.32 m miss was inside
+  the gate already and the step is harmless.
+- **Acceptance rule:** at least 20 tracks, 60 s between the visits, at most 30 % of the rows beyond 8 px in either
+  visit, median residual at most 1 px, tilt of the fit at most 1 deg, jackknife errors at most 0.15 deg and
+  0.15 m; corrected only when the miss is beyond three errors and beyond 0.30 deg or 0.15 m. The six acceptance
+  thresholds were fixed before the loop table was read, the two minimum misses after it. It rejects an episode
+  of bad matches on sequence_2_12 (half the rows beyond 8 px, a fit needing 7 to 10 deg of tilt, rows of one
+  track jumping by tens of pixels between consecutive seconds) that a looser rule would have taken for a 4.6 m
+  loop.
+- **Not tested:** recordings with several overlapping loops; recordings joined by a bridge (the input builder
+  does not take segmented trajectories). The batch's own loop stage reaches the same closure at twice the time
+  ([parked.md](parked.md) N).
+- The batch solver is not bit-reproducible run to run (2e-9 m on a 300-rig cut, 2e-6 m on a 3000-rig cut).
+
+### 61. Strictly causal ties across a revisit: place rigs (`PLACE`, 2026-12-21)
+
+The SIFT rows of item 56 were used with hindsight: the reader kept a point through a gap because the whole file
+says it returns, and the tracks were merged over the whole recording. This item makes the ties causal.
+
+- **Scheme.** A tracker that looks backwards only (rigs every 0.2 s) names place frames along the way (every 3 m
+  of path or 0.6 rad of turn, at most 32 standing, thinned with age) and searches revisits only among the place
+  frames that stand. In the filter a place frame becomes a historical keyrig that holds its pixels (6 pose
+  scalars in the dense block); a later row that matches a pixel of a standing rig at least 30 s older makes a
+  point hosted in that rig. Nothing else is carried between the two visits. Switch `PLACE`, off in the binary, `PLACE=2` in the Aria profile since 6.2;
+  binary `srif_xc35`; the default path and the path with the stored rows are bit-identical to the binaries
+  before.
+- **What was tried first and dropped:** holding the points themselves dormant in the window (`HOLD`). With
+  10000 held points sequence_2_11 scored 65.4 (87.5 without the rows) at 1.5 times the time: every frame
+  elimination works on every held point, and the held points dilute what each knows. Kept only as a
+  short-gap option, off.
+- **Result, means of four rounding samples, causal / smoothed score, without the rows -> with place rigs:**
+  sequence_2_11 84.9 / 85.2 -> 93.3 / 93.5 (the rows used with hindsight: 92.7 / 90.6); R_13_15cp 91.8 / 91.2 ->
+  96.2 / 96.0 (a 12-minute loop tied); R_12_10cp 92.1 / 91.9 -> 94.2 / 94.7; sequence_4_11 (night) 80.9 / 81.4 ->
+  81.8 / 82.4; sequence_5_11 87.7 / 87.9 -> 86.8 / 86.1. No loss of tracking in 20 runs. The spread between
+  rounding samples on sequence_2_11 falls from 5.7 to 1.1 points. Loop of sequence_2_11: position miss 0.02 to
+  0.08 m (0.31 m without the rows).
+- **Cost:** 1.93 times the time per frame measured alone (52 -> 100 ms on sequence_2_11), all from the width of
+  the dense block (mean 135 -> 318 columns with 32 rigs); the tie observations are 9 per frame. With 16 rigs
+  half of the added time comes back, but the 12-minute loop of R_13_15cp is then not found by the tracker.
+- **The loss on sequence_5_11 (a funicular ride), and how it was found.** Full-length runs could not locate it:
+  the ride scatters the result between rounding samples of one configuration. Runs cut at 260 s, five to
+  eight rounding samples per arm, with the straight distance between the poses at 5 s and at 257 s as the
+  measure, paired by sample against the arm without tracks: with the tracks -0.43 +- 0.17 m of 203.5 m; with
+  the place frames only and no tie row -0.62 +- 0.09; the same with no rig ever standing -0.67 +- 0.28; without
+  the place frames of the ride and the station -0.04 +- 0.12; without those before the ride -0.38 +- 0.08. So it
+  is neither the ties nor the standing rigs but the place frames of the ride themselves: a place frame is a
+  forced keyframe, and its rig is made instead of an ordinary keyrig, so the frame's own points are not taken
+  along; on a vehicle every frame is a new place. Until 120 s (the standstill in the cabin, where most tie rows
+  of this recording lie) all runs agree to 0.02 m.
+- **Rule adopted for the tracks:** no place frame while the stored trajectory was faster than 2 m/s within the
+  last 60 s (a filter over a finished tracks file, past only). On sequence_5_11 it drops 73 of 896 place frames
+  and restores the leg (-0.03 +- 0.19 m, five samples); on the four other recordings it drops nothing.
+  **Open:** a place rig that also keeps the frame's points (the repair in the filter; it may also gain on
+  walkers in new territory); a rule tried on paper and rejected: no tie while the stored trajectory is at rest
+  (walkers stop often and most tie rows lie at or just after a stop: it would drop 59 to 94 % of them).
+- **What stays different from a live system:** the place rule and the choice of revisit candidates read a
+  stored causal run without the rows, not the run that consumes them. With `PLACE` the end of a corner track
+  is learned one frame late instead of read from the file (the base configuration reads it from the file); a
+  run with the switch and no tie is therefore not bit-identical to one without it (leg of the cut runs
+  -0.23 +- 0.14 m, three samples).
+- **Logging added with it:** the observation log has three more columns per row, the upper-triangular square
+  root of the photometric alignment's Hessian (zeros where no alignment measured the row); a tie log names the
+  place rig and the file identifier of every tie point.
+
+### 62. The SIFT tracker in Rust, running inside the filter (`LIVESIFT`, 2026-12-22 / 23)
+
+Item 61's tracker was a Python program run before the filter on a stored causal trajectory; its rows were read
+from a file. This item puts the tracker beside the filter, fed by the trajectory the filter is building.
+
+- **Built.** Crate `srif/sift` (a SIFT extractor, a matcher with a five-point consensus, the tracker with the
+  place-frame rules of item 61) and `core/src/livesift.rs`, which hands the tracker the front end's images and
+  the state predicted for the frame and passes its rows to `place.rs` in process. Switch `LIVESIFT=1` in place
+  of the tracks file (`LIVESIFTTHREADS`, `LIVESIFTDELAY`, `LIVESIFTPRE`, `LIVESIFTROWS`, `LIVESIFTOPT`,
+  `LIVESIFTLOG` for the row log; see `core/README.md`). Without the switch the output is unchanged bit for bit.
+  It is not meant to equal the Python tracker number for number.
+- **Against the Python tracker on the same stored trajectory (sequence_2_11):** features per image 707 / 705,
+  place rigs retired at the same rig in 1086 of 1086 cases, accepted image pairs 77997 / 77992, revisit pairs
+  789 / 781, tie rows 134087 / 133422. An eight-point consensus had lost 5.7 % of the pairs; the five-point
+  solver brought them back.
+- **Scores, thirteen training recordings, one run each, causal / smoothed mean:** tracker inside 88.6 / 88.8,
+  stored rows of the Python tracker 88.9 / 89.0; difference per recording 5 up, 8 down, standard error 0.7: no
+  resolved difference. A run repeats in every column over thread counts (5 + 3 against 6 + 6 threads).
+- **Review of the two implementations side by side:** no regression found. One defect repaired: a feature
+  whose ray is not finite or lies far outside the camera model (norm of the normalised ray at or above 15) is
+  now left out before matching. In both implementations the set of ties is decided mostly by the thinning of
+  the place rigs (item 64).
+- **Default since 2026-12-24** (baselines 6.1 and 6.2, `srif/profiles/aria.env`); no Python tracker is needed or in the tree.
+  The row log replaces the tracks file as the input of the export for the batch.
+
+### 63. Speed of the filter with the tracker inside (2026-12-22 / 23)
+
+Two rounds, both with bit-identical output (checked on cuts of 3000 frames against the binaries before, with
+the tracker inside and with stored rows).
+
+- **Round one** (the estimator): 105.5 -> 85.3 ms per frame on sequence_2_11, alone, six threads.
+- **Round two** (the tracker): its work per frame 46.4 -> 23.6 ms. Whole runs on sequence_2_11, estimator +
+  tracker threads: 6 + 6 alone 97.5 -> 88.0 ms per frame, 8 + 4 alone 93.8 -> 85.2, three runs side by side at
+  5 + 3 each 178.7 -> 140.3; with stored rows 82.3 -> 82.1 (the estimator was not touched). Least thread
+  count under 100 ms in the mean: 4 + 2 (93.9); at 8 + 4 still 16 to 19 % of the frames take over 100 ms.
+- **Switches that change the output, off by default:** `RTSSTEP=1` (the smoother's record taken from the last
+  solve iteration, one of three linearizations per frame less: causal output identical, smoothed moves 12 µm
+  in the mean and 2.8 mm at most on sequence_2_11; 82.3 -> 76.0 ms at 8 + 4), `LIVESIFTOPT=up=0` (79.9),
+  `GATEMIN=100000` (68.9), `PLACEN=16` with `LIVESIFTOPT=pn=16` (66.0); 600 features instead of the default
+  gave nothing. None of them is scored. A run without `RTS=<file>` makes no smoother record at all (about
+  7.7 ms per frame, estimated from the profile, not timed).
+
+### 64. Which place rigs stand: thinning on a fixed clock, older revisit candidates (2026-12-23 / 24; off by default)
+
+- **Finding of the review (item 62).** With at most 32 standing place rigs the rule that chooses which one
+  leaves decides the ties, and the rule of item 61 depends on the trajectory: between rounding samples, or
+  between the tracker inside the filter and the tool on a stored trajectory, only 26 to 38 % of the tie rows
+  were common.
+- **Thinning on a lattice** (`LIVESIFTOPT=thin=1,lsync=0`): a place rig gets the level of the coarsest tick
+  of a fixed clock (2 s times a power of two) passed since the rig before it, and a rank that grows with the
+  level and falls with age; the lowest rank leaves, and a candidate that would itself rank lowest is not made
+  a place rig. With it 96 to 100 % of the tie rows are common between trajectories, the place frames fall to
+  a fifth (1099 -> 223 on R_13_15cp) and the tie rows grow by a tenth. Old revisits (over 120 s) become
+  reproducible, not more numerous: the bound of 32 costs 40 to 90 % of them. `PLACEWAIT=1` in the filter: a
+  retired rig still waiting for its points does not count towards the bound.
+- **Revisit candidates** (`candang=1,ncandold=1`): the view-angle test before the choice of candidates, and
+  one candidate reserved for a rig older than 120 s. Accepted pairs +71 % (R_13_15cp) / +40 %
+  (sequence_2_11), tie rows +38 % / +14 %.
+- **What does not matter (measured):** gross pairs across cameras (37 of 41 942 tie points on R_13_15cp, 4
+  used). Wrong ties there are ties on the sky, about 2 % of the used tie points; the gates refuse 83 to 97 %.
+- **Scores, four rounding samples per arm, mean (lowest to highest), causal / smoothed** (X0 defaults, A
+  thinning + `PLACEWAIT`, B = A + candidates):
+
+  | recording | X0 | A | B |
+  |---|---|---|---|
+  | R_13_15cp | 89.5 (87.3-92.3) / 88.9 (87.0-91.7) | 92.7 (91.8-93.7) / 92.5 (91.3-93.8) | 93.7 (93.1-95.0) / 93.4 (92.9-94.4) |
+  | sequence_2_11 | 93.1 (92.5-94.2) / 93.5 (92.5-94.7) | 92.3 (91.8-92.9) / 93.0 (92.5-93.4) | 92.4 (91.8-92.7) / 92.7 (92.3-93.2) |
+
+  R_13_15cp: both arms above the defaults in every sample, with half the spread. sequence_2_11: both 0.7 to
+  0.8 lower in the mean, inside the spread of the defaults. Two more recordings,
+  causal score, four samples (sequence_3_18 three): R_12_10cp X0 94.7 (94.3-95.0), A 92.3 (91.8-93.1), B 90.9
+  (88.8-92.5); sequence_3_18 X0 93.2 (91.9-94.2), A 87.7 (82.1-92.1), B 88.4 (84.9-90.9). Mean of the four
+  recordings: X0 92.6, A 91.3, B 91.3. **Decision: the options stay off.** Vehicle recordings, the other glasses
+  and restarts are not checked with them.
+- **Repeated on top of item 65's switches, R_13_15cp only (two samples, causal / smoothed):** A 91.8 / 92.2 and
+  94.6 / 94.3, B 92.7 / 92.7 and 93.5 / 93.8, against 84.9 / 84.5 (four samples) without the options. The
+  other recordings are not repeated yet.
+
+### 65. A tie point's pixel in its place rig: estimated intrinsics and the parasitic-light shift (`PLACEINTR`, `PLACEPLS`, 2026-12-24 / 25)
+
+- **Symptom.** With the tracker inside the filter (item 62) sequence_2_12 scored 55.6 causal in the mean of
+  four rounding samples against 60.6 with the stored rows, and the loss was one-sided: against the
+  stored-rows run the heading slid by -0.19 degrees until 1200 s.
+- **Where.** Replays of the run with groups of tie rows left out: without a burst of ties at 755 to 825 s the
+  run scores 63.3; without only that burst's rows that join a place rig seen by one camera to a frame seen by
+  the other, 63.6. The burst is a walk past one place where every tie is of that kind and in one direction.
+- **Cause.** A place rig's pixel of a tie point was stored as the tracker gave it: in the factory intrinsics
+  and without the parasitic-light shift. The same point's observation in a frame is moved to the estimated
+  intrinsics (focal +0.87 / +0.74 px on this recording) and by the parasitic-light model. A tie within one
+  camera cancels most of the difference; a tie from one camera to the other does not, and a run of them in
+  one direction turns the heading.
+- **Switches** (both off by default in the binary, both on in the Aria profile since baseline 6.2):
+  `PLACEINTR=1` moves a rig's pixels to the intrinsics current when the tie point is made; `PLACEPLS=1` gives
+  them the parasitic-light shift of their own frame when the rig is made (the rotation part; 147 rigs shifted
+  on a cut of 3000 frames, mean 0.35 px, largest 3.8 px). With both off the output is unchanged bit for bit.
+- **sequence_2_12, four rounding samples, causal mean (smoothed):** tracker inside 55.6 (54.9); with
+  `PLACEINTR` 60.4 (59.8); with both 63.9 (63.4), heading against the stored-rows run within +-0.17 degrees
+  and on both sides. Stored rows: 60.6; with both switches 61.0.
+- **Tried beside them, one run each on sequence_2_12, no gain:** radial distortion as states with a tight walk
+  (`CALINT=0,3,4 CALINDRW=1e-6`) 53.5 without the switches and 58.9 on top of both; choosing the oldest
+  eligible place rig instead of the newest (`PLACEOLD=2`) 57.1, the slide stays; with the tracker's matching
+  order reversed as well (`LIVESIFTOPT=revold`) 60.1.
+- **R_13_15cp is not repaired by them:** 89.5 without, 84.9 with both (lower in all four samples; `PLACEINTR`
+  alone 89.7, one run; cause not known). The distance to the stored-rows run there (96.4) is one loop tie:
+  at 1200 to 1215 s that run ties to a place rig 718 s old (692 observations) and every run with the tracker
+  inside steps 0.10 to 0.17 degrees in heading against it; the tracker inside made the same rig and thinned
+  it out before the return. Which rig survives the bound of 32 is a draw (item 64).
+- **Thirteen training recordings, both switches on, causal / smoothed mean:** two rounding samples, 87.4 /
+  87.4 and 87.1 / 87.5, against 87.2 / 87.3 without (one sample) and 88.9 / 89.0 with the stored rows (one
+  sample). On the whole set the switches are not resolved; sequence_2_12 (60.1 and 65.8 against 56.5) and
+  R_13_15cp (86.1 and 85.0 against 88.2) repeat their four-sample direction.
+
+### 66. The epipolar segment of a point with uncertain depth, and its width (`PHTEPI`, `PHTEPIU`, 2026-12-25; off by default)
+
+- **`PHTEPI=<px>`** (photometric front end, host camera): while a point's depth is uncertain its alignment in
+  a new frame is accepted only inside the epipolar segment of the predicted pose, for the inverse distance
+  within `PHTEPIK` (3) standard deviations, fattened by a band of that many pixels; outside it a correlation
+  search along the segment is tried, and the observation is dropped if that fails.
+- **`PHTEPIU`** (default 3; 0: the fixed band): the band is sqrt(PHTEPI^2 + (PHTEPIU s)^2), s the largest
+  standard deviation of the point's predicted place under the estimator's uncertainty of the predicted pose
+  relative to the last frame (covariance of the newest frame's states from the factorization of the first
+  step of each solve, carried through the inertial prediction). Without a covariance nothing is refused.
+- **On the glasses the uncertainty term is nil:** width 3.0000 px in the mean on all thirteen training
+  recordings (largest 3.2 to 12.9 px), 2.3 to 4.0 % of the uncertain-depth observations refused, 0.5 to 0.9 %
+  found by the search. The two width rules cannot be told apart there.
+- **With a fixed band** a fast drone flight (UZH-FPV outdoor_45_1) diverged: a refused observation costs the
+  point, and its replacement has no depth. A lead found after this baseline was fixed, not in it: the front end
+  predicts a point's pixel with the factory intrinsics while the estimator's points live in the estimated ones
+  (the principal point is a state in that profile and had moved by several pixels), so the segment is
+  misplaced by more than its band; the width rule is then not the cause.
 
 ## Earlier lines, not itemised here
 

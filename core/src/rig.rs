@@ -20,6 +20,9 @@
 //!                    gain`; an image goes with the first frame whose stamp is not earlier than its stamp - LEAD (ms, 5)
 //!   CAM<k>_STEP      (1) only the records whose index is a multiple of STEP are used
 //!   CAM<k>_TEMAX     (0) records whose exposure (ms) is longer are not used (every one too long: no observation)
+//!   CAM<k>_BLURF     (0) records whose predicted rotational smear (px of the image as used) is longer are not used
+//!   CAM<k>_BLURP     (0) an auxiliary camera: points whose predicted blur (px) is longer are not aligned in its image
+//!   CAM<k>_BLURLOG   a file: per frame with a record, its smear and the point gate's numbers (timing.rs, photo)
 //!   CAM<k>_DIAG      (0) the log line of the camera's residuals by motion blur
 //!   CAM<k>_SHUTTER   global | rolling;  CAM<k>_READOUT (ms; first row to last; negative: the last row first)
 //!   CAM<k>_OFFSET    time offset (ms): the true time of the image is stamp - offset
@@ -201,6 +204,16 @@ pub struct CamCfg {
     pub step: i64,
     /// (CAM<k>_TEMAX ms; the RGB camera: RGBTEMAX) a record whose exposure is longer is given to no frame (0: no bound)
     pub temax: f64,
+    /// (CAM<k>_BLURF px; RGBBLURF) a record whose predicted rotational smear over its exposure (largest of the top,
+    /// centre and bottom rows, px of the image as used) is longer is given to no frame (0: off); (CAM<k>_BLURP px;
+    /// RGBBLURP) the front end does not align a point in its image whose predicted blur is longer (0: off);
+    /// (CAM<k>_BLURLOG; RGBBLURLOG) a file: one line per frame with a record that passed TEMAX (timing.rs, photo)
+    pub blurf: f64,
+    pub blurp: f64,
+    /// (CAM<k>_BLURTE ms; RGBBLURTE; 0: none) the point gate BLURP lets every point pass in an image whose exposure is
+    /// at or under that (s here)
+    pub blurte: f64,
+    pub blurlog: Option<String>,
     /// (CAM<k>_DIAG; the RGB camera: RGBDIAG) the log line of its residuals by motion blur (timing.rs rs_done)
     pub diag: bool,
     pub rolling: bool,
@@ -336,6 +349,10 @@ impl Rig {
                 lead: 1e-3 * f64::from(cam_num(k, "LEAD", if leg_rgb { env("RGBLEAD", 5.0) } else { 5.0 })),
                 step: (cam_num(k, "STEP", if leg_rgb { env("RGBSTEP", 1.0) } else { 1.0 }) as i64).max(1),
                 temax: 1e-3 * f64::from(cam_num(k, "TEMAX", if leg_rgb { env("RGBTEMAX", 0.0) } else { 0.0 })),
+                blurf: f64::from(cam_num(k, "BLURF", if leg_rgb { env("RGBBLURF", 0.0) } else { 0.0 })),
+                blurp: f64::from(cam_num(k, "BLURP", if leg_rgb { env("RGBBLURP", 0.0) } else { 0.0 })),
+                blurte: 1e-3 * f64::from(cam_num(k, "BLURTE", if leg_rgb { env("RGBBLURTE", 0.0) } else { 0.0 })),
+                blurlog: cam_str(k, "BLURLOG").or_else(|| if leg_rgb { env_str("RGBBLURLOG").filter(|s| !s.is_empty()) } else { None }),
                 diag: cam_num(k, "DIAG", if leg_rgb { env("RGBDIAG", 0.0) } else { 0.0 }) > 0.0,
                 rolling,
                 readout: ms("READOUT", Some("RGBRO")),
